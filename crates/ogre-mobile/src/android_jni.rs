@@ -1,14 +1,16 @@
 #![cfg(target_os = "android")]
 
 use crate::{
-    ogre_mobile_attach_surface, ogre_mobile_create, ogre_mobile_destroy,
+    ogre_mobile_attach_surface, ogre_mobile_clear_pending_images,
+    ogre_mobile_copy_pending_image_bytes, ogre_mobile_create, ogre_mobile_destroy,
     ogre_mobile_detach_surface, ogre_mobile_gc_gpu_resources, ogre_mobile_load_gltf,
     ogre_mobile_load_hdr_environment, ogre_mobile_load_ktx2_texture,
     ogre_mobile_load_ogre_compositor, ogre_mobile_load_ogre_material,
     ogre_mobile_load_ogre_particle, ogre_mobile_orbit_camera, ogre_mobile_pause,
-    ogre_mobile_pending_image_count, ogre_mobile_pick_screen_point, ogre_mobile_play_animation,
-    ogre_mobile_render_frame, ogre_mobile_replace_texture_rgba, ogre_mobile_resize,
-    ogre_mobile_resume, ogre_mobile_set_debug_draw, ogre_mobile_set_dpr_cap,
+    ogre_mobile_pending_image_count, ogre_mobile_pending_image_is_srgb,
+    ogre_mobile_pending_image_len, ogre_mobile_pending_image_tex_id, ogre_mobile_pick_screen_point,
+    ogre_mobile_play_animation, ogre_mobile_render_frame, ogre_mobile_replace_texture_rgba,
+    ogre_mobile_resize, ogre_mobile_resume, ogre_mobile_set_debug_draw, ogre_mobile_set_dpr_cap,
     ogre_mobile_set_environment, MobileEngineHandle,
 };
 use jni::objects::{JByteArray, JClass, JObject, JString};
@@ -397,6 +399,83 @@ pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativePendi
     }
     // SAFETY: Validated non-zero pointer from `nativeCreate`.
     unsafe { ogre_mobile_pending_image_count(engine_ptr as *const MobileEngineHandle) as jint }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativePendingImageTexId(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    engine_ptr: jlong,
+    index: jint,
+) -> jint {
+    if engine_ptr == 0 || index < 0 {
+        return -1;
+    }
+    // SAFETY: Validated non-zero pointer from `nativeCreate`.
+    unsafe {
+        ogre_mobile_pending_image_tex_id(engine_ptr as *const MobileEngineHandle, index as u32)
+            as jint
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativePendingImageIsSrgb(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    engine_ptr: jlong,
+    index: jint,
+) -> jint {
+    if engine_ptr == 0 || index < 0 {
+        return 1;
+    }
+    // SAFETY: Validated non-zero pointer from `nativeCreate`.
+    let srgb = unsafe {
+        ogre_mobile_pending_image_is_srgb(engine_ptr as *const MobileEngineHandle, index as u32)
+    };
+    if srgb {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativePendingImageBytes<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    engine_ptr: jlong,
+    index: jint,
+) -> JByteArray<'a> {
+    if engine_ptr == 0 || index < 0 {
+        return env
+            .byte_array_from_slice(&[])
+            .unwrap_or_else(|_| JByteArray::default());
+    }
+    let handle = engine_ptr as *const MobileEngineHandle;
+    // SAFETY: Validated non-zero pointer from `nativeCreate`.
+    let len = unsafe { ogre_mobile_pending_image_len(handle, index as u32) };
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+        // SAFETY: `buf` is freshly allocated with exact length `len`.
+        let copied = unsafe {
+            ogre_mobile_copy_pending_image_bytes(handle, index as u32, buf.as_mut_ptr(), len)
+        };
+        buf.truncate(copied);
+    }
+    env.byte_array_from_slice(&buf)
+        .unwrap_or_else(|_| JByteArray::default())
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativeClearPendingImages(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    engine_ptr: jlong,
+) {
+    if engine_ptr != 0 {
+        // SAFETY: Validated non-zero pointer from `nativeCreate`.
+        unsafe { ogre_mobile_clear_pending_images(engine_ptr as *mut MobileEngineHandle) };
+    }
 }
 
 #[no_mangle]

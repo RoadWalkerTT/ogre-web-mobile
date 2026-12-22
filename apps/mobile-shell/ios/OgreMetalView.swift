@@ -55,6 +55,62 @@ public final class OgreMobileEngine {
         }
     }
 
+    /// Loads a `.glb` asset and automatically decodes all embedded PNG/JPEG textures via CoreGraphics,
+    /// preserving each texture's sRGB vs. linear color space before uploading to Metal.
+    @discardableResult
+    public func loadGltfWithTextures(data: Data) -> Int32 {
+        let meshCount = loadGltf(data: data)
+        guard meshCount >= 0, let h = handle else { return meshCount }
+        let pending = ogre_mobile_pending_image_count(h)
+        defer {
+            if pending > 0 {
+                ogre_mobile_clear_pending_images(h)
+            }
+        }
+        for idx in 0..<pending {
+            let texId = ogre_mobile_pending_image_tex_id(h, idx)
+            let srgb = ogre_mobile_pending_image_is_srgb(h, idx)
+            let byteLen = ogre_mobile_pending_image_len(h, idx)
+            guard texId >= 0, byteLen > 0 else { continue }
+            var encoded = Data(count: byteLen)
+            let copied = encoded.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let dst = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return ogre_mobile_copy_pending_image_bytes(h, idx, dst, byteLen)
+            }
+            guard copied == byteLen, let cgImg = UIImage(data: encoded)?.cgImage else { continue }
+            let width = cgImg.width
+            let height = cgImg.height
+            guard width > 0, height > 0 else { continue }
+            var rgba = Data(count: width * height * 4)
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            let drawn = rgba.withUnsafeMutableBytes { rawBuf -> Bool in
+                guard let dst = rawBuf.baseAddress,
+                      let ctx = CGContext(
+                        data: dst,
+                        width: width,
+                        height: height,
+                        bitsPerComponent: 8,
+                        bytesPerRow: width * 4,
+                        space: colorSpace,
+                        bitmapInfo: bitmapInfo
+                      ) else { return false }
+                ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return true
+            }
+            if drawn {
+                replaceTextureRgba(
+                    textureId: UInt32(texId),
+                    width: UInt32(width),
+                    height: UInt32(height),
+                    rgbaData: rgba,
+                    srgb: srgb
+                )
+            }
+        }
+        return meshCount
+    }
+
     public func configureCompositor(
         shadows: Bool = true,
         toneMapping: Bool = true,

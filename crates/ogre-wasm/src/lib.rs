@@ -22,7 +22,7 @@ pub struct WasmOgreEngine {
     meshes: Vec<MeshData>,
     materials: Vec<PbrMaterial>,
     textures: Vec<TextureData>,
-    pending_embedded_images: Vec<(u32, String, Vec<u8>)>,
+    pending_embedded_images: Vec<(u32, String, bool, Vec<u8>)>,
     skeletons: Vec<(Skeleton, Vec<AnimationClip>, AnimationPlayer)>,
     particles: Vec<(ParticleSystem, u32)>,
     physics: SimplePhysicsWorld,
@@ -498,19 +498,23 @@ impl WasmOgreEngine {
         let tex_base = self.textures.len() as u32;
         let mesh_count = asset.meshes.len() as u32;
 
-        // Reserve 1x1 white placeholder textures for embedded glTF images so JS can decode them
-        // asynchronously via `createImageBitmap` and call `replace_texture_rgba`.
+        // Reserve 1x1 placeholder textures for embedded glTF images so JS can decode them
+        // asynchronously via `createImageBitmap` and call `replace_texture_rgba` with exact sRGB/linear format.
         for (img_idx, img) in asset.images.into_iter().enumerate() {
             let tex_id = tex_base + img_idx as u32;
             self.textures.push(TextureData {
                 name: img.name,
                 width: 1,
                 height: 1,
-                format: TextureFormat::Rgba8UnormSrgb,
+                format: if img.srgb {
+                    TextureFormat::Rgba8UnormSrgb
+                } else {
+                    TextureFormat::Rgba8Unorm
+                },
                 bytes: vec![255, 255, 255, 255],
             });
             self.pending_embedded_images
-                .push((tex_id, img.mime_type, img.bytes));
+                .push((tex_id, img.mime_type, img.srgb, img.bytes));
         }
 
         if tex_base > 0 {
@@ -599,8 +603,8 @@ impl WasmOgreEngine {
     }
 
     pub fn pending_embedded_image_meta(&self, index: u32) -> String {
-        if let Some((tex_id, mime, _)) = self.pending_embedded_images.get(index as usize) {
-            format!("{tex_id}|{mime}")
+        if let Some((tex_id, mime, srgb, _)) = self.pending_embedded_images.get(index as usize) {
+            format!("{tex_id}|{mime}|{}", if *srgb { 1 } else { 0 })
         } else {
             String::new()
         }
@@ -609,7 +613,7 @@ impl WasmOgreEngine {
     pub fn pending_embedded_image_bytes(&self, index: u32) -> Vec<u8> {
         self.pending_embedded_images
             .get(index as usize)
-            .map(|(_, _, b)| b.clone())
+            .map(|(_, _, _, b)| b.clone())
             .unwrap_or_default()
     }
 

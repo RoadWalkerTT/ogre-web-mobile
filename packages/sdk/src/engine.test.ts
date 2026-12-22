@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  attachOgreWorkerHost,
   createOgreVueDirective,
+  InMemoryEngineBridge,
   mountOgreForReact,
   supportsOffscreenCanvas,
   WebXrController,
+} from "./index.js";
+import type {
+  OgreWorkerInboundMessage,
+  OgreWorkerOutboundMessage,
+  WorkerScopeLike,
 } from "./index.js";
 import { OgreRoot } from "./engine.js";
 
@@ -109,5 +116,83 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
 
     assert.equal(supportsOffscreenCanvas(), false);
     assert.equal(await WebXrController.isSupported("immersive-vr"), false);
+  });
+
+  it("drives attachOgreWorkerHost lifecycle (init, resize, orbit, compositor, debug, stats, dispose)", async () => {
+    const outbound: OgreWorkerOutboundMessage[] = [];
+    let listener: ((ev: { data: OgreWorkerInboundMessage }) => void) | null = null;
+    let rafCb: ((time: number) => void) | null = null;
+    let cancelled = false;
+
+    const fakeScope: WorkerScopeLike = {
+      postMessage: (msg) => outbound.push(msg),
+      addEventListener: (_type, cb) => {
+        listener = cb;
+      },
+      requestAnimationFrame: (cb) => {
+        rafCb = cb;
+        return 42;
+      },
+      cancelAnimationFrame: () => {
+        cancelled = true;
+      },
+    };
+
+    attachOgreWorkerHost(fakeScope, {
+      loadWebGpuWasm: async () => ({
+        default: async () => undefined,
+        WasmOgreEngine: Object.assign(
+          function () {
+            return new InMemoryEngineBridge("WorkerTest", 800, 600);
+          } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+          {
+            create_with_canvas: async () => new InMemoryEngineBridge("WorkerCanvas", 800, 600),
+            create_with_offscreen_canvas: async () =>
+              new InMemoryEngineBridge("WorkerOffscreen", 800, 600),
+          }
+        ),
+      }),
+    });
+
+    assert.ok(listener !== null);
+    const dispatch = (msg: OgreWorkerInboundMessage) =>
+      (listener as (ev: { data: OgreWorkerInboundMessage }) => void)({ data: msg });
+    const fakeOffscreen = { width: 800, height: 600 } as unknown as OffscreenCanvas;
+    dispatch({
+      type: "init",
+      canvas: fakeOffscreen,
+      width: 800,
+      height: 600,
+      preferredBackend: "auto",
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(outbound[0]?.type, "ready");
+    assert.ok(rafCb !== null);
+
+    dispatch({ type: "resize", width: 1024, height: 576 });
+    dispatch({ type: "orbit", deltaYaw: 0.2, deltaPitch: -0.1, zoomDelta: -0.5 });
+    dispatch({
+      type: "compositor",
+      options: {
+        shadowsEnabled: true,
+        toneMappingEnabled: true,
+        exposure: 1.25,
+        bloomIntensity: 0.3,
+        fxaaEnabled: true,
+        iblIntensity: 0.4,
+        environment: "sunset",
+      },
+    });
+    dispatch({ type: "debug", wireframeAabb: true, lightGizmos: true });
+
+    for (let i = 1; i <= 15; i++) {
+      const cb = rafCb as (t: number) => void;
+      cb(i * 16.6);
+    }
+    assert.ok(outbound.some((m) => m.type === "stats"));
+
+    dispatch({ type: "dispose" });
+    assert.equal(cancelled, true);
   });
 });

@@ -113,8 +113,9 @@ export class SceneManager {
       try {
         for (let i = 0; i < pending; i++) {
           const meta = this.bridge.pending_embedded_image_meta(i);
-          const [idStr, mime] = meta.split("|");
+          const [idStr, mime, srgbFlag] = meta.split("|");
           const texId = Number(idStr);
+          const srgb = srgbFlag !== "0";
           const encoded = this.bridge.pending_embedded_image_bytes(i);
           if (!Number.isFinite(texId) || encoded.byteLength === 0) continue;
           const safeCopy = new Uint8Array(encoded);
@@ -133,7 +134,7 @@ export class SceneManager {
                 bitmap.width,
                 bitmap.height,
                 new Uint8Array(imgData.data.buffer),
-                true
+                srgb
               );
             }
           } finally {

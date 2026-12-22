@@ -24,6 +24,7 @@ pub struct SceneNodeDef {
 pub struct EmbeddedImage {
     pub name: String,
     pub mime_type: String,
+    pub srgb: bool,
     pub bytes: Vec<u8>,
 }
 
@@ -64,6 +65,8 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
         }
     }
 
+    let mut srgb_image_indices = std::collections::HashSet::new();
+    let mut linear_image_indices = std::collections::HashSet::new();
     let mut materials = Vec::new();
     for mat in gltf.materials() {
         let pbr = mat.pbr_metallic_roughness();
@@ -91,6 +94,32 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             })
             .unwrap_or((0.0, 0.15));
 
+        let base_color_texture = pbr.base_color_texture().map(|t| {
+            let idx = t.texture().source().index();
+            srgb_image_indices.insert(idx);
+            idx as u32
+        });
+        let normal_texture = mat.normal_texture().map(|t| {
+            let idx = t.texture().source().index();
+            linear_image_indices.insert(idx);
+            idx as u32
+        });
+        let metallic_roughness_texture = pbr.metallic_roughness_texture().map(|t| {
+            let idx = t.texture().source().index();
+            linear_image_indices.insert(idx);
+            idx as u32
+        });
+        let occlusion_texture = mat.occlusion_texture().map(|t| {
+            let idx = t.texture().source().index();
+            linear_image_indices.insert(idx);
+            idx as u32
+        });
+        let emissive_texture = mat.emissive_texture().map(|t| {
+            let idx = t.texture().source().index();
+            srgb_image_indices.insert(idx);
+            idx as u32
+        });
+
         materials.push(PbrMaterial {
             name: mat.name().unwrap_or("UnnamedGltfMaterial").to_string(),
             base_color: pbr.base_color_factor(),
@@ -104,13 +133,11 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             depth_write: !matches!(alpha_mode, AlphaMode::Blend),
             normal_scale: mat.normal_texture().map(|n| n.scale()).unwrap_or(1.0),
             occlusion_strength: mat.occlusion_texture().map(|o| o.strength()).unwrap_or(1.0),
-            base_color_texture: pbr.base_color_texture().map(|t| t.texture().index() as u32),
-            normal_texture: mat.normal_texture().map(|t| t.texture().index() as u32),
-            metallic_roughness_texture: pbr
-                .metallic_roughness_texture()
-                .map(|t| t.texture().index() as u32),
-            occlusion_texture: mat.occlusion_texture().map(|t| t.texture().index() as u32),
-            emissive_texture: mat.emissive_texture().map(|t| t.texture().index() as u32),
+            base_color_texture,
+            normal_texture,
+            metallic_roughness_texture,
+            occlusion_texture,
+            emissive_texture,
             source_texture_uri: None,
         });
     }
@@ -362,10 +389,14 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
     // Extract raw embedded image slices (PNG/JPEG/KTX2) without decoding in Rust WASM.
     let mut images = Vec::new();
     for img in gltf.images() {
+        let img_idx = img.index();
+        // Color textures (albedo/emissive) use sRGB; normal/ORM data maps remain linear.
+        let srgb =
+            srgb_image_indices.contains(&img_idx) || !linear_image_indices.contains(&img_idx);
         let name = img
             .name()
             .map(ToString::to_string)
-            .unwrap_or_else(|| format!("Image_{}", img.index()));
+            .unwrap_or_else(|| format!("Image_{img_idx}"));
         match img.source() {
             gltf::image::Source::View { view, mime_type } => {
                 if let Some(buf) = buffer_storage.get(view.buffer().index()) {
@@ -375,6 +406,7 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                         images.push(EmbeddedImage {
                             name,
                             mime_type: mime_type.to_string(),
+                            srgb,
                             bytes: buf[start..end].to_vec(),
                         });
                     }
@@ -385,6 +417,7 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                     images.push(EmbeddedImage {
                         name,
                         mime_type: mime_type.unwrap_or("application/octet-stream").to_string(),
+                        srgb,
                         bytes: decoded,
                     });
                 }
@@ -514,5 +547,107 @@ mod tests {
         assert_eq!(loaded.nodes.len(), 2);
         assert_eq!(loaded.nodes[1].parent, Some(0));
         assert_eq!(loaded.nodes[1].mesh_indices, vec![0]);
+    }
+
+    #[test]
+    fn loads_glb_with_clearcoat_and_srgb_linear_embedded_images() {
+        let positions: [f32; 9] = [0.0, 0.5, 0.0, -0.5, -0.5, 0.0, 0.5, -0.5, 0.0];
+        let fake_albedo_png: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let fake_normal_png: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0B];
+
+        let mut bin = Vec::new();
+        bin.extend_from_slice(bytemuck::cast_slice(&positions)); // 0..36
+        let albedo_off = bin.len();
+        bin.extend_from_slice(&fake_albedo_png); // 36..44
+        let normal_off = bin.len();
+        bin.extend_from_slice(&fake_normal_png); // 44..52
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let json = format!(
+            r#"{{
+                "asset": {{ "version": "2.0" }},
+                "extensionsUsed": ["KHR_materials_clearcoat"],
+                "scene": 0,
+                "scenes": [{{ "nodes": [0] }}],
+                "nodes": [{{ "name": "CoatedTri", "mesh": 0 }}],
+                "images": [
+                    {{ "name": "AlbedoTex", "mimeType": "image/png", "bufferView": 1 }},
+                    {{ "name": "NormalTex", "mimeType": "image/png", "bufferView": 2 }}
+                ],
+                "textures": [
+                    {{ "source": 1 }},
+                    {{ "source": 0 }}
+                ],
+                "materials": [
+                    {{
+                        "name": "ClearcoatPaint",
+                        "doubleSided": true,
+                        "pbrMetallicRoughness": {{
+                            "baseColorTexture": {{ "index": 1 }},
+                            "metallicFactor": 0.4,
+                            "roughnessFactor": 0.25
+                        }},
+                        "normalTexture": {{ "index": 0 }},
+                        "extensions": {{
+                            "KHR_materials_clearcoat": {{
+                                "clearcoatFactor": 0.9,
+                                "clearcoatRoughnessFactor": 0.08
+                            }}
+                        }}
+                    }}
+                ],
+                "meshes": [{{
+                    "name": "TriMesh",
+                    "primitives": [{{ "attributes": {{ "POSITION": 0 }}, "material": 0 }}]
+                }}],
+                "buffers": [{{ "byteLength": {} }}],
+                "bufferViews": [
+                    {{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }},
+                    {{ "buffer": 0, "byteOffset": {albedo_off}, "byteLength": 8 }},
+                    {{ "buffer": 0, "byteOffset": {normal_off}, "byteLength": 8 }}
+                ],
+                "accessors": [{{
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC3",
+                    "min": [-0.5, -0.5, 0.0],
+                    "max": [0.5, 0.5, 0.0]
+                }}]
+            }}"#,
+            bin.len()
+        );
+        let mut json_padded = json.into_bytes();
+        while json_padded.len() % 4 != 0 {
+            json_padded.push(b' ');
+        }
+        let total_len = 12 + 8 + json_padded.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_padded.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_padded);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let loaded = load_gltf_from_slice(&glb).unwrap();
+        assert_eq!(loaded.materials.len(), 1);
+        let mat = &loaded.materials[0];
+        assert!(mat.double_sided);
+        assert!((mat.clearcoat - 0.9).abs() < 1e-4);
+        assert!((mat.clearcoat_roughness - 0.08).abs() < 1e-4);
+        // Material slots must resolve to `images[]` indices (0 = AlbedoTex, 1 = NormalTex), not `textures[]`.
+        assert_eq!(mat.base_color_texture, Some(0));
+        assert_eq!(mat.normal_texture, Some(1));
+        assert_eq!(loaded.images.len(), 2);
+        assert!(loaded.images[0].srgb, "Albedo image must be sRGB");
+        assert!(!loaded.images[1].srgb, "Normal map image must be linear");
+        assert_eq!(loaded.images[0].bytes, fake_albedo_png);
+        assert_eq!(loaded.images[1].bytes, fake_normal_png);
     }
 }

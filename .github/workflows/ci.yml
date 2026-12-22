@@ -7,16 +7,21 @@ on:
 
 jobs:
   rust-core:
-    name: Rust Core, Clippy & Dual WASM Budget
+    name: Rust Core, Docs, Clippy & Dual WASM Budget
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Lavapipe software Vulkan for headless GPU tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo doc --workspace --no-deps
       - run: cargo test --workspace
       - uses: jetli/wasm-pack-action@v0.4.0
       - run: ./scripts/build-wasm.sh
@@ -27,7 +32,7 @@ jobs:
           test "${GZIP_BYTES}" -lt 409600
 
   typescript-sdk:
-    name: TypeScript SDK & Web Playground
+    name: TypeScript SDK, npm Pack & Web Playground
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,26 +48,35 @@ jobs:
       - run: npm run typecheck
       - run: npm run test:ts
       - run: npm run build:web
+      - name: Verify npm tarball contents
+        run: (cd packages/sdk && npm pack --dry-run)
 
   ios-xcframework:
-    name: iOS Metal XCFramework Cross-Compile
+    name: iOS Metal XCFramework & macOS GPU Tests
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios, aarch64-apple-ios-sim
+      - run: cargo test -p ogre-render
       - run: ./scripts/build-ios.sh
 
   android-ndk:
-    name: Android Vulkan/GLES arm64-v8a Cross-Compile
+    name: Android Multi-ABI Vulkan/GLES .so & .aar Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
-      - name: Build Android arm64-v8a shared library
+          targets: aarch64-linux-android, armv7-linux-androideabi
+      - name: Build Android arm64-v8a (16KB) & armeabi-v7a shared libraries
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: ./scripts/build-android.sh
+      - name: Assemble Android :ogre-sdk multi-ABI AAR
+        run: (cd apps/mobile-shell/android && ./gradlew :ogre-sdk:assembleRelease --no-daemon)
