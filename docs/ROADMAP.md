@@ -22,6 +22,10 @@
 | **v0.8.0** | 綜合壓力基準測試、完整文件同步、`MIGRATION_FROM_OGRE.md` 與三端實機最終稽核 | 已完成（v0.8.0 本機提交） |
 | **v0.9.0** | Release Candidate 硬化：glTF sRGB / Linear 修正、行動端貼圖解碼閉環、複合 `.glb` 與 Worker E2E、CI / Release 與套件封裝修復 | 已完成（v0.9.0 本機提交） |
 | **v1.0.0** | SemVer API 凍結、跨平台 Release 永久資產掛載、開源倉庫標準化與 GitHub 首次公開推送 | 已完成（v1.0.0 正式發佈） |
+| **v1.0.1** | 三輪全棧深度稽核修復（解析器安全邊界、WGSL 一致性與 `NaN` 防護、GPU GC 修正、iOS / Android 記憶體與手勢硬化、Node 24 CI） | 已完成（v1.0.1 正式發佈） |
+| **v1.0.2** | 階段 A 生態分發閉環：遠端 SwiftPM `Package.swift`（修正根目錄 XCFramework 壓縮格式與 SHA-256 校驗）、Android `maven-publish`（GitHub Packages）、npm 專用 README 與四端安裝文件 | 已完成（v1.0.2 正式發佈） |
+| **v1.1.0（規劃中）** | 階段 B 渲染品質升級：HDRI Skybox 通道、多級 Kawase Bloom、可選 MSAA 4x、聚光燈陰影、glTF `KHR_texture_transform` / `TANGENT` 與可選 KTX2 BasisU 模組 | 規劃中 |
+| **v1.2.0（規劃中）** | 階段 C 效能剖析與生態擴充：GPU `TIMESTAMP_QUERY` 耗時分析、真實 glTF 黃金影像 CI 回歸、獨立 `ogre-physics-rapier` 物理外掛與多框架啟動樣板 | 規劃中 |
 
 > 專案策略紀錄：`v0.1.0` 至 `v0.9.0` 全部於本機完成開發、封版與三端實機驗證，並於 `v1.0.0` 正式凍結公開 API 後統一推送至 GitHub 與啟用 CI / Pages / Release。
 
@@ -98,3 +102,24 @@
 1. 凍結 SemVer 1.0.0 公開 API（`ogre-core`、`ogre-assets`、`ogre-render`、`@ogre-wm/sdk`、C-ABI / Swift / Kotlin），補齊 crates.io `readme`/`keywords`/`categories` 與 `SECURITY.md` / Issue / PR 範本。
 2. 升級 `release.yml` 自動建立 GitHub Release 並永久掛載 `OgreMobile.xcframework.zip`、`ogre-sdk-release.aar` 與 `ogre-wm-sdk-1.0.0.tgz`。
 3. 清除全部文件中之本機絕對路徑為 GitHub 相對連結，通過三端實機與自動化終審並推送至 GitHub 公開倉庫。
+
+---
+
+## 四、 後 v1.0 演進計畫（v1.0.1 至 v1.2.0）
+
+### v1.0.1：全棧深度稽核與安全硬化（已完成）
+1. 完成 Rust 解析器溢位 / OOM / 循環骨架防護、WGSL 一致性與 `safe_normalize` 修正、按需上傳 GPU 資源 GC 修復，以及 iOS `DisplayLinkProxy` 與 Android 多指手勢 / 直通 Alpha 硬化。
+2. 全工作流升級至原生 Node 24 Actions 與 `wasm-pack v0.15.2`，消除全部 Node 20 警告，達成 `CI`、`Pages` 與 `Release` 全綠。
+
+### v1.0.2：階段 A 生態分發閉環（已完成）
+1. 新增 [package-ios-xcframework.sh](../scripts/package-ios-xcframework.sh) 修正 `OgreMobile.xcframework.zip` 頂層目錄結構（使 `OgreMobile.xcframework/Info.plist` 位於壓縮檔根目錄），並將 [Package.swift](../Package.swift) 切換為遠端 `.binaryTarget(url:checksum:)` 通過真實 `swift package resolve` 驗證。
+2. 為 Android `:ogre-sdk` 補齊 `maven-publish`（含 `sourcesJar`、MIT POM 與 GitHub Packages Maven Registry 自動發佈），並為 `@ogre-wm/sdk` 新增專用 [packages/sdk/README.md](../packages/sdk/README.md)。
+3. 驗證 `ogre-core`、`ogre-assets` 與 `ogre-render` crates.io 封裝預演，並於 `README.md` 補齊 CI / Pages / Release 狀態徽章與四端標準安裝指南。
+
+### v1.1.0：階段 B 渲染品質與資產標準升級（規劃中）
+1. 新增複用 Split-Sum IBL 環境貼圖之 HDRI Skybox 通道、多級 Kawase Bloom 與可選 MSAA 4x（WebGL 2 自動降級 1x + FXAA）。
+2. 補齊聚光燈透視陰影投影、glTF `KHR_texture_transform` / `KHR_materials_unlit` / 頂點 `TANGENT` 直讀，以及 Feature-Gated KTX2 BasisU / Zstd 轉碼模組。
+
+### v1.2.0：階段 C GPU 剖析、黃金影像與生態外掛（規劃中）
+1. 接入可選 `wgpu::Features::TIMESTAMP_QUERY`，於 Web Inspector 與行動端 HUD 顯示 Shadow / PBR / PostProcess 分段毫秒耗時與常駐資源統計。
+2. 建立標準 Khronos glTF 範例展示與 SSIM 黃金影像回歸 CI，並提供獨立 `ogre-physics-rapier` 外掛與多框架最小啟動樣板。

@@ -1,6 +1,6 @@
 {
   "name": "@ogre-wm/sdk",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Cross-platform OGRE-style 3D rendering SDK powered by Rust wgpu WebAssembly (WebGPU & WebGL 2)",
   "license": "MIT",
   "keywords": [
@@ -28,6 +28,7 @@
     "!dist/**/*.test.*",
     "wasm-webgpu",
     "wasm-webgl",
+    "README.md",
     "LICENSE"
   ],
   "main": "./dist/index.js",

@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.0.2 (2026-12-23)
+
+### 階段 A 跨平台套件生態分發閉環
+* **iOS SwiftPM 遠端二進位正式化**：
+  * 新增 [package-ios-xcframework.sh](scripts/package-ios-xcframework.sh)，確保 `OgreMobile.xcframework/` 位於壓縮檔根目錄（無 `__MACOSX` 殘留）並輸出 `swift package compute-checksum` SHA-256 驗證檔，修正舊版壓縮檔含 `apps/mobile-shell/ios/build/` 巢狀路徑導致 Xcode SPM 無法解析之問題。
+  * 將 [Package.swift](Package.swift) 由本機 `path` 切換為遠端 GitHub Release `.binaryTarget(url:checksum:)`，外部 iOS 專案可零本機 Rust 工具鏈直接透過 Xcode / SwiftPM 導入。
+* **Android Maven 封裝與 GitHub Packages 自動發佈**：
+  * [ogre-sdk/build.gradle.kts](apps/mobile-shell/android/ogre-sdk/build.gradle.kts) 新增 `maven-publish` 外掛、`singleVariant("release") { withSourcesJar() }`、MIT POM 中繼資料與 GitHub Packages Maven Registry 目標（`org.ogrewm:ogre-sdk:1.0.2`），並由 [sync-version.sh](scripts/sync-version.sh) 自動同步版號。
+  * [release.yml](.github/workflows/release.yml) 加入 `packages: write` 權限，於 Tag 發佈時自動將 `:ogre-sdk` 推送至 GitHub Packages、執行 `crates.io` 打包預演，並保留與 `Package.swift` SHA-256 一致之 `OgreMobile.xcframework.zip`。
+* **Web npm 封裝完善與文件升級**：
+  * 新增 [packages/sdk/README.md](packages/sdk/README.md) 並納入 `@ogre-wm/sdk` tarball；更新 [README.md](README.md) 加入 CI / Pages / Release / MIT 徽章與四端一鍵安裝指南，同步更新 [ROADMAP.md](docs/ROADMAP.md) 後 `v1.0` 演進藍圖。
+
 ## v1.0.1 (2026-12-23)
 
 ### 深度稽核安全加固、渲染管線修正與行動端防洩漏

@@ -1,6 +1,14 @@
 # OgreWM（OGRE for Web & Mobile）
 
-OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotlin 高階封裝的開源跨平台 3D 渲染引擎（目前正式版本：`v1.0.1`）。
+[![CI](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/ci.yml/badge.svg)](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/ci.yml)
+[![Deploy Playground](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/pages.yml/badge.svg)](https://roadwalkertt.github.io/ogre-web-mobile/)
+[![Release](https://img.shields.io/github/v/release/RoadWalkerTT/ogre-web-mobile)](https://github.com/RoadWalkerTT/ogre-web-mobile/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotlin 高階封裝的開源跨平台 3D 渲染引擎（目前正式版本：`v1.0.2`）。
+
+* **線上互動 WebGPU / WebGL 2 Playground**：https://roadwalkertt.github.io/ogre-web-mobile/
+* **跨平台正式發行版資產**：https://github.com/RoadWalkerTT/ogre-web-mobile/releases
 
 專案採取混合架構定位：
 1. **對外開發介面**：沿用經典 OGRE 場景圖概念（`OgreRoot`、`SceneManager`、`SceneNode`、`Entity`、`Camera`、`Light`），面向 Web 開發者提供型別安全的 TypeScript SDK（`@ogre-wm/sdk`，內含 React / Vue 元件封裝、`OffscreenCanvas` Web Worker 與 WebXR 控制器），並向行動端提供原生 Swift（SPM `XCFramework`）與 Kotlin（多 ABI Android `.aar`）。
@@ -46,7 +54,59 @@ ogre-web-mobile/
 
 ---
 
-## 快速開始
+## 安裝方式（Web / Rust / iOS / Android）
+
+### 1. Web（`@ogre-wm/sdk`）
+
+```bash
+# 直接透過 GitHub Release 產物安裝（零本機 Rust 工具鏈需求）
+npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.2/ogre-wm-sdk-1.0.2.tgz
+
+# 若已啟用 npm Registry 同步，亦可直接安裝：
+# npm install @ogre-wm/sdk
+```
+
+### 2. Rust 核心（`ogre-core` / `ogre-assets` / `ogre-render`）
+
+```toml
+[dependencies]
+ogre-core = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.2" }
+ogre-assets = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.2" }
+ogre-render = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.2" }
+```
+
+### 3. iOS（Swift Package Manager，支援 Metal）
+
+於 Xcode `Package Dependencies` 或 `Package.swift` 加入：
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/RoadWalkerTT/ogre-web-mobile.git", from: "1.0.2")
+]
+```
+
+> `Package.swift` 透過遠端 `.binaryTarget(url:checksum:)` 自動下載已驗證之 `OgreMobile.xcframework.zip`，無須於本機建置 Rust 工具鏈。
+
+### 4. Android（Gradle Maven / 多 ABI `.aar`，支援 Vulkan 與 GLES 降級）
+
+可從 GitHub Release 直接下載 `ogre-sdk-release.aar`（內含 16 KB 分頁對齊 `arm64-v8a` 與 `armeabi-v7a`），或透過 GitHub Packages Maven Registry 引用：
+
+```kotlin
+repositories {
+    maven {
+        url = uri("https://maven.pkg.github.com/RoadWalkerTT/ogre-web-mobile")
+    }
+}
+dependencies {
+    implementation("org.ogrewm:ogre-sdk:1.0.2")
+}
+```
+
+> 自動化公網同步說明：[release.yml](.github/workflows/release.yml) 每次推送 `v*.*.*` Tag 會自動發佈 GitHub Release 資產與 Android GitHub Packages；於倉庫 Secrets 補齊 `NPM_TOKEN` 與 `CARGO_REGISTRY_TOKEN` 後，將同步自動發佈至 npmjs 與 crates.io。
+
+---
+
+## 從原始碼建置與驗證
 
 ### 1. 驗證 Rust 核心、GPU 離屏像素回歸與壓力基準
 
@@ -72,8 +132,9 @@ npm run dev:web
 
 ```bash
 ./scripts/build-ios.sh
+./scripts/package-ios-xcframework.sh
 ./scripts/build-android.sh
-./scripts/sync-version.sh 1.0.1
+./scripts/sync-version.sh 1.0.2
 ```
 
 ---
