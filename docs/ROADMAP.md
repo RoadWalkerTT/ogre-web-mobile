@@ -12,8 +12,14 @@
 | **Milestone 1** | Web 真實 GPU 渲染閉環、雙 WASM 套件瘦身（209.2 KB gzip）與 Orbit 相機 | 已完成 |
 | **Milestone 2** | Cook-Torrance GGX PBR、紋理與 KTX2、Shadow Map、glTF 階層與蒙皮、OGRE `.material`/`.mesh.xml`/`.scene` | 已完成 |
 | **Milestone 3** | 行動端 Surface 生命週期狀態機、Swift/Kotlin SDK、SPM `Package.swift`、iOS XCFramework 與 Android `.so` 交叉編譯 | 已完成 |
-| **Milestone 4** | Compositor 後處理（ACES / Bloom / FXAA）、GPU Instancing、Playground & Inspector、Release CI 與基準報告 | 已完成 |
-| **Phase 2 (v0.2.0)** | GPU 硬體骨骼蒙皮動畫、Split-Sum HDRI IBL + BRDF LUT、KTX2 硬體壓縮紋理、3D 射線拾取與行動端 API 對齊 | 已完成 |
+| **Milestone 4** | Compositor 後處理（ACES / Bloom / FXAA）、GPU Instancing、Playground & Inspector、Release CI 與基準報告 | 已完成（v0.1.0 本機提交） |
+| **Phase 2 (v0.2.0)** | GPU 硬體骨骼蒙皮動畫、Split-Sum HDRI IBL + BRDF LUT、KTX2 硬體壓縮紋理、3D 射線拾取與行動端 API 對齊 | 已完成（v0.2.0 本機提交） |
+| **v0.3.0** | 行動端互動 HUD 對齊、多 ABI Android `.aar` 打包、React / Vue 元件封裝與本機套件發佈預演 | 規劃中（本機驗證） |
+| **v0.4.0** | Cascaded Shadow Maps（CSM）、進階 PBR（Clearcoat / Double-Sided / Morph Targets / Inverse-Transpose Normal）、GPU 資源生命週期 GC 與 LOD | 規劃中（本機驗證） |
+| **v0.5.0** | OGRE `.skeleton`/`.particle`/`.compositor` 擴充、`OffscreenCanvas` Worker、可選物理介面與視覺化除錯層 | 規劃中（本機驗證） |
+| **v1.0.0** | SemVer API 凍結、大型複雜 glTF 場景壓力基準、GitHub 公開倉庫首推、CI / Pages / Release 上線與三端套件庫上架 | 規劃中（唯一對外推送節點） |
+
+> 專案策略約束：所有 `v0.1.0` 至 `v0.5.0` 開發與三端驗證均在本機 Git 倉庫完成並以本機 Tag 封版，待 `v1.0.0` 全部驗收通過後再統一推送至 GitHub 與公開發佈。
 
 ---
 
@@ -39,3 +45,32 @@
 2. 實作 GPU Instancing 批次器（`VertexStepMode::Instance`）與視錐裁剪（`Frustum` / `Aabb`），50,000 節點單幀 CPU 處理僅 0.987 ms。
 3. 完成互動式 Web Playground 與 Scene Graph Inspector（[index.html](../apps/web-demo/index.html) / [main.ts](../apps/web-demo/src/main.ts)）。
 4. 完成 CI 體積預算卡關（[ci.yml](../.github/workflows/ci.yml)）、Tag 自動發佈工作流（[release.yml](../.github/workflows/release.yml)）與實測基準報告（[BENCHMARKS.md](BENCHMARKS.md)）。
+
+### Phase 2（v0.2.0）：GPU 硬體蒙皮、Split-Sum IBL 與射線拾取（已完成）
+1. 實作 64 關節 GPU 骨骼蒙皮管線（`Vertex` 56 bytes、`SkinUniform` 4096 bytes）、`AnimationPlayer` 雙片段 Cross-Fade 與 Metal 離屏蒙皮像素回歸測試。
+2. 實作零依賴 Radiance `.hdr` 解析器、5 層預濾波環境貼圖與 64x64 GGX BRDF LUT（[ibl.rs](../crates/ogre-render/src/ibl.rs)），以及 KTX2 Level-Index 與 BC7 / ETC2 / ASTC 硬體壓縮紋理上傳。
+3. 完成 3D 射線拾取（`Camera::screen_point_to_ray` / `SceneManager::pick_entity_at_screen`）與 Web / iOS / Android 三端 API 對齊。
+
+---
+
+## 三、 後續本機開發計畫（v0.3.0 至 v1.0.0）
+
+### v0.3.0：行動端互動 HUD、多 ABI `.aar` 與框架封裝（本機驗證）
+1. iOS（SwiftUI）與 Android（Kotlin）Demo App 補齊互動控制面板（HDRI 環境切換、動畫 Cross-Fade、螢幕點擊拾取回饋、即時 FPS 與 Draw Call 統計）。
+2. Android 擴充為標準 `.aar` 函式庫打包（含 `arm64-v8a` + `armeabi-v7a` 且維持 `16 KB` 分頁對齊）。
+3. Web 新增 React / Vue 輕量元件封裝範例與本機 `npm pack` 套件結構驗證。
+
+### v0.4.0：進階渲染品質與大規模場景管理（本機驗證）
+1. 實作方向光 Cascaded Shadow Maps（CSM）與聚光燈陰影貼圖。
+2. 實作 PBR Clearcoat、Double-Sided 材質、Morph Targets 與非均勻縮放法線矩陣（Inverse-Transpose）。
+3. 實作 GPU Mesh / Texture / Material 動態卸載與參考計數 GC、LOD 自動切換與可選 KTX2 BasisU / Zstd 獨立轉碼模組。
+
+### v0.5.0：OGRE 生態深度相容、多執行緒與除錯層（本機驗證）
+1. 擴充 OGRE `.skeleton`、`.particle` 與 `.compositor` 腳本支援。
+2. 新增 Web `OffscreenCanvas` + Web Worker 背景渲染、WebXR 視口介面與可選物理橋接（Feature Gate）。
+3. 實作 Wireframe / AABB / Skeleton 視覺化除錯繪製層與 GPU Pass 耗時統計。
+
+### v1.0.0：API 凍結、真機壓力基準與 GitHub 首次公開推送
+1. 凍結 SemVer 公開 API（Rust crates、`@ogre-wm/sdk`、C-ABI / Swift / Kotlin）。
+2. 通過複雜 glTF 場景（如 `DamagedHelmet` / `Sponza` / 多蒙皮角色）在 Web / iOS / Android 的穩定 `60 FPS` 壓力基準測試。
+3. 執行唯一對外發佈節點：建立 GitHub 公開倉庫並推送完整提交歷史與 `v1.0.0` Tag，啟用 GitHub Actions CI、GitHub Pages 線上 Playground 與三端套件庫發佈。
