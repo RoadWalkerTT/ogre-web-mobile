@@ -1,3 +1,6 @@
+export { mountOgreForReact } from "./adapters/react.js";
+export type { MountedOgreSession, OgreMountOptions } from "./adapters/react.js";
+export { createOgreVueDirective, mountOgreForVue } from "./adapters/vue.js";
 export { OgreRoot } from "./engine.js";
 export { OrbitCameraController } from "./orbit-camera.js";
 export type { OrbitCameraOptions } from "./orbit-camera.js";

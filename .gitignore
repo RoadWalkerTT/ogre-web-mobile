@@ -17,6 +17,7 @@ pkg/
 apps/mobile-shell/ios/build/
 apps/mobile-shell/android/build/
 apps/mobile-shell/android/app/build/
+apps/mobile-shell/android/ogre-sdk/build/
 apps/mobile-shell/android/.gradle/
 apps/mobile-shell/android/local.properties
 apps/mobile-shell/android/jniLibs/

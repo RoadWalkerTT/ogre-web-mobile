@@ -1,6 +1,7 @@
 package org.ogrewm.mobile
 
 import android.content.Context
+import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
@@ -8,13 +9,31 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 
 /**
- * Type-safe Android SurfaceView shell forwarding ANativeWindow lifecycle events,
- * foreground/background pauses, and touch orbit/pinch gestures to `crates/ogre-mobile`.
+ * Type-safe Android SurfaceView SDK forwarding ANativeWindow lifecycle events,
+ * foreground/background pauses, touch orbit/pinch gestures, and tap raycast picking
+ * to `crates/ogre-mobile`.
  */
 class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     private var enginePtr: Long = 0L
     private var lastTouchX: Float = 0f
     private var lastTouchY: Float = 0f
+
+    var onEntityPicked: ((Long) -> Unit)? = null
+
+    private val tapDetector = GestureDetector(
+        context,
+        object : GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                if (enginePtr != 0L && width > 0 && height > 0) {
+                    val nx = (e.x / width.toFloat()).coerceIn(0f, 1f)
+                    val ny = (e.y / height.toFloat()).coerceIn(0f, 1f)
+                    val hit = nativePickScreenPoint(enginePtr, nx, ny)
+                    onEntityPicked?.invoke(hit)
+                }
+                return true
+            }
+        }
+    )
 
     private val scaleDetector = ScaleGestureDetector(
         context,
@@ -105,6 +124,7 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        tapDetector.onTouchEvent(event)
         scaleDetector.onTouchEvent(event)
         if (!scaleDetector.isInProgress && enginePtr != 0L) {
             when (event.actionMasked) {

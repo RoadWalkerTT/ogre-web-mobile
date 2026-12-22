@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { createOgreVueDirective, mountOgreForReact } from "./index.js";
 import { OgreRoot } from "./engine.js";
 
 describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
@@ -73,5 +74,32 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
     const root = await OgreRoot.create({ sceneName: "AsyncHeadless" });
     assert.equal(root.backend, "headless");
     assert.equal(root.renderOneFrame().frameIndex, 1);
+  });
+
+  it("mounts and disposes React and Vue adapters cleanly", async () => {
+    const fakeCanvas = {
+      width: 640,
+      height: 360,
+      clientWidth: 640,
+      clientHeight: 360,
+      getContext: () => null,
+    } as unknown as HTMLCanvasElement;
+
+    let readyRoot: OgreRoot | null = null;
+    const session = mountOgreForReact(fakeCanvas, {
+      sceneName: "ReactAdapterTest",
+      orbit: false,
+      onReady: (r) => {
+        readyRoot = r;
+      },
+    });
+    const resolved = await session.ready;
+    assert.ok(resolved !== null);
+    assert.strictEqual(resolved, readyRoot);
+    session.dispose();
+
+    const vueDir = createOgreVueDirective();
+    vueDir.mounted(fakeCanvas, { value: { sceneName: "VueAdapterTest", orbit: false } });
+    vueDir.beforeUnmount(fakeCanvas);
   });
 });

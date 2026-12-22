@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "OgreWMDemo"
-include(":app")
+include(":ogre-sdk", ":app")

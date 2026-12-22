@@ -1,13 +1,26 @@
 {
   "name": "@ogre-wm/sdk",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "type": "module",
+  "files": [
+    "dist",
+    "wasm-webgpu",
+    "wasm-webgl"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./adapters/react": {
+      "types": "./dist/adapters/react.d.ts",
+      "import": "./dist/adapters/react.js"
+    },
+    "./adapters/vue": {
+      "types": "./dist/adapters/vue.d.ts",
+      "import": "./dist/adapters/vue.js"
     },
     "./wasm-webgpu": {
       "types": "./wasm-webgpu/ogre_wasm.d.ts",
