@@ -61,10 +61,11 @@ pub async fn render_offscreen_rgba(
     textures: &[TextureData],
     compositor: CompositorConfig,
 ) -> Result<OffscreenFrame, RenderError> {
-    render_offscreen_rgba_skinned(config, scene, meshes, materials, textures, compositor, &[]).await
+    render_offscreen_rgba_multi_skin(config, scene, meshes, materials, textures, compositor, &[])
+        .await
 }
 
-/// Offscreen GPU render helper accepting an optional joint matrix palette for hardware skinning tests.
+/// Offscreen GPU render helper accepting a single skeleton palette (bound to slot `1`).
 pub async fn render_offscreen_rgba_skinned(
     config: &RenderConfig,
     scene: &mut SceneManager,
@@ -73,6 +74,28 @@ pub async fn render_offscreen_rgba_skinned(
     textures: &[TextureData],
     compositor: CompositorConfig,
     skin_matrices: &[Mat4],
+) -> Result<OffscreenFrame, RenderError> {
+    let palettes = if skin_matrices.is_empty() {
+        Vec::new()
+    } else {
+        vec![skin_matrices.to_vec()]
+    };
+    render_offscreen_rgba_multi_skin(
+        config, scene, meshes, materials, textures, compositor, &palettes,
+    )
+    .await
+}
+
+/// Offscreen GPU render helper supporting multiple independent dynamic-offset skeleton palettes
+/// (slot `0` = identity, slots `1..=palettes.len()` = per-character skinning palettes).
+pub async fn render_offscreen_rgba_multi_skin(
+    config: &RenderConfig,
+    scene: &mut SceneManager,
+    meshes: &[MeshData],
+    materials: &[PbrMaterial],
+    textures: &[TextureData],
+    compositor: CompositorConfig,
+    skin_palettes: &[Vec<Mat4>],
 ) -> Result<OffscreenFrame, RenderError> {
     let w = config.width.max(1);
     let h = config.height.max(1);
@@ -231,17 +254,28 @@ pub async fn render_offscreen_rgba_skinned(
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let skin_u = SkinUniform::from_matrices(skin_matrices);
+    let skin_stride = align_up(size_of::<SkinUniform>() as u64, align);
+    let skin_slots = (skin_palettes.len() + 1).max(2);
+    let mut skin_staging = vec![0u8; (skin_stride as usize) * skin_slots];
+    let id_skin = SkinUniform::identity();
+    let id_bytes = bytemuck::bytes_of(&id_skin);
+    skin_staging[0..id_bytes.len()].copy_from_slice(id_bytes);
+    for (idx, mats) in skin_palettes.iter().enumerate() {
+        let su = SkinUniform::from_matrices(mats);
+        let b = bytemuck::bytes_of(&su);
+        let off = (idx + 1) * (skin_stride as usize);
+        skin_staging[off..off + b.len()].copy_from_slice(b);
+    }
     let skin_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("SkinBuf"),
-        size: size_of::<SkinUniform>() as u64,
+        size: skin_staging.len() as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     queue.write_buffer(&cam_buf, 0, bytemuck::bytes_of(&cam_u));
     queue.write_buffer(&light_buf, 0, bytemuck::bytes_of(&light_u));
     queue.write_buffer(&post_buf, 0, bytemuck::bytes_of(&post_u));
-    queue.write_buffer(&skin_buf, 0, bytemuck::bytes_of(&skin_u));
+    queue.write_buffer(&skin_buf, 0, &skin_staging);
 
     let ibl = GpuIblResources::new(device, queue, compositor.environment);
 
@@ -298,7 +332,7 @@ pub async fn render_offscreen_rgba_skinned(
                 visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
+                    has_dynamic_offset: true,
                     min_binding_size: NonZeroU64::new(size_of::<SkinUniform>() as u64),
                 },
                 count: None,
@@ -319,7 +353,11 @@ pub async fn render_offscreen_rgba_skinned(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: skin_buf.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &skin_buf,
+                    offset: 0,
+                    size: NonZeroU64::new(size_of::<SkinUniform>() as u64),
+                }),
             },
         ],
     });
@@ -368,7 +406,7 @@ pub async fn render_offscreen_rgba_skinned(
                 visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
+                    has_dynamic_offset: true,
                     min_binding_size: NonZeroU64::new(size_of::<SkinUniform>() as u64),
                 },
                 count: None,
@@ -423,7 +461,11 @@ pub async fn render_offscreen_rgba_skinned(
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: skin_buf.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &skin_buf,
+                    offset: 0,
+                    size: NonZeroU64::new(size_of::<SkinUniform>() as u64),
+                }),
             },
             wgpu::BindGroupEntry {
                 binding: 5,
@@ -823,9 +865,14 @@ pub async fn render_offscreen_rgba_skinned(
             );
             sp.set_scissor_rect(tile_x, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
             let dyn_off = (cascade_idx as u32) * (cascade_stride as u32);
-            sp.set_bind_group(0, &shadow_bg, &[dyn_off]);
             for batch in batches {
+                if !batch.cast_shadows {
+                    continue;
+                }
                 if let Some(gm) = gpu_meshes.get(&batch.mesh_id.0) {
+                    let s_slot = (batch.skin_index as usize).min(skin_slots - 1) as u32;
+                    let s_off = s_slot * (skin_stride as u32);
+                    sp.set_bind_group(0, &shadow_bg, &[dyn_off, s_off]);
                     sp.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
                     sp.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     sp.draw_indexed(
@@ -866,13 +913,15 @@ pub async fn render_offscreen_rgba_skinned(
             occlusion_query_set: None,
         });
         rp.set_pipeline(&pbr_pipe);
-        rp.set_bind_group(0, &frame_bg, &[]);
         if !instances.is_empty() {
             rp.set_vertex_buffer(1, inst_buf.slice(..));
         }
         for (slot, batch) in batches.iter().enumerate() {
             if let Some(gm) = gpu_meshes.get(&batch.mesh_id.0) {
+                let s_slot = (batch.skin_index as usize).min(skin_slots - 1) as u32;
+                let s_off = s_slot * (skin_stride as u32);
                 let offset = (slot as u32) * (mat_stride as u32);
+                rp.set_bind_group(0, &frame_bg, &[s_off]);
                 rp.set_bind_group(1, &batch_bgs[slot], &[offset]);
                 rp.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
                 rp.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -1080,6 +1129,7 @@ mod tests {
         let root = sm.root_scene_node();
         let node = sm.create_scene_node(root, "SkinnedBeam").unwrap();
         let entity = sm.create_entity("BeamEntity", MeshId(0), MaterialId(0));
+        sm.set_entity_skin(entity, Some(1)).unwrap();
         sm.attach_entity_to_node(entity, node).unwrap();
 
         let meshes = vec![MeshData::skinned_beam("TestBeam", 8)];
@@ -1206,6 +1256,108 @@ mod tests {
             "expected clearcoat + morphed larger silhouette to increase luminance ({} vs {})",
             coat_frame.mean_luma(),
             matte_frame.mean_luma()
+        );
+    }
+
+    #[test]
+    fn gpu_v06_multi_skeleton_independent_deformation() {
+        let mut sm = SceneManager::new("MultiSkinTest");
+        sm.create_camera("Cam", 1.0);
+        if let Some(cam) = sm.active_camera_mut() {
+            cam.position = Vec3::new(0.0, 1.2, 6.0);
+            cam.target = Vec3::new(0.0, 1.2, 0.0);
+        }
+        sm.create_light(Light::directional(
+            "Sun",
+            Vec3::new(-0.2, -0.6, -0.7),
+            Vec3::ONE,
+            2.2,
+        ));
+        let root = sm.root_scene_node();
+
+        let left_node = sm.create_scene_node(root, "LeftChar").unwrap();
+        sm.nodes_mut()
+            .set_position(left_node, Vec3::new(-1.2, 0.0, 0.0))
+            .unwrap();
+        let left_ent = sm.create_entity("LeftBeam", MeshId(0), MaterialId(0));
+        sm.set_entity_skin(left_ent, Some(1)).unwrap();
+        sm.attach_entity_to_node(left_ent, left_node).unwrap();
+
+        let right_node = sm.create_scene_node(root, "RightChar").unwrap();
+        sm.nodes_mut()
+            .set_position(right_node, Vec3::new(1.2, 0.0, 0.0))
+            .unwrap();
+        let right_ent = sm.create_entity("RightBeam", MeshId(0), MaterialId(0));
+        sm.set_entity_skin(right_ent, Some(2)).unwrap();
+        sm.attach_entity_to_node(right_ent, right_node).unwrap();
+
+        let meshes = vec![MeshData::skinned_beam("CharBeam", 8)];
+        let materials = vec![PbrMaterial {
+            name: "MultiSkinCyan".to_string(),
+            base_color: [0.2, 0.85, 0.9, 1.0],
+            roughness: 0.35,
+            ..PbrMaterial::default()
+        }];
+
+        let (skel, clips) = ogre_assets::Skeleton::procedural_wave_rig();
+        let pose_left = skel.evaluate_skin_matrices(Some(&clips[0]), 0.0);
+        let pose_right = skel.evaluate_skin_matrices(Some(&clips[0]), 1.0);
+
+        let cfg = RenderConfig {
+            width: 64,
+            height: 64,
+            clear_color: [0.02, 0.02, 0.04, 1.0],
+            ..RenderConfig::default()
+        };
+
+        let Ok(same_pose_frame) = pollster::block_on(render_offscreen_rgba_multi_skin(
+            &cfg,
+            &mut sm,
+            &meshes,
+            &materials,
+            &[],
+            CompositorConfig::default(),
+            &[pose_left.clone(), pose_left.clone()],
+        )) else {
+            return;
+        };
+        let split_pose_frame = pollster::block_on(render_offscreen_rgba_multi_skin(
+            &cfg,
+            &mut sm,
+            &meshes,
+            &materials,
+            &[],
+            CompositorConfig::default(),
+            &[pose_left, pose_right],
+        ))
+        .unwrap();
+
+        // Right half (x >= 32) must change substantially while left half (x < 32) stays identical!
+        let mut left_diff = 0usize;
+        let mut right_diff = 0usize;
+        for y in 0..64 {
+            for x in 0..64 {
+                let a = same_pose_frame.pixel(x, y);
+                let b = split_pose_frame.pixel(x, y);
+                let changed = a[0].abs_diff(b[0]) > 20
+                    || a[1].abs_diff(b[1]) > 20
+                    || a[2].abs_diff(b[2]) > 20;
+                if changed {
+                    if x < 32 {
+                        left_diff += 1;
+                    } else {
+                        right_diff += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            right_diff > 20,
+            "expected right skeleton (slot 2) to deform independently (right_diff={right_diff})"
+        );
+        assert!(
+            left_diff < 5,
+            "expected left skeleton (slot 1) to stay unaffected (left_diff={left_diff})"
         );
     }
 }

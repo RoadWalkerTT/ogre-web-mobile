@@ -42,14 +42,17 @@ pub struct DrawCommand {
     pub mesh_id: MeshId,
     pub material_id: MaterialId,
     pub world_matrix: [[f32; 4]; 4],
+    pub skin_index: u32,
     pub cast_shadows: bool,
 }
 
-/// Contiguous instanced draw batch sharing the same `(mesh_id, material_id)`.
+/// Contiguous instanced draw batch sharing `(mesh_id, material_id, skin_index, cast_shadows)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstancedBatch {
     pub mesh_id: MeshId,
     pub material_id: MaterialId,
+    pub skin_index: u32,
+    pub cast_shadows: bool,
     pub first_instance: u32,
     pub instance_count: u32,
 }
@@ -110,6 +113,8 @@ impl RenderQueue {
         self.batches.push(InstancedBatch {
             mesh_id,
             material_id,
+            skin_index: 0,
+            cast_shadows: false,
             first_instance: first,
             instance_count: matrices.len() as u32,
         });
@@ -120,8 +125,15 @@ impl RenderQueue {
         self.instances.clear();
         self.batches.clear();
 
-        // Sort by (material_id, mesh_id) to maximize pipeline state coherence and GPU instancing.
-        raw.sort_unstable_by_key(|item| (item.material_id.0, item.mesh_id.0));
+        // Sort by (material_id, mesh_id, skin_index, cast_shadows) for coherent GPU instancing.
+        raw.sort_unstable_by_key(|item| {
+            (
+                item.material_id.0,
+                item.mesh_id.0,
+                item.skin_index,
+                item.cast_shadows,
+            )
+        });
 
         for item in raw {
             let cols = item.world_matrix.to_cols_array_2d();
@@ -129,12 +141,17 @@ impl RenderQueue {
                 mesh_id: item.mesh_id,
                 material_id: item.material_id,
                 world_matrix: cols,
+                skin_index: item.skin_index,
                 cast_shadows: item.cast_shadows,
             });
             self.instances.push(InstanceData::from_cols_array_2d(cols));
 
             if let Some(last) = self.batches.last_mut() {
-                if last.mesh_id == item.mesh_id && last.material_id == item.material_id {
+                if last.mesh_id == item.mesh_id
+                    && last.material_id == item.material_id
+                    && last.skin_index == item.skin_index
+                    && last.cast_shadows == item.cast_shadows
+                {
                     last.instance_count += 1;
                     continue;
                 }
@@ -143,6 +160,8 @@ impl RenderQueue {
             self.batches.push(InstancedBatch {
                 mesh_id: item.mesh_id,
                 material_id: item.material_id,
+                skin_index: item.skin_index,
+                cast_shadows: item.cast_shadows,
                 first_instance: first,
                 instance_count: 1,
             });

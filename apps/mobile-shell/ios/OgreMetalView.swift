@@ -99,6 +99,26 @@ public final class OgreMobileEngine {
         return ogre_mobile_pick_screen_point(h, normX, normY)
     }
 
+    public func pendingImageCount() -> UInt32 {
+        guard let h = handle else { return 0 }
+        return ogre_mobile_pending_image_count(h)
+    }
+
+    @discardableResult
+    public func replaceTextureRgba(
+        textureId: UInt32,
+        width: UInt32,
+        height: UInt32,
+        rgbaData: Data,
+        srgb: Bool = true
+    ) -> Int32 {
+        guard let h = handle else { return -1 }
+        return rgbaData.withUnsafeBytes { rawBuf in
+            guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+            return ogre_mobile_replace_texture_rgba(h, textureId, width, height, ptr, rgbaData.count, srgb)
+        }
+    }
+
     @discardableResult
     public func renderOneFrame() -> UInt32 {
         guard let h = handle else { return 0 }

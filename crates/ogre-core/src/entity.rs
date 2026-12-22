@@ -29,6 +29,8 @@ pub struct Entity {
     pub local_bounds: Aabb,
     pub lod_levels: Vec<LodLevel>,
     pub attached_node: Option<NodeHandle>,
+    /// Optional 1-based skeleton palette index (`None` => slot `0`, identity / unskinned).
+    pub skin_index: Option<u32>,
     pub visible: bool,
     pub cast_shadows: bool,
 }

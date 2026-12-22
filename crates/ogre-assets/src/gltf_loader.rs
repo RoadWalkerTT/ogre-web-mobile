@@ -15,6 +15,7 @@ pub struct SceneNodeDef {
     pub scale: [f32; 3],
     pub mesh_indices: Vec<usize>,
     pub material_indices: Vec<usize>,
+    pub skin_index: Option<usize>,
 }
 
 /// Raw embedded image bytes extracted from a `.glb` / data-URI `.gltf` asset
@@ -73,13 +74,30 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             },
             gltf::material::AlphaMode::Blend => AlphaMode::Blend,
         };
+        let (clearcoat, clearcoat_roughness) = mat
+            .extension_value("KHR_materials_clearcoat")
+            .map(|ext| {
+                let factor = ext
+                    .get("clearcoatFactor")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| (v as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let rough = ext
+                    .get("clearcoatRoughnessFactor")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| (v as f32).clamp(0.04, 1.0))
+                    .unwrap_or(0.15);
+                (factor, rough)
+            })
+            .unwrap_or((0.0, 0.15));
+
         materials.push(PbrMaterial {
             name: mat.name().unwrap_or("UnnamedGltfMaterial").to_string(),
             base_color: pbr.base_color_factor(),
             metallic: pbr.metallic_factor(),
             roughness: pbr.roughness_factor(),
-            clearcoat: 0.0,
-            clearcoat_roughness: 0.15,
+            clearcoat,
+            clearcoat_roughness,
             emissive: mat.emissive_factor(),
             double_sided: mat.double_sided(),
             alpha_mode,
@@ -225,6 +243,7 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             scale,
             mesh_indices,
             material_indices,
+            skin_index: node.skin().map(|s| s.index()),
         });
     }
 

@@ -23,6 +23,7 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const INITIAL_BATCH_CAPACITY: usize = 64;
 const INITIAL_INSTANCE_CAPACITY: usize = 256;
+const INITIAL_SKIN_CAPACITY: usize = 8;
 
 /// Live GPU memory residency telemetry for resource lifecycle auditing & GC.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -275,7 +276,13 @@ pub struct PbrRenderer {
     shadow_cascade_stride: u64,
     light_buffer: wgpu::Buffer,
     skin_buffer: wgpu::Buffer,
+    skin_stride: u64,
+    skin_capacity: usize,
+    skin_staging: Vec<u8>,
     ibl: GpuIblResources,
+    frame_bind_group_layout: wgpu::BindGroupLayout,
+    shadow_bind_group_layout: wgpu::BindGroupLayout,
+    shadow_sampler: wgpu::Sampler,
     frame_bind_group: wgpu::BindGroup,
     shadow_bind_group: wgpu::BindGroup,
 
@@ -518,14 +525,22 @@ impl PbrRenderer {
             mapped_at_creation: false,
         });
 
-        let initial_skin = SkinUniform::identity();
+        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(256));
+        let skin_stride = align_up(size_of::<SkinUniform>() as u64, alignment);
+        let skin_capacity = INITIAL_SKIN_CAPACITY;
+        let mut skin_staging = vec![0u8; (skin_stride as usize) * skin_capacity];
+        let identity_skin = SkinUniform::identity();
+        let id_bytes = bytemuck::bytes_of(&identity_skin);
+        for slot in 0..skin_capacity {
+            let off = slot * (skin_stride as usize);
+            skin_staging[off..off + id_bytes.len()].copy_from_slice(id_bytes);
+        }
         let skin_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("OgreWM Skin Palette Uniform"),
-            contents: bytemuck::bytes_of(&initial_skin),
+            label: Some("OgreWM Dynamic Skin Palette Buffer"),
+            contents: &skin_staging,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(256));
         let shadow_cascade_stride = align_up(size_of::<ShadowCascadeUniform>() as u64, alignment);
         let shadow_cascade_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("OgreWM CSM Cascade Uniforms"),
@@ -537,7 +552,7 @@ impl PbrRenderer {
         let default_compositor = CompositorConfig::default();
         let ibl = GpuIblResources::new(&device, &queue, default_compositor.environment);
 
-        // Shadow pass bind group layout (dynamic cascade uniform + skinning palette)
+        // Shadow pass bind group layout (dynamic cascade uniform + dynamic per-skeleton palette)
         let shadow_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("OgreWM Shadow BindGroupLayout"),
@@ -559,7 +574,7 @@ impl PbrRenderer {
                         visibility: wgpu::ShaderStages::VERTEX,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
+                            has_dynamic_offset: true,
                             min_binding_size: NonZeroU64::new(size_of::<SkinUniform>() as u64),
                         },
                         count: None,
@@ -567,26 +582,14 @@ impl PbrRenderer {
                 ],
             });
 
-        let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("OgreWM Shadow BindGroup"),
-            layout: &shadow_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &shadow_cascade_buffer,
-                        offset: 0,
-                        size: NonZeroU64::new(size_of::<ShadowCascadeUniform>() as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: skin_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let shadow_bind_group = create_shadow_bind_group(
+            &device,
+            &shadow_bind_group_layout,
+            &shadow_cascade_buffer,
+            &skin_buffer,
+        );
 
-        // Main PBR Group 0 layout (Camera + Lights + Shadow + Skin + Split-Sum IBL Env/BRDF)
+        // Main PBR Group 0 layout (Camera + Lights + Shadow + Dynamic Skin + Split-Sum IBL)
         let frame_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("OgreWM Frame BindGroupLayout"),
@@ -632,7 +635,7 @@ impl PbrRenderer {
                         visibility: wgpu::ShaderStages::VERTEX,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
+                            has_dynamic_offset: true,
                             min_binding_size: NonZeroU64::new(size_of::<SkinUniform>() as u64),
                         },
                         count: None,
@@ -666,44 +669,16 @@ impl PbrRenderer {
                 ],
             });
 
-        let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("OgreWM Frame BindGroup"),
-            layout: &frame_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: light_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: skin_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&ibl.env_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&ibl.brdf_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::Sampler(&ibl.sampler),
-                },
-            ],
-        });
+        let frame_bind_group = create_frame_bind_group(
+            &device,
+            &frame_bind_group_layout,
+            &camera_buffer,
+            &light_buffer,
+            &shadow_view,
+            &shadow_sampler,
+            &skin_buffer,
+            &ibl,
+        );
 
         // Main PBR Group 1 layout (Dynamic MaterialUniform + Albedo + Normal + ORM + Emissive + Sampler)
         let material_bind_group_layout =
@@ -1185,7 +1160,13 @@ impl PbrRenderer {
             shadow_cascade_stride,
             light_buffer,
             skin_buffer,
+            skin_stride,
+            skin_capacity,
+            skin_staging,
             ibl,
+            frame_bind_group_layout,
+            shadow_bind_group_layout,
+            shadow_sampler,
             frame_bind_group,
             shadow_bind_group,
             material_bind_group_layout,
@@ -1231,11 +1212,63 @@ impl PbrRenderer {
         Ok(())
     }
 
-    /// Uploads the active skeletal joint matrix palette (`<= 64` joints) for GPU hardware skinning.
+    /// Uploads the active skeletal joint matrix palette (`<= 64` joints) into slot `1`
+    /// (convenience wrapper for single-skeleton scenes).
     pub fn update_skin_matrices(&mut self, matrices: &[Mat4]) {
+        self.update_skin_palette(1, matrices);
+    }
+
+    /// Uploads an independent skeleton's joint matrix palette (`<= 64` joints) into dynamic `slot`.
+    /// Slot `0` is reserved for identity (unskinned meshes); animated characters use `1..N`.
+    pub fn update_skin_palette(&mut self, slot: u32, matrices: &[Mat4]) {
+        let slot_idx = slot as usize;
+        self.ensure_skin_capacity(slot_idx + 1);
         let uniform = SkinUniform::from_matrices(matrices);
+        let bytes = bytemuck::bytes_of(&uniform);
+        let offset = slot_idx * (self.skin_stride as usize);
+        self.skin_staging[offset..offset + bytes.len()].copy_from_slice(bytes);
         self.queue
-            .write_buffer(&self.skin_buffer, 0, bytemuck::bytes_of(&uniform));
+            .write_buffer(&self.skin_buffer, offset as u64, bytes);
+    }
+
+    fn ensure_skin_capacity(&mut self, required: usize) {
+        if required <= self.skin_capacity {
+            return;
+        }
+        let next_cap = required.next_power_of_two().max(INITIAL_SKIN_CAPACITY);
+        let old_cap = self.skin_capacity;
+        self.skin_staging
+            .resize(next_cap * (self.skin_stride as usize), 0);
+        let identity = SkinUniform::identity();
+        let id_bytes = bytemuck::bytes_of(&identity);
+        for slot in old_cap..next_cap {
+            let off = slot * (self.skin_stride as usize);
+            self.skin_staging[off..off + id_bytes.len()].copy_from_slice(id_bytes);
+        }
+        self.skin_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("OgreWM Dynamic Skin Palette Buffer"),
+                contents: &self.skin_staging,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        self.skin_capacity = next_cap;
+        self.shadow_bind_group = create_shadow_bind_group(
+            &self.device,
+            &self.shadow_bind_group_layout,
+            &self.shadow_cascade_buffer,
+            &self.skin_buffer,
+        );
+        self.frame_bind_group = create_frame_bind_group(
+            &self.device,
+            &self.frame_bind_group_layout,
+            &self.camera_buffer,
+            &self.light_buffer,
+            &self.shadow_view,
+            &self.shadow_sampler,
+            &self.skin_buffer,
+            &self.ibl,
+        );
     }
 
     pub fn set_clear_color(&mut self, r: f64, g: f64, b: f64, a: f64) {
@@ -1628,12 +1661,17 @@ impl PbrRenderer {
                 );
                 shadow_pass.set_scissor_rect(tile_x, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
                 let dyn_off = (cascade_idx as u32) * (self.shadow_cascade_stride as u32);
-                shadow_pass.set_bind_group(0, &self.shadow_bind_group, &[dyn_off]);
 
                 for batch in batches {
+                    if !batch.cast_shadows {
+                        continue;
+                    }
                     let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
                         continue;
                     };
+                    let skin_slot = (batch.skin_index as usize).min(self.skin_capacity - 1) as u32;
+                    let skin_off = skin_slot * (self.skin_stride as u32);
+                    shadow_pass.set_bind_group(0, &self.shadow_bind_group, &[dyn_off, skin_off]);
                     shadow_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
                     shadow_pass.set_index_buffer(
                         gpu_mesh.index_buffer.slice(..),
@@ -1672,7 +1710,6 @@ impl PbrRenderer {
 
             // 2a. Opaque PBR batches (depth write ON)
             scene_pass.set_pipeline(&self.pbr_pipeline);
-            scene_pass.set_bind_group(0, &self.frame_bind_group, &[]);
             if !instances.is_empty() {
                 scene_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
             }
@@ -1685,7 +1722,10 @@ impl PbrRenderer {
                 let Some(mat_bg) = self.material_bind_group_cache.get(&batch_keys[slot]) else {
                     continue;
                 };
+                let skin_slot = (batch.skin_index as usize).min(self.skin_capacity - 1) as u32;
+                let skin_off = skin_slot * (self.skin_stride as u32);
                 let mat_offset = (slot as u32) * (self.material_stride as u32);
+                scene_pass.set_bind_group(0, &self.frame_bind_group, &[skin_off]);
                 scene_pass.set_bind_group(1, mat_bg, &[mat_offset]);
                 scene_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
                 scene_pass
@@ -1698,7 +1738,6 @@ impl PbrRenderer {
             // 2a-ii. Double-sided opaque PBR batches (cull_mode: None)
             if !double_sided_slots.is_empty() {
                 scene_pass.set_pipeline(&self.pbr_double_sided_pipeline);
-                scene_pass.set_bind_group(0, &self.frame_bind_group, &[]);
                 for &slot in &double_sided_slots {
                     let batch = &batches[slot];
                     let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
@@ -1707,7 +1746,10 @@ impl PbrRenderer {
                     let Some(mat_bg) = self.material_bind_group_cache.get(&batch_keys[slot]) else {
                         continue;
                     };
+                    let skin_slot = (batch.skin_index as usize).min(self.skin_capacity - 1) as u32;
+                    let skin_off = skin_slot * (self.skin_stride as u32);
                     let mat_offset = (slot as u32) * (self.material_stride as u32);
+                    scene_pass.set_bind_group(0, &self.frame_bind_group, &[skin_off]);
                     scene_pass.set_bind_group(1, mat_bg, &[mat_offset]);
                     scene_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
                     scene_pass.set_index_buffer(
@@ -1723,7 +1765,6 @@ impl PbrRenderer {
             // 2b. Back-to-front Transparent PBR batches (depth write OFF, alpha blending ON)
             if !transparent_slots.is_empty() {
                 scene_pass.set_pipeline(&self.pbr_transparent_pipeline);
-                scene_pass.set_bind_group(0, &self.frame_bind_group, &[]);
                 for &(slot, _) in &transparent_slots {
                     let batch = &batches[slot];
                     let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
@@ -1732,7 +1773,10 @@ impl PbrRenderer {
                     let Some(mat_bg) = self.material_bind_group_cache.get(&batch_keys[slot]) else {
                         continue;
                     };
+                    let skin_slot = (batch.skin_index as usize).min(self.skin_capacity - 1) as u32;
+                    let skin_off = skin_slot * (self.skin_stride as u32);
                     let mat_offset = (slot as u32) * (self.material_stride as u32);
+                    scene_pass.set_bind_group(0, &self.frame_bind_group, &[skin_off]);
                     scene_pass.set_bind_group(1, mat_bg, &[mat_offset]);
                     scene_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
                     scene_pass.set_index_buffer(
@@ -1747,7 +1791,7 @@ impl PbrRenderer {
             // 2c. World-Space Debug Draw LineList overlay (depth-tested)
             if debug_vertex_count >= 2 {
                 scene_pass.set_pipeline(&self.debug_pipeline);
-                scene_pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                scene_pass.set_bind_group(0, &self.frame_bind_group, &[0]);
                 scene_pass.set_vertex_buffer(0, self.debug_vertex_buffer.slice(..));
                 scene_pass.draw(0..debug_vertex_count, 0..1);
                 draw_calls += 1;
@@ -1877,6 +1921,91 @@ fn create_debug_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::B
         size: (size_of::<DebugVertex>() * capacity) as u64,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
+    })
+}
+
+fn create_shadow_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    shadow_cascade_buffer: &wgpu::Buffer,
+    skin_buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("OgreWM Shadow BindGroup"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: shadow_cascade_buffer,
+                    offset: 0,
+                    size: NonZeroU64::new(size_of::<ShadowCascadeUniform>() as u64),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: skin_buffer,
+                    offset: 0,
+                    size: NonZeroU64::new(size_of::<SkinUniform>() as u64),
+                }),
+            },
+        ],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_frame_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    camera_buffer: &wgpu::Buffer,
+    light_buffer: &wgpu::Buffer,
+    shadow_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+    skin_buffer: &wgpu::Buffer,
+    ibl: &GpuIblResources,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("OgreWM Frame BindGroup"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: light_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(shadow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: skin_buffer,
+                    offset: 0,
+                    size: NonZeroU64::new(size_of::<SkinUniform>() as u64),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&ibl.env_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(&ibl.brdf_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(&ibl.sampler),
+            },
+        ],
     })
 }
 

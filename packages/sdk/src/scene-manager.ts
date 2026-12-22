@@ -99,6 +99,60 @@ export class SceneManager {
     return this.bridge.instantiate_gltf_bytes(parent.handle, bytes);
   }
 
+  /**
+   * Loads a `.glb` asset and automatically decodes all embedded PNG/JPEG/WebP textures via
+   * native browser `createImageBitmap`, uploading them directly to their reserved GPU texture slots.
+   */
+  async loadGltfWithTextures(
+    bytes: Uint8Array,
+    parent: SceneNode = this.rootNode
+  ): Promise<number> {
+    const meshCount = this.bridge.instantiate_gltf_bytes(parent.handle, bytes);
+    const pending = this.bridge.pending_embedded_image_count();
+    if (pending > 0 && typeof createImageBitmap === "function" && typeof document !== "undefined") {
+      try {
+        for (let i = 0; i < pending; i++) {
+          const meta = this.bridge.pending_embedded_image_meta(i);
+          const [idStr, mime] = meta.split("|");
+          const texId = Number(idStr);
+          const encoded = this.bridge.pending_embedded_image_bytes(i);
+          if (!Number.isFinite(texId) || encoded.byteLength === 0) continue;
+          const safeCopy = new Uint8Array(encoded);
+          const blob = new Blob([safeCopy], { type: mime || "image/png" });
+          const bitmap = await createImageBitmap(blob);
+          try {
+            const canvas = document.createElement("canvas");
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+            const ctx = canvas.getContext("2d");
+            if (ctx) {
+              ctx.drawImage(bitmap, 0, 0);
+              const imgData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+              this.bridge.replace_texture_rgba(
+                texId,
+                bitmap.width,
+                bitmap.height,
+                new Uint8Array(imgData.data.buffer),
+                true
+              );
+            }
+          } finally {
+            bitmap.close();
+          }
+        }
+      } finally {
+        this.bridge.clear_pending_embedded_images();
+      }
+    } else if (pending > 0) {
+      this.bridge.clear_pending_embedded_images();
+    }
+    return meshCount;
+  }
+
+  setEntityCastShadows(entityHandle: bigint, castShadows: boolean): boolean {
+    return this.bridge.set_entity_cast_shadows(entityHandle, castShadows);
+  }
+
   spawnInstancedGrid(
     side: number,
     spacing = 0.75,

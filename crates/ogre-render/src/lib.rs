@@ -12,7 +12,10 @@ pub use backend::{BackendKind, BackendPreference, RenderConfig};
 pub use compositor::{CompositorConfig, CompositorPassKind, EnvironmentPreset};
 pub use debug_draw::{DebugDrawFlags, DebugLineBatch, DebugVertex};
 pub use error::RenderError;
-pub use headless::{render_offscreen_rgba, render_offscreen_rgba_skinned, OffscreenFrame};
+pub use headless::{
+    render_offscreen_rgba, render_offscreen_rgba_multi_skin, render_offscreen_rgba_skinned,
+    OffscreenFrame,
+};
 pub use ibl::{
     build_prefiltered_mips, generate_ggx_brdf_lut_rgba8, parse_radiance_hdr, synthesize_preset_hdr,
     GpuIblResources, HdrImage,

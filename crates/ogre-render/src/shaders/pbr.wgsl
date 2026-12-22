@@ -169,15 +169,7 @@ fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, normal_samp
     return normalize(tbn * map_n);
 }
 
-fn sample_csm_shadow_pcf(world_pos: vec3<f32>, bias: f32) -> f32 {
-    let view_depth = max(dot(world_pos - u_camera.camera_pos.xyz, u_camera.camera_forward.xyz), 0.0);
-    var cascade_idx: u32 = 2u;
-    if (view_depth <= u_camera.cascade_splits.x) {
-        cascade_idx = 0u;
-    } else if (view_depth <= u_camera.cascade_splits.y) {
-        cascade_idx = 1u;
-    }
-
+fn sample_cascade_tile(world_pos: vec3<f32>, cascade_idx: u32, bias: f32) -> f32 {
     let light_clip = u_camera.cascade_vp[cascade_idx] * vec4<f32>(world_pos, 1.0);
     let ndc = light_clip.xyz / max(light_clip.w, 0.0001);
     let tile_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 1.0 - (ndc.y * 0.5 + 0.5));
@@ -203,6 +195,33 @@ fn sample_csm_shadow_pcf(world_pos: vec3<f32>, bias: f32) -> f32 {
 
     let in_bounds = tile_uv.x >= 0.0 && tile_uv.x <= 1.0 && tile_uv.y >= 0.0 && tile_uv.y <= 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0;
     return select(1.0, sum / 9.0, in_bounds);
+}
+
+fn sample_csm_shadow_pcf(world_pos: vec3<f32>, bias: f32) -> f32 {
+    let view_depth = max(dot(world_pos - u_camera.camera_pos.xyz, u_camera.camera_forward.xyz), 0.0);
+    let s0 = u_camera.cascade_splits.x;
+    let s1 = u_camera.cascade_splits.y;
+
+    if (view_depth <= s0) {
+        let primary = sample_cascade_tile(world_pos, 0u, bias);
+        let blend_start = s0 * 0.85;
+        if (view_depth > blend_start) {
+            let t = clamp((view_depth - blend_start) / max(s0 - blend_start, 0.001), 0.0, 1.0);
+            let next = sample_cascade_tile(world_pos, 1u, bias);
+            return mix(primary, next, t);
+        }
+        return primary;
+    } else if (view_depth <= s1) {
+        let primary = sample_cascade_tile(world_pos, 1u, bias);
+        let blend_start = s1 * 0.85;
+        if (view_depth > blend_start) {
+            let t = clamp((view_depth - blend_start) / max(s1 - blend_start, 0.001), 0.0, 1.0);
+            let next = sample_cascade_tile(world_pos, 2u, bias);
+            return mix(primary, next, t);
+        }
+        return primary;
+    }
+    return sample_cascade_tile(world_pos, 2u, bias);
 }
 
 @fragment

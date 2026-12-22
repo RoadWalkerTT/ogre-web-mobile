@@ -22,9 +22,8 @@ pub struct WasmOgreEngine {
     meshes: Vec<MeshData>,
     materials: Vec<PbrMaterial>,
     textures: Vec<TextureData>,
-    skeleton: Option<Skeleton>,
-    animations: Vec<AnimationClip>,
-    anim_player: AnimationPlayer,
+    pending_embedded_images: Vec<(u32, String, Vec<u8>)>,
+    skeletons: Vec<(Skeleton, Vec<AnimationClip>, AnimationPlayer)>,
     particles: Vec<(ParticleSystem, u32)>,
     physics: SimplePhysicsWorld,
     render_queue: RenderQueue,
@@ -137,9 +136,8 @@ impl WasmOgreEngine {
             meshes,
             materials,
             textures,
-            skeleton: None,
-            animations: Vec::new(),
-            anim_player: AnimationPlayer::default(),
+            pending_embedded_images: Vec::new(),
+            skeletons: Vec::new(),
             particles: Vec::new(),
             physics: SimplePhysicsWorld::default(),
             render_queue: RenderQueue::new(),
@@ -450,14 +448,61 @@ impl WasmOgreEngine {
         parent_raw: u64,
         bytes: &[u8],
     ) -> Result<u32, JsValue> {
-        let asset =
+        let mut asset =
             load_gltf_from_slice(bytes).map_err(|err| JsValue::from_str(&err.to_string()))?;
         let mesh_base = self.meshes.len() as u32;
         let mat_base = self.materials.len() as u32;
+        let tex_base = self.textures.len() as u32;
         let mesh_count = asset.meshes.len() as u32;
+
+        // Reserve 1x1 white placeholder textures for embedded glTF images so JS can decode them
+        // asynchronously via `createImageBitmap` and call `replace_texture_rgba`.
+        for (img_idx, img) in asset.images.into_iter().enumerate() {
+            let tex_id = tex_base + img_idx as u32;
+            self.textures.push(TextureData {
+                name: img.name,
+                width: 1,
+                height: 1,
+                format: TextureFormat::Rgba8UnormSrgb,
+                bytes: vec![255, 255, 255, 255],
+            });
+            self.pending_embedded_images
+                .push((tex_id, img.mime_type, img.bytes));
+        }
+
+        if tex_base > 0 {
+            for mat in &mut asset.materials {
+                if let Some(t) = mat.base_color_texture.as_mut() {
+                    *t += tex_base;
+                }
+                if let Some(t) = mat.normal_texture.as_mut() {
+                    *t += tex_base;
+                }
+                if let Some(t) = mat.metallic_roughness_texture.as_mut() {
+                    *t += tex_base;
+                }
+                if let Some(t) = mat.occlusion_texture.as_mut() {
+                    *t += tex_base;
+                }
+                if let Some(t) = mat.emissive_texture.as_mut() {
+                    *t += tex_base;
+                }
+            }
+        }
 
         self.meshes.extend(asset.meshes);
         self.materials.extend(asset.materials);
+
+        // Register each skeleton into its own dynamic GPU skin slot (`1..N`).
+        let skin_slot_base = (self.skeletons.len() as u32) + 1;
+        for skel in asset.skeletons {
+            let mut player = AnimationPlayer::default();
+            if !asset.animations.is_empty() {
+                player.play(0, true);
+            }
+            self.skeletons
+                .push((skel, asset.animations.clone(), player));
+        }
 
         let base_parent = NodeHandle::from_u64(parent_raw);
         let mut node_handles: Vec<NodeHandle> = Vec::with_capacity(asset.nodes.len());
@@ -493,24 +538,87 @@ impl WasmOgreEngine {
                     MeshId(mesh_base + *m_idx as u32),
                     MaterialId(mat_base + *mat_idx as u32),
                 );
+                if let Some(s_idx) = node_def.skin_index {
+                    let _ = self
+                        .scene
+                        .set_entity_skin(e, Some(skin_slot_base + s_idx as u32));
+                }
                 let _ = self.scene.attach_entity_to_node(e, h);
             }
             node_handles.push(h);
         }
 
-        if let Some(skel) = asset.skeletons.into_iter().next() {
-            self.skeleton = Some(skel);
-            if !asset.animations.is_empty() {
-                self.animations = asset.animations;
-                self.anim_player.play(0, true);
-            }
-        }
-
         Ok(mesh_count)
     }
 
-    /// Spawns a procedural 3-joint GPU-skinned articulated beam under `parent_raw` and activates
-    /// the `Wave` / `Twist` skeletal animation rig.
+    pub fn pending_embedded_image_count(&self) -> u32 {
+        self.pending_embedded_images.len() as u32
+    }
+
+    pub fn pending_embedded_image_meta(&self, index: u32) -> String {
+        if let Some((tex_id, mime, _)) = self.pending_embedded_images.get(index as usize) {
+            format!("{tex_id}|{mime}")
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn pending_embedded_image_bytes(&self, index: u32) -> Vec<u8> {
+        self.pending_embedded_images
+            .get(index as usize)
+            .map(|(_, _, b)| b.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_pending_embedded_images(&mut self) {
+        self.pending_embedded_images.clear();
+    }
+
+    /// Replaces an existing texture slot (e.g. a glTF embedded placeholder) with decoded RGBA8 pixels.
+    pub fn replace_texture_rgba(
+        &mut self,
+        texture_id: u32,
+        width: u32,
+        height: u32,
+        rgba_bytes: &[u8],
+        srgb: bool,
+    ) -> Result<(), JsValue> {
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width == 0 || height == 0 || rgba_bytes.len() < expected {
+            return Err(JsValue::from_str(
+                "invalid RGBA texture dimensions or byte length",
+            ));
+        }
+        let slot = self
+            .textures
+            .get_mut(texture_id as usize)
+            .ok_or_else(|| JsValue::from_str("invalid texture_id"))?;
+        slot.width = width;
+        slot.height = height;
+        slot.format = if srgb {
+            TextureFormat::Rgba8UnormSrgb
+        } else {
+            TextureFormat::Rgba8Unorm
+        };
+        slot.bytes = rgba_bytes[..expected].to_vec();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.upload_texture(texture_id, slot);
+        }
+        Ok(())
+    }
+
+    /// Controls whether an entity casts shadows in the CSM shadow pass.
+    pub fn set_entity_cast_shadows(&mut self, entity_raw: u64, cast_shadows: bool) -> bool {
+        let handle = EntityHandle::from_u64(entity_raw);
+        self.scene
+            .set_entity_cast_shadows(handle, cast_shadows)
+            .is_ok()
+    }
+
+    /// Spawns a procedural 3-joint GPU-skinned articulated beam under `parent_raw` with its own
+    /// independent GPU skin palette slot (`1..N`).
     pub fn spawn_skinned_beam(
         &mut self,
         parent_raw: u64,
@@ -524,9 +632,10 @@ impl WasmOgreEngine {
         self.meshes
             .push(MeshData::skinned_beam("ProceduralSkinnedBeam", 10));
         let (skel, clips) = Skeleton::procedural_wave_rig();
-        self.skeleton = Some(skel);
-        self.animations = clips;
-        self.anim_player.play(0, true);
+        let mut player = AnimationPlayer::default();
+        player.play(0, true);
+        let skin_slot = (self.skeletons.len() as u32) + 1;
+        self.skeletons.push((skel, clips, player));
 
         let node = self
             .scene
@@ -543,40 +652,43 @@ impl WasmOgreEngine {
             MaterialId(material_id),
             bounds,
         );
+        let _ = self.scene.set_entity_skin(entity, Some(skin_slot));
         self.scene
             .attach_entity_to_node(entity, node)
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
         Ok(node.to_u64())
     }
 
-    /// Switches or cross-fades to skeletal animation clip `clip_index`.
+    /// Switches or cross-fades to skeletal animation clip `clip_index` across active skeletons.
     pub fn play_animation(&mut self, clip_index: u32, blend_duration_sec: f32) -> bool {
         let idx = clip_index as usize;
-        if idx >= self.animations.len() {
-            return false;
+        let mut switched = false;
+        for (_, clips, player) in &mut self.skeletons {
+            if idx < clips.len() {
+                if blend_duration_sec > 0.0 {
+                    player.blend_to(idx, blend_duration_sec);
+                } else {
+                    player.play(idx, true);
+                }
+                switched = true;
+            }
         }
-        if blend_duration_sec > 0.0 {
-            self.anim_player.blend_to(idx, blend_duration_sec);
-        } else {
-            self.anim_player.play(idx, true);
-        }
-        true
+        switched
     }
 
-    /// Advances the active skeletal animation by `dt_sec` and uploads joint matrices to the GPU.
+    /// Advances all independent skeletal animations by `dt_sec` and uploads each skeleton's joint
+    /// palette into its dedicated dynamic GPU skin slot (`1..N`).
     pub fn step_animation(&mut self, dt_sec: f32) -> u32 {
-        let Some(ref skel) = self.skeleton else {
-            return 0;
-        };
-        self.anim_player.advance(dt_sec, &self.animations);
-        let mats = self
-            .anim_player
-            .evaluate_skin_matrices(skel, &self.animations);
-        let count = mats.len() as u32;
-        if let Some(renderer) = &mut self.renderer {
-            renderer.update_skin_matrices(&mats);
+        let mut total_joints = 0u32;
+        for (i, (skel, clips, player)) in self.skeletons.iter_mut().enumerate() {
+            player.advance(dt_sec, clips);
+            let mats = player.evaluate_skin_matrices(skel, clips);
+            total_joints += mats.len() as u32;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.update_skin_palette((i as u32) + 1, &mats);
+            }
         }
-        count
+        total_joints
     }
 
     /// Uploads a custom Radiance `.hdr` Equirectangular image into the Split-Sum IBL pipeline.
@@ -668,14 +780,16 @@ impl WasmOgreEngine {
         Ok(first.name.clone())
     }
 
-    /// Parses a classic OGRE `.skeleton.xml` document and binds it to the active animation player.
+    /// Parses a classic OGRE `.skeleton.xml` document and appends it into the skeleton pool.
     pub fn load_ogre_skeleton_xml(&mut self, xml: String) -> Result<u32, JsValue> {
         let (skel, anims) =
             parse_ogre_skeleton_xml(&xml).map_err(|err| JsValue::from_str(&err.to_string()))?;
         let count = skel.joints.len() as u32;
-        self.skeleton = Some(skel);
-        self.animations = anims;
-        self.anim_player.play(0, true);
+        let mut player = AnimationPlayer::default();
+        if !anims.is_empty() {
+            player.play(0, true);
+        }
+        self.skeletons.push((skel, anims, player));
         Ok(count)
     }
 

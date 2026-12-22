@@ -4,9 +4,10 @@ use crate::{
     ogre_mobile_attach_surface, ogre_mobile_create, ogre_mobile_destroy,
     ogre_mobile_detach_surface, ogre_mobile_load_gltf, ogre_mobile_load_hdr_environment,
     ogre_mobile_load_ktx2_texture, ogre_mobile_load_ogre_material, ogre_mobile_orbit_camera,
-    ogre_mobile_pause, ogre_mobile_pick_screen_point, ogre_mobile_play_animation,
-    ogre_mobile_render_frame, ogre_mobile_resize, ogre_mobile_resume, ogre_mobile_set_dpr_cap,
-    ogre_mobile_set_environment, MobileEngineHandle,
+    ogre_mobile_pause, ogre_mobile_pending_image_count, ogre_mobile_pick_screen_point,
+    ogre_mobile_play_animation, ogre_mobile_render_frame, ogre_mobile_replace_texture_rgba,
+    ogre_mobile_resize, ogre_mobile_resume, ogre_mobile_set_dpr_cap, ogre_mobile_set_environment,
+    MobileEngineHandle,
 };
 use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::sys::{jfloat, jint, jlong};
@@ -380,6 +381,50 @@ pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativeLoadO
     // SAFETY: Validated pointer and null-terminated UTF-8 CString.
     unsafe {
         ogre_mobile_load_ogre_material(engine_ptr as *mut MobileEngineHandle, cstr.as_ptr()) as jint
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativePendingImageCount(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    engine_ptr: jlong,
+) -> jint {
+    if engine_ptr == 0 {
+        return 0;
+    }
+    // SAFETY: Validated non-zero pointer from `nativeCreate`.
+    unsafe { ogre_mobile_pending_image_count(engine_ptr as *const MobileEngineHandle) as jint }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativeReplaceTextureRgba(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    engine_ptr: jlong,
+    texture_id: jint,
+    width: jint,
+    height: jint,
+    rgba: JByteArray<'_>,
+    srgb: jint,
+) -> jint {
+    if engine_ptr == 0 || rgba.is_null() || texture_id < 0 || width <= 0 || height <= 0 {
+        return -1;
+    }
+    let Ok(bytes) = env.convert_byte_array(rgba) else {
+        return -2;
+    };
+    // SAFETY: Validated pointer and byte slice from JVM array.
+    unsafe {
+        ogre_mobile_replace_texture_rgba(
+            engine_ptr as *mut MobileEngineHandle,
+            texture_id as u32,
+            width as u32,
+            height as u32,
+            bytes.as_ptr(),
+            bytes.len(),
+            srgb != 0,
+        ) as jint
     }
 }
 

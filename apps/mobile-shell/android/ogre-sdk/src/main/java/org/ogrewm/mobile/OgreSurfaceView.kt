@@ -123,6 +123,24 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         return if (enginePtr != 0L) nativeLoadOgreMaterial(enginePtr, script) else -1
     }
 
+    fun pendingImageCount(): Int {
+        return if (enginePtr != 0L) nativePendingImageCount(enginePtr) else 0
+    }
+
+    fun replaceTextureRgba(
+        textureId: Int,
+        width: Int,
+        height: Int,
+        rgba: ByteArray,
+        srgb: Boolean = true
+    ): Int {
+        return if (enginePtr != 0L) {
+            nativeReplaceTextureRgba(enginePtr, textureId, width, height, rgba, if (srgb) 1 else 0)
+        } else {
+            -1
+        }
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         tapDetector.onTouchEvent(event)
         scaleDetector.onTouchEvent(event)
@@ -160,6 +178,15 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private external fun nativeLoadHdrEnvironment(enginePtr: Long, data: ByteArray): Int
     private external fun nativeLoadKtx2Texture(enginePtr: Long, data: ByteArray): Int
     private external fun nativeLoadOgreMaterial(enginePtr: Long, script: String): Int
+    private external fun nativePendingImageCount(enginePtr: Long): Int
+    private external fun nativeReplaceTextureRgba(
+        enginePtr: Long,
+        textureId: Int,
+        width: Int,
+        height: Int,
+        rgba: ByteArray,
+        srgb: Int
+    ): Int
     private external fun nativeDestroy(enginePtr: Long)
 
     companion object {
