@@ -190,10 +190,20 @@ fn iterate_xml_tags(xml: &str) -> Vec<&str> {
 
 fn extract_attr(tag: &str, key: &str) -> Option<String> {
     let needle = format!("{key}=\"");
-    let start = tag.find(&needle)? + needle.len();
-    let rest = &tag[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    let bytes = tag.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = tag[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        let boundary_ok = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
+        if boundary_ok {
+            let start = pos + needle.len();
+            let rest = &tag[start..];
+            let end = rest.find('"')?;
+            return Some(rest[..end].to_string());
+        }
+        search_from = pos + 1;
+    }
+    None
 }
 
 fn parse_attr_f32(tag: &str, key: &str) -> Result<f32, AssetError> {
@@ -278,5 +288,14 @@ mod tests {
         assert_eq!(scene.nodes[1].position, [0.0, 3.5, 0.0]);
         assert_eq!(scene.nodes[1].entities.len(), 1);
         assert_eq!(scene.nodes[1].entities[0].mesh_file, "turret.mesh");
+    }
+
+    #[test]
+    fn extract_attr_respects_attribute_boundaries() {
+        let tag = r#"rotation qx="0.25" qy="0.5" x="1.5" y="2.5""#;
+        assert_eq!(extract_attr(tag, "qx").as_deref(), Some("0.25"));
+        assert_eq!(extract_attr(tag, "x").as_deref(), Some("1.5"));
+        assert_eq!(extract_attr(tag, "y").as_deref(), Some("2.5"));
+        assert_eq!(extract_attr(tag, "z"), None);
     }
 }

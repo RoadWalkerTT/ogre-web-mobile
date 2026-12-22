@@ -236,7 +236,17 @@ impl LightArrayUniform {
         let mut entries = [GpuLight::default(); MAX_LIGHTS];
         let mut count = 0usize;
 
-        for l in lights.iter().take(MAX_LIGHTS) {
+        // Place the primary directional light in slot 0 so `pbr.wgsl` (`i == 0u && is_directional`)
+        // always aligns with the CSM shadow pass regardless of light insertion order.
+        let primary_dir_idx = lights
+            .iter()
+            .position(|l| matches!(l.light_type, LightType::Directional));
+        let ordered_iter = primary_dir_idx
+            .into_iter()
+            .chain((0..lights.len()).filter(|&i| Some(i) != primary_dir_idx));
+
+        for idx in ordered_iter.take(MAX_LIGHTS) {
+            let l = &lights[idx];
             let (kind, range, inner_cos, outer_cos) = match l.light_type {
                 LightType::Directional => (0.0, 0.0, 1.0, 0.0),
                 LightType::Point { range } => (1.0, range.max(0.1), 1.0, 0.0),
@@ -332,5 +342,35 @@ mod tests {
         assert_eq!(size_of::<CompositorUniform>() % 16, 0);
         assert_eq!(size_of::<SkinUniform>() % 16, 0);
         assert!(size_of::<SkinUniform>() <= 16_384);
+    }
+
+    #[test]
+    fn places_primary_directional_light_in_slot_zero_for_csm() {
+        let point = Light {
+            name: "Accent".to_string(),
+            light_type: LightType::Point { range: 10.0 },
+            position: Vec3::new(1.0, 2.0, 3.0),
+            direction: Vec3::NEG_Y,
+            color: Vec3::new(1.0, 0.2, 0.2),
+            intensity: 2.0,
+        };
+        let sun = Light::directional(
+            "Sun",
+            Vec3::new(-0.5, -1.0, -0.3),
+            Vec3::new(0.9, 0.95, 1.0),
+            1.5,
+        );
+
+        let u = LightArrayUniform::from_scene(
+            &[point, sun],
+            Vec3::splat(0.1),
+            &CompositorConfig::default(),
+        );
+        assert_eq!(u.ambient_count[3], 2.0);
+        // Slot 0 must be Directional (kind == 0.0) so CSM matches `i == 0u` in pbr.wgsl.
+        assert_eq!(u.lights[0].pos_type[3], 0.0);
+        assert!((u.lights[0].color_intensity[0] - 0.9).abs() < 1e-5);
+        // Slot 1 holds the Point light (kind == 1.0).
+        assert_eq!(u.lights[1].pos_type[3], 1.0);
     }
 }

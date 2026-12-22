@@ -13,6 +13,8 @@ const CHUNK_GEOMETRY_VERTEX_BUFFER_DATA: u16 = 0x5210;
 const VES_POSITION: u16 = 1;
 const VES_NORMAL: u16 = 4;
 const VES_TEXTURE_COORDINATES: u16 = 7;
+const MAX_OGRE_VERTICES: usize = 4_000_000;
+const MAX_OGRE_INDICES: usize = 12_000_000;
 
 #[derive(Debug, Clone, Copy)]
 struct VertexElem {
@@ -123,12 +125,16 @@ pub fn parse_ogre_binary_mesh(bytes: &[u8]) -> Result<Vec<MeshData>, AssetError>
         let chunk_start = cur.pos;
         let chunk_id = cur.read_u16()?;
         let chunk_len = cur.read_u32()? as usize;
-        if chunk_len < 6 || chunk_start + chunk_len > bytes.len() {
+        let Some(chunk_end) = chunk_start.checked_add(chunk_len) else {
+            return Err(AssetError::OgreBinaryMesh(format!(
+                "overflow in chunk 0x{chunk_id:04X} length {chunk_len}"
+            )));
+        };
+        if chunk_len < 6 || chunk_end > bytes.len() {
             return Err(AssetError::OgreBinaryMesh(format!(
                 "invalid chunk 0x{chunk_id:04X} length {chunk_len}"
             )));
         }
-        let chunk_end = chunk_start + chunk_len;
 
         if chunk_id == CHUNK_MESH {
             let _skeletally_animated = cur.read_u8()?;
@@ -136,10 +142,12 @@ pub fn parse_ogre_binary_mesh(bytes: &[u8]) -> Result<Vec<MeshData>, AssetError>
                 let sub_start = cur.pos;
                 let sub_id = cur.read_u16()?;
                 let sub_len = cur.read_u32()? as usize;
-                if sub_len < 6 || sub_start + sub_len > chunk_end {
+                let Some(sub_end) = sub_start.checked_add(sub_len) else {
+                    break;
+                };
+                if sub_len < 6 || sub_end > chunk_end {
                     break;
                 }
-                let sub_end = sub_start + sub_len;
                 match sub_id {
                     CHUNK_GEOMETRY => {
                         shared_vertices = parse_geometry_chunk(&bytes[cur.pos..sub_end])?;
@@ -174,6 +182,16 @@ fn parse_submesh_chunk(
     let use_shared_vertices = cur.read_u8()? != 0;
     let index_count = cur.read_u32()? as usize;
     let indexes_32bit = cur.read_u8()? != 0;
+    let elem_bytes = if indexes_32bit { 4usize } else { 2usize };
+    let required_bytes = index_count.checked_mul(elem_bytes).ok_or_else(|| {
+        AssetError::OgreBinaryMesh("index buffer byte length overflow".to_string())
+    })?;
+    if index_count > MAX_OGRE_INDICES || required_bytes > cur.remaining() {
+        return Err(AssetError::OgreBinaryMesh(format!(
+            "invalid submesh index_count {index_count} for remaining {} bytes",
+            cur.remaining()
+        )));
+    }
 
     let mut indices = Vec::with_capacity(index_count);
     if indexes_32bit {
@@ -191,10 +209,12 @@ fn parse_submesh_chunk(
         let sub_start = cur.pos;
         let sub_id = cur.read_u16()?;
         let sub_len = cur.read_u32()? as usize;
-        if sub_len < 6 || sub_start + sub_len > chunk_body.len() {
+        let Some(sub_end) = sub_start.checked_add(sub_len) else {
+            break;
+        };
+        if sub_len < 6 || sub_end > chunk_body.len() {
             break;
         }
-        let sub_end = sub_start + sub_len;
         if sub_id == CHUNK_GEOMETRY {
             local_vertices = parse_geometry_chunk(&chunk_body[cur.pos..sub_end])?;
         }
@@ -222,6 +242,13 @@ fn parse_submesh_chunk(
 fn parse_geometry_chunk(chunk_body: &[u8]) -> Result<Vec<Vertex>, AssetError> {
     let mut cur = Cursor::new(chunk_body);
     let vertex_count = cur.read_u32()? as usize;
+    // Guard against OOM allocation from malformed binary headers (minimum 12 bytes per vertex position).
+    if vertex_count > MAX_OGRE_VERTICES || vertex_count.saturating_mul(12) > chunk_body.len() {
+        return Err(AssetError::OgreBinaryMesh(format!(
+            "invalid geometry vertex_count {vertex_count} for chunk size {}",
+            chunk_body.len()
+        )));
+    }
     let mut elements: Vec<VertexElem> = Vec::new();
     let mut vertices =
         vec![Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]); vertex_count];
@@ -230,10 +257,12 @@ fn parse_geometry_chunk(chunk_body: &[u8]) -> Result<Vec<Vertex>, AssetError> {
         let sub_start = cur.pos;
         let sub_id = cur.read_u16()?;
         let sub_len = cur.read_u32()? as usize;
-        if sub_len < 6 || sub_start + sub_len > chunk_body.len() {
+        let Some(sub_end) = sub_start.checked_add(sub_len) else {
+            break;
+        };
+        if sub_len < 6 || sub_end > chunk_body.len() {
             break;
         }
-        let sub_end = sub_start + sub_len;
 
         match sub_id {
             CHUNK_GEOMETRY_VERTEX_DECL => {
@@ -242,7 +271,10 @@ fn parse_geometry_chunk(chunk_body: &[u8]) -> Result<Vec<Vertex>, AssetError> {
                     let elem_start = decl_cur.pos;
                     let elem_id = decl_cur.read_u16()?;
                     let elem_len = decl_cur.read_u32()? as usize;
-                    if elem_len < 6 || elem_start + elem_len > (sub_end - cur.pos) {
+                    let Some(elem_end) = elem_start.checked_add(elem_len) else {
+                        break;
+                    };
+                    if elem_len < 6 || elem_end > (sub_end - cur.pos) {
                         break;
                     }
                     if elem_id == CHUNK_GEOMETRY_VERTEX_ELEMENT {
@@ -257,7 +289,7 @@ fn parse_geometry_chunk(chunk_body: &[u8]) -> Result<Vec<Vertex>, AssetError> {
                             offset,
                         });
                     }
-                    decl_cur.pos = elem_start + elem_len;
+                    decl_cur.pos = elem_end;
                 }
             }
             CHUNK_GEOMETRY_VERTEX_BUFFER => {
@@ -268,11 +300,18 @@ fn parse_geometry_chunk(chunk_body: &[u8]) -> Result<Vec<Vertex>, AssetError> {
                     let data_id = vb_cur.read_u16()?;
                     let data_len = vb_cur.read_u32()? as usize;
                     if data_id == CHUNK_GEOMETRY_VERTEX_BUFFER_DATA && data_len >= 6 {
-                        let raw = vb_cur.read_slice(vertex_count * vertex_size)?;
+                        let raw_len = vertex_count.checked_mul(vertex_size).ok_or_else(|| {
+                            AssetError::OgreBinaryMesh(
+                                "vertex buffer byte length overflow".to_string(),
+                            )
+                        })?;
+                        let raw = vb_cur.read_slice(raw_len)?;
                         for (v_idx, vertex) in vertices.iter_mut().enumerate() {
                             let base = v_idx * vertex_size;
                             for elem in elements.iter().filter(|e| e.source == bind_index) {
-                                let off = base + elem.offset as usize;
+                                let Some(off) = base.checked_add(elem.offset as usize) else {
+                                    continue;
+                                };
                                 match elem.semantic {
                                     VES_POSITION if off + 12 <= raw.len() => {
                                         vertex.position = [
@@ -398,5 +437,32 @@ mod tests {
         assert_eq!(parsed[0].vertices.len(), 3);
         assert_eq!(parsed[0].vertices[0].position, [0.0, 1.0, 0.0]);
         assert_eq!(parsed[0].indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn rejects_malformed_binary_mesh_oom_and_overflow() {
+        // Malformed submesh claiming u32::MAX indices inside a tiny payload must return Err, never OOM.
+        let mut sub_body = Vec::new();
+        sub_body.extend_from_slice(b"Malicious\n");
+        sub_body.push(0); // own geometry
+        sub_body.extend_from_slice(&u32::MAX.to_le_bytes()); // huge index_count
+        sub_body.push(1); // 32-bit indices
+        let sub_chunk = wrap_chunk(CHUNK_SUBMESH, &sub_body);
+
+        let mut mesh_body = Vec::new();
+        mesh_body.push(0);
+        mesh_body.extend_from_slice(&sub_chunk);
+        let mesh_chunk = wrap_chunk(CHUNK_MESH, &mesh_body);
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&CHUNK_HEADER.to_le_bytes());
+        file.extend_from_slice(b"[MeshSerializer_v1.100]\n");
+        file.extend_from_slice(&mesh_chunk);
+
+        assert!(parse_ogre_binary_mesh(&file).is_err());
+
+        // Malformed geometry claiming huge vertex_count inside a 10-byte chunk.
+        let geom_body = u32::MAX.to_le_bytes();
+        assert!(parse_geometry_chunk(&geom_body).is_err());
     }
 }

@@ -45,16 +45,16 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
     let texel = u_comp.texel_size.xy;
-    let center = textureSample(t_scene, s_scene, in.uv).rgb;
+    let center = textureSampleLevel(t_scene, s_scene, in.uv, 0.0).rgb;
 
     var color = center;
 
     // Lightweight FXAA luma edge smoothing
     if (u_comp.params.z > 0.5) {
-        let c_nw = textureSample(t_scene, s_scene, in.uv + vec2<f32>(-texel.x, -texel.y)).rgb;
-        let c_ne = textureSample(t_scene, s_scene, in.uv + vec2<f32>( texel.x, -texel.y)).rgb;
-        let c_sw = textureSample(t_scene, s_scene, in.uv + vec2<f32>(-texel.x,  texel.y)).rgb;
-        let c_se = textureSample(t_scene, s_scene, in.uv + vec2<f32>( texel.x,  texel.y)).rgb;
+        let c_nw = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>(-texel.x, -texel.y), 0.0).rgb;
+        let c_ne = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( texel.x, -texel.y), 0.0).rgb;
+        let c_sw = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>(-texel.x,  texel.y), 0.0).rgb;
+        let c_se = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( texel.x,  texel.y), 0.0).rgb;
 
         let l_m = luma(center);
         let l_nw = luma(c_nw);
@@ -76,16 +76,16 @@ fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
     let bloom_strength = u_comp.params.y;
     if (bloom_strength > 0.001) {
         let r = texel * 2.5;
-        let b1 = textureSample(t_scene, s_scene, in.uv + vec2<f32>( r.x,  0.0)).rgb;
-        let b2 = textureSample(t_scene, s_scene, in.uv + vec2<f32>(-r.x,  0.0)).rgb;
-        let b3 = textureSample(t_scene, s_scene, in.uv + vec2<f32>( 0.0,  r.y)).rgb;
-        let b4 = textureSample(t_scene, s_scene, in.uv + vec2<f32>( 0.0, -r.y)).rgb;
+        let b1 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( r.x,  0.0), 0.0).rgb;
+        let b2 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>(-r.x,  0.0), 0.0).rgb;
+        let b3 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( 0.0,  r.y), 0.0).rgb;
+        let b4 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( 0.0, -r.y), 0.0).rgb;
         let avg_bloom = (b1 + b2 + b3 + b4) * 0.25;
         let bright = max(avg_bloom - vec3<f32>(0.75), vec3<f32>(0.0));
         color = color + bright * bloom_strength;
     }
 
-    color = color * u_comp.params.x;
+    color = max(color * u_comp.params.x, vec3<f32>(0.0));
 
     if (u_comp.params.w > 0.5) {
         color = aces_filmic(color);

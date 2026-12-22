@@ -44,9 +44,7 @@ pub struct MobileEngineHandle {
     orbit_distance: f32,
     demo_pivot: Option<NodeHandle>,
     demo_satellite: Option<NodeHandle>,
-    skeleton: Skeleton,
-    animations: Vec<AnimationClip>,
-    anim_player: AnimationPlayer,
+    skeletons: Vec<(Skeleton, Vec<AnimationClip>, AnimationPlayer)>,
     frame_counter: u64,
     width: u32,
     height: u32,
@@ -186,9 +184,7 @@ impl MobileEngineHandle {
             orbit_distance: 6.0,
             demo_pivot,
             demo_satellite,
-            skeleton,
-            animations,
-            anim_player,
+            skeletons: vec![(skeleton, animations, anim_player)],
             frame_counter: 0,
             width: w,
             height: h,
@@ -233,7 +229,8 @@ impl MobileEngineHandle {
     }
 
     fn effective_dimensions(&self, logical_w: u32, logical_h: u32, dpr: f32) -> (u32, u32) {
-        let clamped_dpr = dpr.clamp(1.0, self.dpr_cap);
+        let safe_dpr = if dpr.is_finite() { dpr } else { 1.0 };
+        let clamped_dpr = safe_dpr.clamp(1.0, self.dpr_cap);
         let pw = ((logical_w.max(1) as f32) * clamped_dpr).round() as u32;
         let ph = ((logical_h.max(1) as f32) * clamped_dpr).round() as u32;
         (pw.max(1), ph.max(1))
@@ -365,10 +362,12 @@ impl MobileEngineHandle {
                 .nodes_mut()
                 .set_rotation(sat, Quat::from_euler(EulerRot::YXZ, t * 1.4, t * 1.1, 0.0));
         }
-        self.anim_player.advance(0.016, &self.animations);
-        let skin_mats = self
-            .anim_player
-            .evaluate_skin_matrices(&self.skeleton, &self.animations);
+        let mut evaluated_palettes: Vec<Vec<ogre_core::Mat4>> =
+            Vec::with_capacity(self.skeletons.len());
+        for (skel, clips, player) in &mut self.skeletons {
+            player.advance(0.016, clips);
+            evaluated_palettes.push(player.evaluate_skin_matrices(skel, clips));
+        }
 
         self.scene.update_scene_graph();
         self.queue.extract_visible_from_scene(&mut self.scene);
@@ -381,7 +380,9 @@ impl MobileEngineHandle {
         }
 
         if let Some(renderer) = &mut self.renderer {
-            renderer.update_skin_palette(1, &skin_mats);
+            for (slot_idx, mats) in evaluated_palettes.iter().enumerate() {
+                renderer.update_skin_palette((slot_idx as u32) + 1, mats);
+            }
             if let Ok(stats) = renderer.render_instanced(
                 &self.scene,
                 self.queue.instances(),
@@ -403,6 +404,18 @@ impl MobileEngineHandle {
             debug_line_count: 0,
         };
         self.last_stats.draw_calls
+    }
+}
+
+impl Drop for MobileEngineHandle {
+    fn drop(&mut self) {
+        // Ensure wgpu surface is dropped BEFORE releasing any retained Android ANativeWindow*.
+        self.renderer = None;
+        #[cfg(target_os = "android")]
+        // SAFETY: `self.renderer` has been dropped, so no GPU surface holds `android_window`.
+        unsafe {
+            self.clear_android_window();
+        }
     }
 }
 
@@ -563,7 +576,9 @@ pub unsafe extern "C" fn ogre_mobile_set_dpr_cap(engine: *mut MobileEngineHandle
     }
     // SAFETY: Validated non-null pointer owned by caller.
     let handle = unsafe { &mut *engine };
-    handle.dpr_cap = dpr_cap.clamp(1.0, 3.0);
+    if dpr_cap.is_finite() {
+        handle.dpr_cap = dpr_cap.clamp(1.0, 3.0);
+    }
 }
 
 /// Applies touch gesture orbit deltas (`delta_yaw`, `delta_pitch`, `zoom_scale`).
@@ -582,6 +597,9 @@ pub unsafe extern "C" fn ogre_mobile_orbit_camera(
     }
     // SAFETY: Validated non-null pointer owned by caller.
     let handle = unsafe { &mut *engine };
+    if !delta_yaw.is_finite() || !delta_pitch.is_finite() || !zoom_delta.is_finite() {
+        return;
+    }
     handle.orbit_yaw += delta_yaw;
     handle.orbit_pitch = (handle.orbit_pitch + delta_pitch).clamp(-1.45, 1.45);
     handle.orbit_distance = (handle.orbit_distance + zoom_delta).clamp(1.2, 50.0);
@@ -710,9 +728,14 @@ pub unsafe extern "C" fn ogre_mobile_load_gltf(
                     },
                     bytes: vec![255, 255, 255, 255],
                 });
-                handle
-                    .pending_embedded_images
-                    .push((tex_id, img.mime_type, img.srgb, img.bytes));
+                if !img.bytes.is_empty() {
+                    handle.pending_embedded_images.push((
+                        tex_id,
+                        img.mime_type,
+                        img.srgb,
+                        img.bytes,
+                    ));
+                }
             }
 
             if tex_base > 0 {
@@ -737,13 +760,18 @@ pub unsafe extern "C" fn ogre_mobile_load_gltf(
 
             handle.meshes.extend(asset.meshes);
             handle.materials.extend(asset.materials);
-            let has_skin = !asset.skeletons.is_empty();
-            if let Some(skel) = asset.skeletons.into_iter().next() {
-                handle.skeleton = skel;
+            // Append each loaded skeleton into its own dynamic GPU skin slot (`1..N`) without
+            // clobbering previously registered characters or the built-in wave rig.
+            let skin_slot_base = (handle.skeletons.len() as u32) + 1;
+            let loaded_skin_count = asset.skeletons.len();
+            for skel in asset.skeletons {
+                let mut player = AnimationPlayer::default();
                 if !asset.animations.is_empty() {
-                    handle.animations = asset.animations;
-                    handle.anim_player.play(0, true);
+                    player.play(0, true);
                 }
+                handle
+                    .skeletons
+                    .push((skel, asset.animations.clone(), player));
             }
 
             let root = handle.scene.root_scene_node();
@@ -779,8 +807,12 @@ pub unsafe extern "C" fn ogre_mobile_load_gltf(
                         MeshId(mesh_base + *m_idx as u32),
                         MaterialId(mat_base + *mat_idx as u32),
                     );
-                    if has_skin && node_def.skin_index.is_some() {
-                        let _ = handle.scene.set_entity_skin(e, Some(1));
+                    if let Some(s_idx) = node_def.skin_index {
+                        if s_idx < loaded_skin_count {
+                            let _ = handle
+                                .scene
+                                .set_entity_skin(e, Some(skin_slot_base + s_idx as u32));
+                        }
                     }
                     let _ = handle.scene.attach_entity_to_node(e, h);
                 }
@@ -884,15 +916,27 @@ pub unsafe extern "C" fn ogre_mobile_play_animation(
     // SAFETY: Validated non-null pointer owned by caller.
     let handle = unsafe { &mut *engine };
     let idx = clip_index as usize;
-    if idx >= handle.animations.len() {
-        return -2;
-    }
-    if blend_duration_sec > 0.0 {
-        handle.anim_player.blend_to(idx, blend_duration_sec);
+    let blend = if blend_duration_sec.is_finite() {
+        blend_duration_sec.max(0.0)
     } else {
-        handle.anim_player.play(idx, true);
+        0.0
+    };
+    let mut switched = false;
+    for (_, clips, player) in &mut handle.skeletons {
+        if idx < clips.len() {
+            if blend > 0.0 {
+                player.blend_to(idx, blend);
+            } else {
+                player.play(idx, true);
+            }
+            switched = true;
+        }
     }
-    0
+    if switched {
+        0
+    } else {
+        -2
+    }
 }
 
 /// Casts a picking ray through normalized screen coordinates (`[0, 1]`) and returns the hit
@@ -906,7 +950,7 @@ pub unsafe extern "C" fn ogre_mobile_pick_screen_point(
     norm_x: f32,
     norm_y: f32,
 ) -> u64 {
-    if engine.is_null() {
+    if engine.is_null() || !norm_x.is_finite() || !norm_y.is_finite() {
         return 0;
     }
     // SAFETY: Validated non-null pointer owned by caller.
@@ -936,11 +980,18 @@ pub unsafe extern "C" fn ogre_mobile_set_compositor(
     }
     // SAFETY: Validated non-null pointer owned by caller.
     let handle = unsafe { &mut *engine };
+    let safe_clamp = |v: f32, lo: f32, hi: f32, default: f32| {
+        if v.is_finite() {
+            v.clamp(lo, hi)
+        } else {
+            default
+        }
+    };
     handle.compositor = CompositorConfig {
         shadows_enabled,
         tone_mapping_enabled,
-        exposure: exposure.clamp(0.1, 4.0),
-        bloom_intensity: bloom_intensity.clamp(0.0, 2.0),
+        exposure: safe_clamp(exposure, 0.1, 4.0, 1.15),
+        bloom_intensity: safe_clamp(bloom_intensity, 0.0, 2.0, 0.22),
         fxaa_enabled,
         ibl_intensity: handle.compositor.ibl_intensity,
         environment: handle.compositor.environment,
@@ -1088,9 +1139,12 @@ pub unsafe extern "C" fn ogre_mobile_replace_texture_rgba(
     if engine.is_null() || rgba_data.is_null() || width == 0 || height == 0 {
         return -1;
     }
-    let expected = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4);
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return -2;
+    };
     if len < expected {
         return -2;
     }
@@ -1157,7 +1211,10 @@ pub unsafe extern "C" fn ogre_mobile_load_ogre_compositor(
     };
     match parse_ogre_compositor_script(script) {
         Ok(defs) => {
-            let cfg = CompositorConfig::from_ogre_def(&defs[0]);
+            let Some(first) = defs.first() else {
+                return -2;
+            };
+            let cfg = CompositorConfig::from_ogre_def(first);
             handle.compositor = cfg;
             if let Some(renderer) = &mut handle.renderer {
                 renderer.set_compositor(cfg);
@@ -1217,28 +1274,35 @@ pub unsafe extern "C" fn ogre_mobile_gc_gpu_resources(engine: *mut MobileEngineH
     let Some(renderer) = &mut handle.renderer else {
         return 0;
     };
-    let active_meshes: std::collections::HashSet<u32> = handle
-        .scene
-        .collect_renderables()
-        .into_iter()
-        .map(|r| r.mesh_id.0)
-        .collect();
+    let renderables = handle.scene.collect_renderables();
+    let mut active_meshes: std::collections::HashSet<u32> =
+        renderables.iter().map(|r| r.mesh_id.0).collect();
+    let mut active_materials: std::collections::HashSet<u32> =
+        renderables.iter().map(|r| r.material_id.0).collect();
+    if !handle.particles.is_empty() {
+        active_meshes.insert(0);
+        for (_, mat_id) in &handle.particles {
+            active_materials.insert(*mat_id);
+        }
+    }
     let mut active_textures = std::collections::HashSet::new();
-    for mat in &handle.materials {
-        if let Some(t) = mat.base_color_texture {
-            active_textures.insert(t);
-        }
-        if let Some(t) = mat.normal_texture {
-            active_textures.insert(t);
-        }
-        if let Some(t) = mat.metallic_roughness_texture {
-            active_textures.insert(t);
-        }
-        if let Some(t) = mat.occlusion_texture {
-            active_textures.insert(t);
-        }
-        if let Some(t) = mat.emissive_texture {
-            active_textures.insert(t);
+    for mat_id in active_materials {
+        if let Some(mat) = handle.materials.get(mat_id as usize) {
+            if let Some(t) = mat.base_color_texture {
+                active_textures.insert(t);
+            }
+            if let Some(t) = mat.normal_texture {
+                active_textures.insert(t);
+            }
+            if let Some(t) = mat.metallic_roughness_texture {
+                active_textures.insert(t);
+            }
+            if let Some(t) = mat.occlusion_texture {
+                active_textures.insert(t);
+            }
+            if let Some(t) = mat.emissive_texture {
+                active_textures.insert(t);
+            }
         }
     }
     let (freed_m, freed_t) = renderer.gc_unused_resources(&active_meshes, &active_textures);
@@ -1256,7 +1320,7 @@ pub unsafe extern "C" fn ogre_mobile_render_frame(engine: *mut MobileEngineHandl
     }
     // SAFETY: Caller guarantees exclusive mutable access during the render callback.
     let handle = unsafe { &mut *engine };
-    handle.render_step()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.render_step())).unwrap_or(0)
 }
 
 /// Releases the engine handle allocated by [`ogre_mobile_create`].
@@ -1473,6 +1537,27 @@ mod tests {
             );
             ogre_mobile_clear_pending_images(engine);
             assert_eq!(ogre_mobile_pending_image_count(engine), 0);
+            ogre_mobile_destroy(engine);
+        }
+    }
+
+    #[test]
+    fn guards_nan_inputs_across_mobile_ffi_boundaries() {
+        let engine = ogre_mobile_create(800, 600);
+        assert!(!engine.is_null());
+        // SAFETY: Test owns `engine` exclusively.
+        unsafe {
+            ogre_mobile_set_dpr_cap(engine, f32::NAN);
+            ogre_mobile_orbit_camera(engine, f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
+            ogre_mobile_set_compositor(engine, true, true, f32::NAN, f32::INFINITY, true);
+            ogre_mobile_resize(engine, 800, 600, f32::NAN);
+            assert_eq!(ogre_mobile_pick_screen_point(engine, f32::NAN, 0.5), 0);
+            // Center screen raycast must still hit hero cube because NaN orbit was rejected!
+            assert_ne!(ogre_mobile_pick_screen_point(engine, 0.5, 0.5), 0);
+            let h = &*engine;
+            assert!(h.dpr_cap.is_finite());
+            assert!(h.compositor.exposure.is_finite());
+            assert!(h.compositor.bloom_intensity.is_finite());
             ogre_mobile_destroy(engine);
         }
     }

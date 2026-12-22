@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.0.1 (2026-12-23)
+
+### 深度稽核安全加固、渲染管線修正與行動端防洩漏
+* **資產解析與邊界安全**：
+  * [ogre_binary_mesh.rs](crates/ogre-assets/src/ogre_binary_mesh.rs) 與 [texture.rs](crates/ogre-assets/src/texture.rs) 全面導入 `checked_add` / `checked_mul` 與頂點 / 索引上限檢查，防止畸形 `.mesh` 與 `.ktx2` 在 `wasm32` 32 位元環境觸發整數溢位或 OOM。
+  * [skeleton.rs](crates/ogre-assets/src/skeleton.rs) 與 [ogre_skeleton.rs](crates/ogre-assets/src/ogre_skeleton.rs) 改採三態遞迴狀態機（未訪問 / 訪問中 / 已解析），徹底防止循環骨骼父子圖造成堆疊溢位；同步修正 [ogre_xml_parser.rs](crates/ogre-assets/src/ogre_xml_parser.rs) 與 `ogre_skeleton.rs` 屬性名稱邊界比對（避免 `x="` 誤配 `qx="`）。
+  * [gltf_loader.rs](crates/ogre-assets/src/gltf_loader.rs) 維持 `gltf.images()` 一對一索引對齊，確保前方含外部 URI 影像時不會錯移後續內嵌紋理槽位；[mesh.rs](crates/ogre-assets/src/mesh.rs) 忽略非有限 `NaN` Morph 權重。
+* **核心場景圖與 GPU 渲染修正**：
+  * [scene_node.rs](crates/ogre-core/src/scene_node.rs) 修正 `destroy_node` 重新掛載子節點時改以 `mark_subtree_dirty` 遞迴標記整棵子樹，確保孫節點世界矩陣正確重算；[camera.rs](crates/ogre-core/src/camera.rs) 與 [scene_manager.rs](crates/ogre-core/src/scene_manager.rs) 防護重合目標點、共線 `up` 向量與非有限寬高比。
+  * [uniforms.rs](crates/ogre-render/src/uniforms.rs)、[pipeline.rs](crates/ogre-render/src/pipeline.rs) 與 [headless.rs](crates/ogre-render/src/headless.rs) 固定將主方向光（`LightType::Directional`）置入槽位 `0` 與 CSM 陰影通道對齊，不受光源新增順序影響。
+  * [pbr.wgsl](crates/ogre-render/src/shaders/pbr.wgsl) 將 `perturb_normal` 導數運算移至 Alpha Mask `discard` 之前以嚴格符合 WGSL 一致性規範、以 `safe_normalize` 消除背光 `v + l == 0` 的 `NaN` 風險、於停用陰影時跳過 PCF 取樣並補齊 Clearcoat IBL 能量守恆；[postprocess.wgsl](crates/ogre-render/src/shaders/postprocess.wgsl) 改用 `textureSampleLevel(..., 0.0)` 並鉗制負值 HDR 輸入。
+  * [pipeline.rs](crates/ogre-render/src/pipeline.rs) 修正 `render_instanced` 改採按需上傳現役網格 / 紋理，讓 `gc_unused_resources` 真正持續生效；強化 `GpuTexture::from_texture_data` 檢查硬體維度上限與無效 KTX2 回退至 1x1 安全紋理；[ibl.rs](crates/ogre-render/src/ibl.rs) 驗證 HDR 軸向並支援 `+Y +X` 垂直翻轉。
+* **Web SDK、iOS Swift、Android Kotlin 與 CI 升級**：
+  * `@ogre-wm/sdk`（[engine.ts](packages/sdk/src/engine.ts)、[orbit-camera.ts](packages/sdk/src/orbit-camera.ts)、[scene-manager.ts](packages/sdk/src/scene-manager.ts)、[ogre-worker.ts](packages/sdk/src/worker/ogre-worker.ts)、[ogre-worker-host.ts](packages/sdk/src/worker/ogre-worker-host.ts)、[react.ts](packages/sdk/src/adapters/react.ts)、[webxr-session.ts](packages/sdk/src/xr/webxr-session.ts)）新增冪等 `OgreRoot.dispose()` 釋放 WASM 記憶體、修復 `onFrame` 內停止迴圈競態、防護雙指捏合跳動、補齊 `OgreOffscreenWorkerClient.orbit()` / `onMessage()`，並讓 `loadGltfWithTextures` 支援 Worker `OffscreenCanvas` 與單張影像錯誤隔離。
+  * `ogre-mobile`（[lib.rs](crates/ogre-mobile/src/lib.rs)）升級多骨架動態調色盤槽位（載入 `.glb` 不再覆寫內建骨架）、實作 `Drop` 確保先釋放 `wgpu` 表面再釋放 `ANativeWindow*`、全面攔截 FFI `NaN` 浮點輸入並以 `catch_unwind` 防護 `ogre_mobile_render_frame`。
+  * iOS（[OgreMetalView.swift](apps/mobile-shell/ios/OgreMetalView.swift)）以弱參考 `DisplayLinkProxy` 打破 `CADisplayLink` 循環參考洩漏、去重複 SwiftUI 狀態 FFI 呼叫並於 `CGContext` 還原直通 Alpha；Android（[OgreSurfaceView.kt](apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt) 與 [MainActivity.kt](apps/mobile-shell/android/app/src/main/java/org/ogrewm/mobile/MainActivity.kt)）修復雙指縮放後單指跳動、停用 `BitmapFactory` 預乘 Alpha 並同步動畫按鈕文字。
+  * GitHub Actions（[ci.yml](.github/workflows/ci.yml)、[pages.yml](.github/workflows/pages.yml)、[release.yml](.github/workflows/release.yml)）全面升級至原生 Node 24 Actions 與直接下載 `wasm-pack v0.15.2`，消除所有 Node 20 棄用警告。
+
 ## v1.0.0 (2026-12-23)
 
 ### SemVer 1.0.0 公開 API 凍結與開源發佈標準化

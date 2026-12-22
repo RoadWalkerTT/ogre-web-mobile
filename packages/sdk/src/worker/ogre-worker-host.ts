@@ -35,6 +35,7 @@ export function attachOgreWorkerHost(
   let engine: WasmEngineBridge | null = null;
   let running = false;
   let rafId = 0;
+  let usingRaf = false;
   let yaw = 0.55;
   let pitch = 0.42;
   let distance = 6.0;
@@ -69,8 +70,10 @@ export function attachOgreWorkerHost(
 
   const scheduleNext = (cb: (t: number) => void) => {
     if (typeof scope.requestAnimationFrame === "function") {
+      usingRaf = true;
       rafId = scope.requestAnimationFrame(cb);
     } else {
+      usingRaf = false;
       rafId = setTimeout(() => cb(Date.now()), 16) as unknown as number;
     }
   };
@@ -160,9 +163,15 @@ export function attachOgreWorkerHost(
         break;
       case "dispose":
         running = false;
-        if (typeof scope.cancelAnimationFrame === "function" && rafId) {
-          scope.cancelAnimationFrame(rafId);
+        if (rafId) {
+          if (usingRaf && typeof scope.cancelAnimationFrame === "function") {
+            scope.cancelAnimationFrame(rafId);
+          } else if (!usingRaf) {
+            clearTimeout(rafId);
+          }
+          rafId = 0;
         }
+        engine.free?.();
         engine = null;
         break;
     }

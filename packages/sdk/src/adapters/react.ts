@@ -67,7 +67,7 @@ export function mountOgreForReact(
       syncSize();
       const created = await OgreRoot.create({ ...options, canvas });
       if (disposed) {
-        created.stopRenderingLoop();
+        created.dispose();
         return null;
       }
       root = created;
@@ -109,7 +109,7 @@ export function mountOgreForReact(
       }
       orbit?.dispose();
       orbit = null;
-      root?.stopRenderingLoop();
+      root?.dispose();
       root = null;
     },
   };

@@ -51,7 +51,7 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
         }
 
         val title = TextView(this).apply {
-            text = "OgreWM Android Vulkan v1.0"
+            text = "OgreWM Android Vulkan v1.0.1"
             setTextColor(Color.WHITE)
             textSize = 15f
             setTypeface(null, Typeface.BOLD)
@@ -102,9 +102,11 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
             envRow.addView(makeBtn(name) { ogreView.setEnvironmentPreset(idx) }, lp)
         }
 
-        val animBtn = makeBtn("Blend: Twist") {
+        lateinit var animBtn: Button
+        animBtn = makeBtn("Blend: Twist") {
             animClip = if (animClip == 0) 1 else 0
             ogreView.playAnimation(animClip, 0.35f)
+            animBtn.text = if (animClip == 0) "Blend: Twist" else "Blend: Wave"
             pickLabel.text = if (animClip == 0) "Anim -> Wave" else "Anim -> Twist"
         }
         actionRow.addView(

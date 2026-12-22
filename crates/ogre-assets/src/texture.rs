@@ -90,7 +90,10 @@ pub struct Ktx2Image {
 pub fn parse_ktx2_levels(bytes: &[u8]) -> Result<Ktx2Image, AssetError> {
     let header = parse_ktx2_header(bytes)?;
     let level_count = header.level_count.max(1) as usize;
-    let index_end = 80 + level_count * 24;
+    let index_end = level_count
+        .checked_mul(24)
+        .and_then(|n| 80usize.checked_add(n))
+        .ok_or_else(|| AssetError::InvalidKtx2("KTX2 levelCount overflow".to_string()))?;
     if bytes.len() < index_end {
         return Err(AssetError::InvalidKtx2(
             "buffer shorter than KTX2 level index table".to_string(),
@@ -121,8 +124,13 @@ pub fn parse_ktx2_levels(bytes: &[u8]) -> Result<Ktx2Image, AssetError> {
     }
 
     let l0 = levels[0];
-    let start = l0.byte_offset as usize;
-    let end = start.saturating_add(l0.byte_length as usize);
+    let start = usize::try_from(l0.byte_offset)
+        .map_err(|_| AssetError::InvalidKtx2("KTX2 level 0 offset overflow".to_string()))?;
+    let length = usize::try_from(l0.byte_length)
+        .map_err(|_| AssetError::InvalidKtx2("KTX2 level 0 length overflow".to_string()))?;
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| AssetError::InvalidKtx2("KTX2 level 0 range overflow".to_string()))?;
     if start < index_end || end > bytes.len() {
         return Err(AssetError::InvalidKtx2(
             "KTX2 level 0 byte range out of bounds".to_string(),
@@ -301,5 +309,22 @@ mod tests {
         );
         assert_eq!(tex.bytes.len(), 16);
         assert_eq!(tex.bytes[0], 0xAA);
+    }
+
+    #[test]
+    fn rejects_malformed_ktx2_overflowing_levels_and_offsets() {
+        let mut buf = vec![0u8; 80 + 24];
+        buf[..12].copy_from_slice(&KTX2_IDENTIFIER);
+        buf[12..16].copy_from_slice(&37u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&4u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&4u32.to_le_bytes());
+        buf[40..44].copy_from_slice(&u32::MAX.to_le_bytes()); // huge level_count
+        assert!(parse_ktx2_levels(&buf).is_err());
+
+        // Single level with overflowing byte_offset + byte_length
+        buf[40..44].copy_from_slice(&1u32.to_le_bytes());
+        buf[80..88].copy_from_slice(&u64::MAX.to_le_bytes());
+        buf[88..96].copy_from_slice(&16u64.to_le_bytes());
+        assert!(TextureData::from_ktx2_bytes("Overflow", &buf).is_err());
     }
 }

@@ -68,6 +68,23 @@ export class OgreOffscreenWorkerClient {
     this.worker.postMessage(msg);
   }
 
+  orbit(deltaYaw: number, deltaPitch: number, zoomDelta = 0): void {
+    if (this.disposed) return;
+    const msg: OgreWorkerInboundMessage = {
+      type: "orbit",
+      deltaYaw,
+      deltaPitch,
+      zoomDelta,
+    };
+    this.worker.postMessage(msg);
+  }
+
+  onMessage(handler: (msg: OgreWorkerOutboundMessage) => void): () => void {
+    const wrapped = (ev: MessageEvent<OgreWorkerOutboundMessage>) => handler(ev.data);
+    this.worker.addEventListener("message", wrapped);
+    return () => this.worker.removeEventListener("message", wrapped);
+  }
+
   setCompositor(options: CompositorOptions): void {
     if (this.disposed) return;
     const msg: OgreWorkerInboundMessage = { type: "compositor", options };

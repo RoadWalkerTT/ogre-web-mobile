@@ -74,7 +74,7 @@ impl Skeleton {
         }
 
         let mut globals = vec![Mat4::IDENTITY; count];
-        let mut resolved = vec![false; count];
+        let mut visit_state = vec![0u8; count];
         for i in 0..count {
             resolve_joint_global(
                 i,
@@ -83,7 +83,7 @@ impl Skeleton {
                 &rotations,
                 &scales,
                 &mut globals,
-                &mut resolved,
+                &mut visit_state,
             );
         }
 
@@ -135,7 +135,7 @@ impl Skeleton {
             .collect();
 
         let mut globals = vec![Mat4::IDENTITY; count];
-        let mut resolved = vec![false; count];
+        let mut visit_state = vec![0u8; count];
         for i in 0..count {
             resolve_joint_global(
                 i,
@@ -144,7 +144,7 @@ impl Skeleton {
                 &rotations,
                 &scales,
                 &mut globals,
-                &mut resolved,
+                &mut visit_state,
             );
         }
 
@@ -436,14 +436,16 @@ fn resolve_joint_global(
     r: &[Quat],
     s: &[Vec3],
     globals: &mut [Mat4],
-    resolved: &mut [bool],
+    visit_state: &mut [u8],
 ) {
-    if resolved[idx] {
+    // 0 = unvisited, 1 = visiting (cycle guard), 2 = resolved
+    if visit_state[idx] != 0 {
         return;
     }
+    visit_state[idx] = 1;
     let parent_mat = if let Some(p) = joints[idx].parent {
-        if p < joints.len() && p != idx {
-            resolve_joint_global(p, joints, t, r, s, globals, resolved);
+        if p < joints.len() && p != idx && visit_state[p] != 1 {
+            resolve_joint_global(p, joints, t, r, s, globals, visit_state);
             globals[p]
         } else {
             Mat4::IDENTITY
@@ -453,7 +455,7 @@ fn resolve_joint_global(
     };
     let local = Mat4::from_scale_rotation_translation(s[idx], r[idx].normalize(), t[idx]);
     globals[idx] = parent_mat * local;
-    resolved[idx] = true;
+    visit_state[idx] = 2;
 }
 
 fn sample_vec3(frames: &[Keyframe<Vec3>], t: f32) -> Option<Vec3> {
@@ -567,5 +569,34 @@ mod tests {
         // Tip joint should smoothly depart from identity during animation & blending
         let tip_moved = mats_blend[2].transform_point3(Vec3::new(0.0, 2.4, 0.0));
         assert!((tip_moved - Vec3::new(0.0, 2.4, 0.0)).length() > 0.05);
+    }
+
+    #[test]
+    fn handles_cyclic_joint_hierarchy_without_stack_overflow() {
+        let cyclic = Skeleton {
+            name: "Cyclic".to_string(),
+            joints: vec![
+                Joint {
+                    name: "A".to_string(),
+                    parent: Some(1),
+                    inverse_bind_matrix: Mat4::IDENTITY,
+                    rest_translation: Vec3::X,
+                    rest_rotation: Quat::IDENTITY,
+                    rest_scale: Vec3::ONE,
+                },
+                Joint {
+                    name: "B".to_string(),
+                    parent: Some(0),
+                    inverse_bind_matrix: Mat4::IDENTITY,
+                    rest_translation: Vec3::Y,
+                    rest_rotation: Quat::IDENTITY,
+                    rest_scale: Vec3::ONE,
+                },
+            ],
+        };
+        let mats = cyclic.evaluate_skin_matrices(None, 0.0);
+        assert_eq!(mats.len(), 2);
+        assert!(mats[0].is_finite());
+        assert!(mats[1].is_finite());
     }
 }

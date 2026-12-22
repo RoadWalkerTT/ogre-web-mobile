@@ -142,7 +142,7 @@ impl MeshData {
         }
         let mut out = self.clone();
         for (target, &weight) in self.morph_targets.iter().zip(weights.iter()) {
-            if weight.abs() < 1e-6 {
+            if !weight.is_finite() || weight.abs() < 1e-6 {
                 continue;
             }
             for (i, v) in out.vertices.iter_mut().enumerate() {

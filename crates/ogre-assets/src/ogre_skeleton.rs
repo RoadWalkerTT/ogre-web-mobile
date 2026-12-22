@@ -189,10 +189,13 @@ pub fn parse_ogre_binary_skeleton(bytes: &[u8]) -> Result<Skeleton, AssetError> 
             bytes[pos + 4],
             bytes[pos + 5],
         ]) as usize;
-        if chunk_len < 6 || pos + chunk_len > bytes.len() {
+        let Some(end) = pos.checked_add(chunk_len) else {
+            break;
+        };
+        if chunk_len < 6 || end > bytes.len() {
             break;
         }
-        let body = &bytes[pos + 6..pos + chunk_len];
+        let body = &bytes[pos + 6..end];
         match chunk_id {
             CHUNK_SKELETON_BONE => {
                 if let Some((handle, joint)) = parse_binary_bone_chunk(body) {
@@ -282,22 +285,24 @@ fn finalize_bone(
 fn compute_inverse_bind_matrices(joints: &mut [Joint]) {
     let count = joints.len();
     let mut globals = vec![Mat4::IDENTITY; count];
-    let mut resolved = vec![false; count];
+    // 0 = unvisited, 1 = visiting (active cycle guard), 2 = resolved
+    let mut visit_state = vec![0u8; count];
     for i in 0..count {
-        resolve_rest_global(i, joints, &mut globals, &mut resolved);
+        resolve_rest_global(i, joints, &mut globals, &mut visit_state);
     }
     for (j, g) in joints.iter_mut().zip(globals) {
         j.inverse_bind_matrix = g.inverse();
     }
 }
 
-fn resolve_rest_global(idx: usize, joints: &[Joint], globals: &mut [Mat4], resolved: &mut [bool]) {
-    if resolved[idx] {
+fn resolve_rest_global(idx: usize, joints: &[Joint], globals: &mut [Mat4], visit_state: &mut [u8]) {
+    if visit_state[idx] != 0 {
         return;
     }
+    visit_state[idx] = 1;
     let parent_m = if let Some(p) = joints[idx].parent {
-        if p < joints.len() && p != idx {
-            resolve_rest_global(p, joints, globals, resolved);
+        if p < joints.len() && p != idx && visit_state[p] != 1 {
+            resolve_rest_global(p, joints, globals, visit_state);
             globals[p]
         } else {
             Mat4::IDENTITY
@@ -305,20 +310,34 @@ fn resolve_rest_global(idx: usize, joints: &[Joint], globals: &mut [Mat4], resol
     } else {
         Mat4::IDENTITY
     };
+    let rot = if joints[idx].rest_rotation.length_squared() > 1e-8 {
+        joints[idx].rest_rotation.normalize()
+    } else {
+        Quat::IDENTITY
+    };
     let local = Mat4::from_scale_rotation_translation(
         joints[idx].rest_scale,
-        joints[idx].rest_rotation.normalize(),
+        rot,
         joints[idx].rest_translation,
     );
     globals[idx] = parent_m * local;
-    resolved[idx] = true;
+    visit_state[idx] = 2;
 }
 
 fn attr_str<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("{key}=\"");
-    let start = tag.find(&needle)? + needle.len();
-    let end = tag[start..].find('"')?;
-    Some(&tag[start..start + end])
+    let mut search_offset = 0usize;
+    while let Some(rel) = tag[search_offset..].find(&needle) {
+        let match_pos = search_offset + rel;
+        let boundary_ok = match_pos == 0 || tag.as_bytes()[match_pos - 1].is_ascii_whitespace();
+        let value_start = match_pos + needle.len();
+        if boundary_ok {
+            let end = tag[value_start..].find('"')?;
+            return Some(&tag[value_start..value_start + end]);
+        }
+        search_offset = value_start;
+    }
+    None
 }
 
 fn attr_f32(tag: &str, key: &str) -> Option<f32> {
@@ -408,5 +427,26 @@ mod tests {
         let skel = parse_ogre_binary_skeleton(&buf).unwrap();
         assert_eq!(skel.joints.len(), 2);
         assert_eq!(skel.joints[1].parent, Some(0));
+    }
+
+    #[test]
+    fn handles_cyclic_ogre_skeleton_xml_without_stack_overflow() {
+        let xml = r#"
+        <skeleton>
+          <bones>
+            <bone id="0" name="A"><position qx="99" x="1" y="0" z="0" /></bone>
+            <bone id="1" name="B"><position x="2" y="0" z="0" /></bone>
+          </bones>
+          <bonehierarchy>
+            <boneparent bone="A" parent="B" />
+            <boneparent bone="B" parent="A" />
+          </bonehierarchy>
+        </skeleton>
+        "#;
+        let (skel, _) = parse_ogre_skeleton_xml(xml).unwrap();
+        assert_eq!(skel.joints.len(), 2);
+        assert!((skel.joints[0].rest_translation.x - 1.0).abs() < 1e-5);
+        assert!(skel.joints[0].inverse_bind_matrix.is_finite());
+        assert!(skel.joints[1].inverse_bind_matrix.is_finite());
     }
 }

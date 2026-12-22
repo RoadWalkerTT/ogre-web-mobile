@@ -51,7 +51,21 @@ impl Camera {
     }
 
     pub fn view_matrix(&self) -> Mat4 {
-        Mat4::look_at_rh(self.position, self.target, self.up)
+        let diff = self.target - self.position;
+        let (target, dir) = if diff.length_squared() > 1e-8 {
+            (self.target, diff.normalize())
+        } else {
+            (self.position + Vec3::NEG_Z, Vec3::NEG_Z)
+        };
+        let raw_up = self.up.normalize_or_zero();
+        let up = if raw_up.length_squared() > 1e-6 && dir.dot(raw_up).abs() < 0.999 {
+            raw_up
+        } else if dir.y.abs() < 0.95 {
+            Vec3::Y
+        } else {
+            Vec3::Z
+        };
+        Mat4::look_at_rh(self.position, target, up)
     }
 
     pub fn projection_matrix(&self) -> Mat4 {
@@ -98,5 +112,25 @@ impl Camera {
             self.target
         };
         Ray::new(near_p, far_p - near_p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_matrix_handles_degenerate_target_and_collinear_up() {
+        let mut cam = Camera::new_perspective("Degenerate", 16.0 / 9.0);
+        cam.position = Vec3::new(1.0, 2.0, 3.0);
+        cam.target = cam.position;
+        assert!(cam.view_matrix().is_finite());
+
+        // Looking straight down (-Y) while up is +Y must select a safe orthogonal up vector.
+        cam.position = Vec3::new(0.0, 5.0, 0.0);
+        cam.target = Vec3::ZERO;
+        cam.up = Vec3::Y;
+        assert!(cam.view_matrix().is_finite());
+        assert!(cam.view_projection_matrix().is_finite());
     }
 }
