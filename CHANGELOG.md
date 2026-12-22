@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.7.0 (2026-12-23)
+
+### OGRE 統一語法詞法器
+* 新增 [ogre_lexer.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/ogre_lexer.rs)：支援 `//` 註解、雙引號識別符與大括號感知串流掃描（`tokenize_ogre_script` / `OgreTokenCursor`）。
+* 全面重構 `.material`、`.particle` 與 `.compositor` 解析器，原生相容傳統多行與單行精簡 `{ ... }` 語法，並補齊單行解析單元測試與編譯後 WASM 整合驗證。
+
+### 行動端 API 全對齊與除錯 HUD
+* 於 `crates/ogre-mobile`（C-ABI、Android JNI）、Swift（[OgreMetalView.swift](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/apps/mobile-shell/ios/OgreMetalView.swift)）與 Kotlin（[OgreSurfaceView.kt](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt)）補齊 `set_debug_draw`、`load_ogre_compositor`、`load_ogre_particle`、`gc_gpu_resources` 與逐幀 DOD 粒子更新。
+* iOS SwiftUI（[OgreDemoApp.swift](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/apps/mobile-shell/ios/OgreDemoApp/OgreDemoApp.swift)）與 Android（[MainActivity.kt](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/apps/mobile-shell/android/app/src/main/java/org/ogrewm/mobile/MainActivity.kt)）互動 HUD 新增 `AABB` 除錯線框切換按鈕。
+
+### OffscreenCanvas Worker 實機引擎與版本同步
+* `ogre-render` 與 `ogre-wasm` 新增 `PbrRenderer::from_offscreen_canvas` 及 `WasmOgreEngine::create_with_offscreen_canvas`，並於 `@ogre-wm/sdk` 新增 [ogre-worker-host.ts](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/packages/sdk/src/worker/ogre-worker-host.ts)（`attachOgreWorkerHost`）。
+* 擴充 [verify-web-e2e.py](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/scripts/verify-web-e2e.py) 實測覆蓋 Debug AABB 疊層、OGRE 粒子系統、動畫 Cross-Fade 與畫布射線拾取；新增 [sync-version.sh](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/scripts/sync-version.sh) 統一同步 Rust / npm / Android 版本號至 `0.7.0`。
+
 ## v0.6.0 (2026-12-23)
 
 ### 多骨架獨立動態偏移 GPU 蒙皮

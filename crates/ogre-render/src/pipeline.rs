@@ -358,6 +358,50 @@ impl PbrRenderer {
         Self::from_surface(instance, surface, config).await
     }
 
+    /// Initializes a `PbrRenderer` bound to a Web Worker `OffscreenCanvas` on Web targets.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn from_offscreen_canvas(
+        canvas: web_sys::OffscreenCanvas,
+        config: &RenderConfig,
+    ) -> Result<Self, RenderError> {
+        use crate::backend::BackendPreference;
+
+        let chosen_backends = match config.preference {
+            BackendPreference::Auto => {
+                let probe_instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::BROWSER_WEBGPU,
+                    ..Default::default()
+                });
+                let has_webgpu_adapter = probe_instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: None,
+                        force_fallback_adapter: false,
+                    })
+                    .await
+                    .is_some();
+
+                if has_webgpu_adapter {
+                    wgpu::Backends::BROWSER_WEBGPU
+                } else {
+                    wgpu::Backends::GL
+                }
+            }
+            other => other.to_wgpu_backends(),
+        };
+
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: chosen_backends,
+            ..Default::default()
+        });
+
+        let surface = instance
+            .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas))
+            .map_err(|err| RenderError::SurfaceError(err.to_string()))?;
+
+        Self::from_surface(instance, surface, config).await
+    }
+
     /// Initializes a `PbrRenderer` from an existing `wgpu::Instance` and `wgpu::Surface`.
     pub async fn from_surface(
         instance: wgpu::Instance,

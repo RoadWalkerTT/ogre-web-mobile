@@ -141,6 +141,38 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         }
     }
 
+    fun setDebugDraw(wireframeAabb: Boolean, lightGizmos: Boolean = wireframeAabb) {
+        if (enginePtr != 0L) {
+            nativeSetDebugDraw(
+                enginePtr,
+                if (wireframeAabb) 1 else 0,
+                if (lightGizmos) 1 else 0
+            )
+        }
+    }
+
+    fun loadOgreCompositor(script: String): Int {
+        return if (enginePtr != 0L) nativeLoadOgreCompositor(enginePtr, script) else -1
+    }
+
+    fun loadOgreParticle(
+        script: String,
+        x: Float = 0f,
+        y: Float = 0f,
+        z: Float = 0f,
+        materialId: Int = 1
+    ): Int {
+        return if (enginePtr != 0L) {
+            nativeLoadOgreParticle(enginePtr, script, x, y, z, materialId)
+        } else {
+            -1
+        }
+    }
+
+    fun gcGpuResources(): Int {
+        return if (enginePtr != 0L) nativeGcGpuResources(enginePtr) else 0
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         tapDetector.onTouchEvent(event)
         scaleDetector.onTouchEvent(event)
@@ -187,6 +219,17 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         rgba: ByteArray,
         srgb: Int
     ): Int
+    private external fun nativeSetDebugDraw(enginePtr: Long, wireframeAabb: Int, lightGizmos: Int)
+    private external fun nativeLoadOgreCompositor(enginePtr: Long, script: String): Int
+    private external fun nativeLoadOgreParticle(
+        enginePtr: Long,
+        script: String,
+        x: Float,
+        y: Float,
+        z: Float,
+        materialId: Int
+    ): Int
+    private external fun nativeGcGpuResources(enginePtr: Long): Int
     private external fun nativeDestroy(enginePtr: Long)
 
     companion object {

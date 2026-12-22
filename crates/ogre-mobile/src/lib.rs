@@ -2,14 +2,15 @@
 mod android_jni;
 
 use ogre_assets::{
-    load_gltf_from_slice, parse_ogre_material_script, AnimationClip, AnimationPlayer, MeshData,
+    load_gltf_from_slice, parse_ogre_compositor_script, parse_ogre_material_script,
+    parse_ogre_particle_script, AnimationClip, AnimationPlayer, MeshData, ParticleSystem,
     PbrMaterial, Skeleton, TextureData, TextureFormat,
 };
 use ogre_core::{Aabb, EulerRot, Light, MaterialId, MeshId, NodeHandle, Quat, SceneManager, Vec3};
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use ogre_render::{BackendPreference, RenderConfig};
 use ogre_render::{
-    CompositorConfig, EnvironmentPreset, FrameRenderStats, PbrRenderer, RenderQueue,
+    CompositorConfig, DebugDrawFlags, EnvironmentPreset, FrameRenderStats, PbrRenderer, RenderQueue,
 };
 use std::ffi::{c_char, c_void, CStr};
 
@@ -34,6 +35,8 @@ pub struct MobileEngineHandle {
     renderer: Option<PbrRenderer>,
     lifecycle: SurfaceLifecycleState,
     compositor: CompositorConfig,
+    debug_flags: DebugDrawFlags,
+    particles: Vec<(ParticleSystem, u32)>,
     last_stats: FrameRenderStats,
     dpr_cap: f32,
     orbit_yaw: f32,
@@ -174,6 +177,8 @@ impl MobileEngineHandle {
             renderer: None,
             lifecycle: SurfaceLifecycleState::Detached,
             compositor: CompositorConfig::default(),
+            debug_flags: DebugDrawFlags::default(),
+            particles: Vec::new(),
             last_stats: FrameRenderStats::default(),
             dpr_cap: 2.0,
             orbit_yaw: 0.55,
@@ -316,6 +321,7 @@ impl MobileEngineHandle {
                         ),
                     );
                     renderer.set_compositor(self.compositor);
+                    renderer.set_debug_flags(self.debug_flags);
                     self.renderer = Some(renderer);
                     return Ok(());
                 }
@@ -366,6 +372,13 @@ impl MobileEngineHandle {
 
         self.scene.update_scene_graph();
         self.queue.extract_visible_from_scene(&mut self.scene);
+
+        for (ps, mat_id) in &mut self.particles {
+            ps.step(0.016);
+            let mats = ps.collect_instance_matrices();
+            self.queue
+                .push_extra_instances(MeshId(0), MaterialId(*mat_id), &mats);
+        }
 
         if let Some(renderer) = &mut self.renderer {
             renderer.update_skin_palette(1, &skin_mats);
@@ -990,6 +1003,137 @@ pub unsafe extern "C" fn ogre_mobile_replace_texture_rgba(
     0
 }
 
+/// Toggles world-space debug overlays (AABB wireframes & light gizmos) on mobile.
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_set_debug_draw(
+    engine: *mut MobileEngineHandle,
+    wireframe_aabb: bool,
+    light_gizmos: bool,
+) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    handle.debug_flags = DebugDrawFlags {
+        wireframe_aabb,
+        light_gizmos,
+    };
+    if let Some(renderer) = &mut handle.renderer {
+        renderer.set_debug_flags(handle.debug_flags);
+    }
+}
+
+/// Parses and applies an OGRE `.compositor` UTF-8 script on mobile (`0` on success).
+///
+/// # Safety
+/// - `engine` must be a valid pointer and `script_utf8` a valid null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_load_ogre_compositor(
+    engine: *mut MobileEngineHandle,
+    script_utf8: *const c_char,
+) -> i32 {
+    if engine.is_null() || script_utf8.is_null() {
+        return -1;
+    }
+    // SAFETY: Validated pointers per FFI contract.
+    let handle = unsafe { &mut *engine };
+    let Ok(script) = unsafe { CStr::from_ptr(script_utf8) }.to_str() else {
+        return -1;
+    };
+    match parse_ogre_compositor_script(script) {
+        Ok(defs) => {
+            let cfg = CompositorConfig::from_ogre_def(&defs[0]);
+            handle.compositor = cfg;
+            if let Some(renderer) = &mut handle.renderer {
+                renderer.set_compositor(cfg);
+            }
+            0
+        }
+        Err(_) => -2,
+    }
+}
+
+/// Parses an OGRE `.particle` UTF-8 script and spawns instanced GPU emitters on mobile.
+///
+/// # Safety
+/// - `engine` must be a valid pointer and `script_utf8` a valid null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_load_ogre_particle(
+    engine: *mut MobileEngineHandle,
+    script_utf8: *const c_char,
+    x: f32,
+    y: f32,
+    z: f32,
+    material_id: u32,
+) -> i32 {
+    if engine.is_null() || script_utf8.is_null() {
+        return -1;
+    }
+    // SAFETY: Validated pointers per FFI contract.
+    let handle = unsafe { &mut *engine };
+    let Ok(script) = unsafe { CStr::from_ptr(script_utf8) }.to_str() else {
+        return -1;
+    };
+    match parse_ogre_particle_script(script) {
+        Ok(defs) => {
+            let count = defs.len() as i32;
+            for def in defs {
+                handle
+                    .particles
+                    .push((ParticleSystem::new(def, Vec3::new(x, y, z)), material_id));
+            }
+            count
+        }
+        Err(_) => -2,
+    }
+}
+
+/// Runs GPU resource garbage collection on mobile and returns count of evicted GPU buffers/textures.
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_gc_gpu_resources(engine: *mut MobileEngineHandle) -> u32 {
+    if engine.is_null() {
+        return 0;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    let Some(renderer) = &mut handle.renderer else {
+        return 0;
+    };
+    let active_meshes: std::collections::HashSet<u32> = handle
+        .scene
+        .collect_renderables()
+        .into_iter()
+        .map(|r| r.mesh_id.0)
+        .collect();
+    let mut active_textures = std::collections::HashSet::new();
+    for mat in &handle.materials {
+        if let Some(t) = mat.base_color_texture {
+            active_textures.insert(t);
+        }
+        if let Some(t) = mat.normal_texture {
+            active_textures.insert(t);
+        }
+        if let Some(t) = mat.metallic_roughness_texture {
+            active_textures.insert(t);
+        }
+        if let Some(t) = mat.occlusion_texture {
+            active_textures.insert(t);
+        }
+        if let Some(t) = mat.emissive_texture {
+            active_textures.insert(t);
+        }
+    }
+    let (freed_m, freed_t) = renderer.gc_unused_resources(&active_meshes, &active_textures);
+    (freed_m + freed_t) as u32
+}
+
 /// Advances scene graph transforms and submits a frame only when `Attached`.
 ///
 /// # Safety
@@ -1097,6 +1241,39 @@ mod tests {
                 hit_handle, 0,
                 "expected center screen raycast to hit hero cube"
             );
+            ogre_mobile_destroy(engine);
+        }
+    }
+
+    #[test]
+    fn v07_mobile_debug_compositor_particles_and_gc_parity() {
+        use std::ffi::CString;
+        let engine = ogre_mobile_create(1080, 1920);
+        assert!(!engine.is_null());
+        let mut dummy_surface: usize = 0xCAFE_BABE;
+        let surface_ptr = (&mut dummy_surface as *mut usize).cast::<c_void>();
+        let comp = CString::new(
+            "compositor MobileNight { technique { shadows on exposure 1.25 environment night } }",
+        )
+        .unwrap();
+        let part = CString::new(
+            "particle_system MobileSparks { quota 16 emitter Point { emission_rate 120 velocity 2.0 } }",
+        )
+        .unwrap();
+        // SAFETY: Test owns `engine` and CStrings exclusively.
+        unsafe {
+            assert_eq!(
+                ogre_mobile_attach_surface(engine, surface_ptr, 1080, 1920),
+                0
+            );
+            ogre_mobile_set_debug_draw(engine, true, true);
+            assert_eq!(ogre_mobile_load_ogre_compositor(engine, comp.as_ptr()), 0);
+            assert_eq!(
+                ogre_mobile_load_ogre_particle(engine, part.as_ptr(), 0.0, 1.0, 0.0, 1),
+                1
+            );
+            assert!(ogre_mobile_render_frame(engine) >= 2);
+            assert_eq!(ogre_mobile_gc_gpu_resources(engine), 0);
             ogre_mobile_destroy(engine);
         }
     }

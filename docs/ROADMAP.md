@@ -18,7 +18,7 @@
 | **v0.4.0** | Cascaded Shadow Maps（CSM）、進階 PBR（Clearcoat / Double-Sided / Morph Targets / Inverse-Transpose Normal）、GPU 資源生命週期 GC 與 LOD | 已完成（v0.4.0 本機提交） |
 | **v0.5.0** | OGRE `.skeleton`/`.particle`/`.compositor` 擴充、`OffscreenCanvas` Worker、可選物理介面與視覺化除錯層 | 已完成（v0.5.0 本機提交） |
 | **v0.6.0** | 多骨架動態偏移 GPU 蒙皮、glTF 內嵌紋理自動解碼橋接 + `KHR_materials_clearcoat`、`cast_shadows` 過濾與 CSM 級聯平滑混合 | 已完成（v0.6.0 本機提交） |
-| **v0.7.0** | OGRE 統一語法詞法器、行動端 v0.5/v0.6 API 全對齊與除錯 HUD、`OffscreenCanvas` Worker 實機引擎與版本同步腳本 | 規劃中 |
+| **v0.7.0** | OGRE 統一語法詞法器、行動端 v0.5/v0.6 API 全對齊與除錯 HUD、`OffscreenCanvas` Worker 實機引擎與版本同步腳本 | 已完成（v0.7.0 本機提交） |
 | **v0.8.0** | 綜合壓力基準測試、完整文件同步、`MIGRATION_FROM_OGRE.md` 與三端實機最終稽核 | 規劃中 |
 | **v1.0.0** | SemVer API 凍結、大型複雜 glTF 場景壓力基準、GitHub 公開倉庫首推、CI / Pages / Release 上線與三端套件庫上架 | 規劃中（唯一對外推送節點） |
 

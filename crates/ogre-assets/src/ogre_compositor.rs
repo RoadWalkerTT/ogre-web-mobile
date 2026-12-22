@@ -1,4 +1,5 @@
 use crate::error::AssetError;
+use crate::ogre_lexer::{tokenize_ogre_script, OgreTokenCursor, OgreTokenKind};
 
 /// Parsed classic OGRE `.compositor` post-processing script settings.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,93 +31,115 @@ impl Default for OgreCompositorDef {
 }
 
 /// Parses classic OGRE `.compositor` script blocks into [`OgreCompositorDef`].
+/// Supports both multi-line and compact single-line `{ ... }` blocks.
 pub fn parse_ogre_compositor_script(source: &str) -> Result<Vec<OgreCompositorDef>, AssetError> {
+    let tokens = tokenize_ogre_script(source);
+    let mut cursor = OgreTokenCursor::new(&tokens);
     let mut defs = Vec::new();
     let mut current: Option<OgreCompositorDef> = None;
     let mut depth: usize = 0;
 
-    for (idx, raw_line) in source.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw_line.split("//").next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("compositor ") {
-            let name = rest.trim_end_matches('{').trim().to_string();
-            if name.is_empty() {
-                return Err(AssetError::OgreMaterialParse {
-                    line: line_no,
-                    message: "compositor declaration missing name".to_string(),
-                });
-            }
-            current = Some(OgreCompositorDef {
-                name,
-                ..OgreCompositorDef::default()
-            });
-            if line.contains('{') {
+    while let Some(tok) = cursor.next_token() {
+        match &tok.kind {
+            OgreTokenKind::OpenBrace => {
                 depth += 1;
             }
-            continue;
-        }
-        if line == "{" {
-            depth += 1;
-            continue;
-        }
-        if line == "}" {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                if let Some(def) = current.take() {
-                    defs.push(def);
+            OgreTokenKind::CloseBrace => {
+                if depth == 0 {
+                    return Err(AssetError::OgreMaterialParse {
+                        line: tok.line,
+                        message: "unexpected closing brace in compositor script".to_string(),
+                    });
+                }
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(def) = current.take() {
+                        defs.push(def);
+                    }
                 }
             }
-            continue;
-        }
-
-        let opens = line.matches('{').count();
-        let closes = line.matches('}').count();
-        if let Some(def) = current.as_mut() {
-            let cleaned = line.trim_end_matches('{').trim();
-            let tokens: Vec<&str> = cleaned.split_whitespace().collect();
-            if tokens.len() >= 2 {
-                let as_bool = |s: &str| matches!(s, "on" | "true" | "1");
-                match tokens[0] {
-                    "shadows" => def.shadows_enabled = as_bool(tokens[1]),
-                    "tone_mapping" | "aces" => def.tone_mapping_enabled = as_bool(tokens[1]),
-                    "fxaa" => def.fxaa_enabled = as_bool(tokens[1]),
-                    "exposure" => {
-                        if let Ok(v) = tokens[1].parse::<f32>() {
-                            def.exposure = v.clamp(0.1, 4.0);
-                        }
-                    }
-                    "bloom" | "bloom_intensity" => {
-                        if let Ok(v) = tokens[1].parse::<f32>() {
-                            def.bloom_intensity = v.clamp(0.0, 2.0);
-                        }
-                    }
-                    "ibl" | "ibl_intensity" => {
-                        if let Ok(v) = tokens[1].parse::<f32>() {
-                            def.ibl_intensity = v.clamp(0.0, 2.0);
-                        }
-                    }
-                    "environment" => {
-                        def.environment_preset = match tokens[1].to_ascii_lowercase().as_str() {
-                            "sunset" | "1" => 1,
-                            "night" | "2" => 2,
-                            _ => 0,
-                        };
-                    }
-                    _ => {}
+            OgreTokenKind::Word(word) => match word.as_str() {
+                "compositor" if current.is_none() => {
+                    let Some((name, _)) = cursor.next_word() else {
+                        return Err(AssetError::OgreMaterialParse {
+                            line: tok.line,
+                            message: "compositor declaration missing name".to_string(),
+                        });
+                    };
+                    current = Some(OgreCompositorDef {
+                        name: name.to_string(),
+                        ..OgreCompositorDef::default()
+                    });
                 }
-            }
-        }
-        depth = depth.saturating_add(opens).saturating_sub(closes);
-        if depth == 0 {
-            if let Some(def) = current.take() {
-                defs.push(def);
-            }
+                "technique" | "target" | "pass" => {
+                    if matches!(cursor.peek().map(|t| &t.kind), Some(OgreTokenKind::Word(_))) {
+                        let _ = cursor.next_word();
+                    }
+                }
+                key => {
+                    let Some(def) = current.as_mut() else {
+                        continue;
+                    };
+                    let as_bool = |s: &str| matches!(s, "on" | "true" | "1");
+                    match key {
+                        "shadows" => {
+                            if let Some((v, _)) = cursor.next_word() {
+                                def.shadows_enabled = as_bool(v);
+                            }
+                        }
+                        "tone_mapping" | "aces" => {
+                            if let Some((v, _)) = cursor.next_word() {
+                                def.tone_mapping_enabled = as_bool(v);
+                            }
+                        }
+                        "fxaa" => {
+                            if let Some((v, _)) = cursor.next_word() {
+                                def.fxaa_enabled = as_bool(v);
+                            }
+                        }
+                        "exposure" => {
+                            if let Some((v, _)) = cursor.next_word() {
+                                if let Ok(val) = v.parse::<f32>() {
+                                    def.exposure = val.clamp(0.1, 4.0);
+                                }
+                            }
+                        }
+                        "bloom" | "bloom_intensity" => {
+                            if let Some((v, _)) = cursor.next_word() {
+                                if let Ok(val) = v.parse::<f32>() {
+                                    def.bloom_intensity = val.clamp(0.0, 2.0);
+                                }
+                            }
+                        }
+                        "ibl" | "ibl_intensity" => {
+                            if let Some((v, _)) = cursor.next_word() {
+                                if let Ok(val) = v.parse::<f32>() {
+                                    def.ibl_intensity = val.clamp(0.0, 2.0);
+                                }
+                            }
+                        }
+                        "environment" => {
+                            if let Some((v, _)) = cursor.next_word() {
+                                def.environment_preset = match v.to_ascii_lowercase().as_str() {
+                                    "sunset" | "1" => 1,
+                                    "night" | "2" => 2,
+                                    _ => 0,
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            },
         }
     }
 
+    if depth != 0 {
+        return Err(AssetError::OgreMaterialParse {
+            line: source.lines().count().max(1),
+            message: "unclosed brace in compositor script".to_string(),
+        });
+    }
     if defs.is_empty() {
         return Err(AssetError::OgreMaterialParse {
             line: 1,
@@ -150,5 +173,18 @@ mod tests {
         assert_eq!(defs[0].name, "CinematicSunset");
         assert!((defs[0].exposure - 1.45).abs() < 1e-4);
         assert_eq!(defs[0].environment_preset, 1);
+    }
+
+    #[test]
+    fn parses_single_line_ogre_compositor_script() {
+        let defs = parse_ogre_compositor_script(
+            "compositor NightOneLine { technique { shadows off exposure 1.3 bloom_intensity 0.35 environment night } }",
+        )
+        .unwrap();
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "NightOneLine");
+        assert!(!defs[0].shadows_enabled);
+        assert!((defs[0].exposure - 1.3).abs() < 1e-4);
+        assert_eq!(defs[0].environment_preset, 2);
     }
 }

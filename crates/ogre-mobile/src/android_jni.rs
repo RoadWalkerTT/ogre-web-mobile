@@ -2,12 +2,14 @@
 
 use crate::{
     ogre_mobile_attach_surface, ogre_mobile_create, ogre_mobile_destroy,
-    ogre_mobile_detach_surface, ogre_mobile_load_gltf, ogre_mobile_load_hdr_environment,
-    ogre_mobile_load_ktx2_texture, ogre_mobile_load_ogre_material, ogre_mobile_orbit_camera,
-    ogre_mobile_pause, ogre_mobile_pending_image_count, ogre_mobile_pick_screen_point,
-    ogre_mobile_play_animation, ogre_mobile_render_frame, ogre_mobile_replace_texture_rgba,
-    ogre_mobile_resize, ogre_mobile_resume, ogre_mobile_set_dpr_cap, ogre_mobile_set_environment,
-    MobileEngineHandle,
+    ogre_mobile_detach_surface, ogre_mobile_gc_gpu_resources, ogre_mobile_load_gltf,
+    ogre_mobile_load_hdr_environment, ogre_mobile_load_ktx2_texture,
+    ogre_mobile_load_ogre_compositor, ogre_mobile_load_ogre_material,
+    ogre_mobile_load_ogre_particle, ogre_mobile_orbit_camera, ogre_mobile_pause,
+    ogre_mobile_pending_image_count, ogre_mobile_pick_screen_point, ogre_mobile_play_animation,
+    ogre_mobile_render_frame, ogre_mobile_replace_texture_rgba, ogre_mobile_resize,
+    ogre_mobile_resume, ogre_mobile_set_debug_draw, ogre_mobile_set_dpr_cap,
+    ogre_mobile_set_environment, MobileEngineHandle,
 };
 use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::sys::{jfloat, jint, jlong};
@@ -426,6 +428,95 @@ pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativeRepla
             srgb != 0,
         ) as jint
     }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativeSetDebugDraw(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    engine_ptr: jlong,
+    wireframe_aabb: jint,
+    light_gizmos: jint,
+) {
+    if engine_ptr != 0 {
+        // SAFETY: Validated non-zero pointer from `nativeCreate`.
+        unsafe {
+            ogre_mobile_set_debug_draw(
+                engine_ptr as *mut MobileEngineHandle,
+                wireframe_aabb != 0,
+                light_gizmos != 0,
+            );
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativeLoadOgreCompositor(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    engine_ptr: jlong,
+    script: JString<'_>,
+) -> jint {
+    if engine_ptr == 0 || script.is_null() {
+        return -1;
+    }
+    let Ok(java_str) = env.get_string(&script) else {
+        return -2;
+    };
+    let Ok(cstr) = CString::new(java_str.to_string_lossy().as_ref()) else {
+        return -2;
+    };
+    // SAFETY: Validated pointer and null-terminated UTF-8 CString.
+    unsafe {
+        ogre_mobile_load_ogre_compositor(engine_ptr as *mut MobileEngineHandle, cstr.as_ptr())
+            as jint
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativeLoadOgreParticle(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    engine_ptr: jlong,
+    script: JString<'_>,
+    x: jfloat,
+    y: jfloat,
+    z: jfloat,
+    material_id: jint,
+) -> jint {
+    if engine_ptr == 0 || script.is_null() {
+        return -1;
+    }
+    let Ok(java_str) = env.get_string(&script) else {
+        return -2;
+    };
+    let Ok(cstr) = CString::new(java_str.to_string_lossy().as_ref()) else {
+        return -2;
+    };
+    // SAFETY: Validated pointer and null-terminated UTF-8 CString.
+    unsafe {
+        ogre_mobile_load_ogre_particle(
+            engine_ptr as *mut MobileEngineHandle,
+            cstr.as_ptr(),
+            x,
+            y,
+            z,
+            material_id.max(0) as u32,
+        ) as jint
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativeGcGpuResources(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    engine_ptr: jlong,
+) -> jint {
+    if engine_ptr == 0 {
+        return 0;
+    }
+    // SAFETY: Validated non-zero pointer from `nativeCreate`.
+    unsafe { ogre_mobile_gc_gpu_resources(engine_ptr as *mut MobileEngineHandle) as jint }
 }
 
 #[no_mangle]

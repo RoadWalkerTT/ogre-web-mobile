@@ -13,7 +13,7 @@ use ogre_render::{
     FrameRenderStats, PbrRenderer, RenderConfig, RenderQueue,
 };
 use wasm_bindgen::prelude::*;
-use web_sys::HtmlCanvasElement;
+use web_sys::{HtmlCanvasElement, OffscreenCanvas};
 
 /// WebAssembly engine facade exposed to `@ogre-wm/sdk`.
 #[wasm_bindgen]
@@ -83,6 +83,49 @@ impl WasmOgreEngine {
             let _ = (canvas, scene_name, config);
             Err(JsValue::from_str(
                 "create_with_canvas is only supported on wasm32 targets",
+            ))
+        }
+    }
+
+    /// Asynchronously initializes the engine bound to a Web Worker `OffscreenCanvas`.
+    pub async fn create_with_offscreen_canvas(
+        canvas: OffscreenCanvas,
+        scene_name: String,
+        preferred_backend: String,
+    ) -> Result<WasmOgreEngine, JsValue> {
+        let width = canvas.width().max(1);
+        let height = canvas.height().max(1);
+        let preference = match preferred_backend.as_str() {
+            "webgpu" => BackendPreference::WebGpuOnly,
+            "webgl2" => BackendPreference::WebGl2Fallback,
+            _ => BackendPreference::Auto,
+        };
+
+        let config = RenderConfig {
+            width,
+            height,
+            preference,
+            ..RenderConfig::default()
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let renderer = PbrRenderer::from_offscreen_canvas(canvas, &config)
+                .await
+                .map_err(|err| JsValue::from_str(&err.to_string()))?;
+            Ok(Self::build_internal(
+                scene_name,
+                width,
+                height,
+                Some(renderer),
+            ))
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (canvas, scene_name, config);
+            Err(JsValue::from_str(
+                "create_with_offscreen_canvas is only supported on wasm32 targets",
             ))
         }
     }
