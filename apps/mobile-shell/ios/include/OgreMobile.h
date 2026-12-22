@@ -93,6 +93,34 @@ uint64_t ogre_mobile_pick_screen_point(
     float norm_x,
     float norm_y
 );
+uint32_t ogre_mobile_pending_image_count(const MobileEngineHandle* engine);
+int32_t ogre_mobile_replace_texture_rgba(
+    MobileEngineHandle* engine,
+    uint32_t texture_id,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t* rgba_data,
+    size_t len,
+    bool srgb
+);
+void ogre_mobile_set_debug_draw(
+    MobileEngineHandle* engine,
+    bool wireframe_aabb,
+    bool light_gizmos
+);
+int32_t ogre_mobile_load_ogre_compositor(
+    MobileEngineHandle* engine,
+    const char* script_utf8
+);
+int32_t ogre_mobile_load_ogre_particle(
+    MobileEngineHandle* engine,
+    const char* script_utf8,
+    float x,
+    float y,
+    float z,
+    uint32_t material_id
+);
+uint32_t ogre_mobile_gc_gpu_resources(MobileEngineHandle* engine);
 
 uint32_t ogre_mobile_render_frame(MobileEngineHandle* engine);
 void ogre_mobile_destroy(MobileEngineHandle* engine);

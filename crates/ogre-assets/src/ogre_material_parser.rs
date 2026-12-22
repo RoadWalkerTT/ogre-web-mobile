@@ -1,183 +1,165 @@
 use crate::error::AssetError;
 use crate::material::{AlphaMode, PbrMaterial};
+use crate::ogre_lexer::{tokenize_ogre_script, OgreTokenCursor, OgreTokenKind};
 
 /// Parses classic OGRE `.material` scripts (`material -> technique -> pass -> texture_unit`)
-/// and translates Blinn-Phong properties, blend modes, and texture references into [`PbrMaterial`].
+/// and translates Blinn-Phong properties, blend modes, Clearcoat, and texture references into [`PbrMaterial`].
+/// Supports both classic multi-line and compact single-line `{ ... }` blocks.
 pub fn parse_ogre_material_script(source: &str) -> Result<Vec<PbrMaterial>, AssetError> {
+    let tokens = tokenize_ogre_script(source);
+    let mut cursor = OgreTokenCursor::new(&tokens);
     let mut materials = Vec::new();
     let mut current: Option<PbrMaterial> = None;
     let mut brace_depth: usize = 0;
 
-    for (zero_idx, raw_line) in source.lines().enumerate() {
-        let line_no = zero_idx + 1;
-        let line = raw_line.split("//").next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("material ") {
-            if current.is_some() {
-                return Err(AssetError::OgreMaterialParse {
-                    line: line_no,
-                    message: "nested material block is not allowed".to_string(),
-                });
-            }
-            let name = rest.trim_end_matches('{').trim().to_string();
-            if name.is_empty() {
-                return Err(AssetError::OgreMaterialParse {
-                    line: line_no,
-                    message: "material declaration missing name".to_string(),
-                });
-            }
-            current = Some(PbrMaterial {
-                name,
-                ..PbrMaterial::default()
-            });
-            if line.contains('{') {
+    while let Some(tok) = cursor.next_token() {
+        match &tok.kind {
+            OgreTokenKind::OpenBrace => {
                 brace_depth += 1;
             }
-            continue;
-        }
-
-        let opens = line.matches('{').count();
-        let closes = line.matches('}').count();
-
-        if line == "{" {
-            brace_depth += 1;
-            continue;
-        }
-
-        if line == "}" {
-            if brace_depth == 0 {
-                return Err(AssetError::OgreMaterialParse {
-                    line: line_no,
-                    message: "unexpected closing brace".to_string(),
-                });
-            }
-            brace_depth -= 1;
-            if brace_depth == 0 {
-                if let Some(mat) = current.take() {
-                    materials.push(mat);
+            OgreTokenKind::CloseBrace => {
+                if brace_depth == 0 {
+                    return Err(AssetError::OgreMaterialParse {
+                        line: tok.line,
+                        message: "unexpected closing brace".to_string(),
+                    });
+                }
+                brace_depth -= 1;
+                if brace_depth == 0 {
+                    if let Some(mat) = current.take() {
+                        materials.push(mat);
+                    }
                 }
             }
-            continue;
-        }
-
-        if let Some(mat) = current.as_mut() {
-            let cleaned = line.trim_end_matches('{').trim();
-            let tokens: Vec<&str> = cleaned.split_whitespace().collect();
-            if !tokens.is_empty() {
-                match tokens[0] {
-                    "diffuse" => {
-                        let color = parse_rgba(&tokens[1..], line_no)?;
-                        mat.base_color = color;
+            OgreTokenKind::Word(word) => match word.as_str() {
+                "material" => {
+                    if current.is_some() {
+                        return Err(AssetError::OgreMaterialParse {
+                            line: tok.line,
+                            message: "nested material block is not allowed".to_string(),
+                        });
                     }
-                    "emissive" => {
-                        let color = parse_rgba(&tokens[1..], line_no)?;
-                        mat.emissive = [color[0], color[1], color[2]];
+                    let Some((name, _)) = cursor.next_word() else {
+                        return Err(AssetError::OgreMaterialParse {
+                            line: tok.line,
+                            message: "material declaration missing name".to_string(),
+                        });
+                    };
+                    current = Some(PbrMaterial {
+                        name: name.to_string(),
+                        ..PbrMaterial::default()
+                    });
+                }
+                "technique" | "pass" | "texture_unit" => {
+                    if matches!(cursor.peek().map(|t| &t.kind), Some(OgreTokenKind::Word(_))) {
+                        let _ = cursor.next_word();
                     }
-                    "specular" => {
-                        if let Some(shininess_str) = tokens.last() {
-                            if let Ok(shininess) = shininess_str.parse::<f32>() {
+                }
+                key => {
+                    let Some(mat) = current.as_mut() else {
+                        continue;
+                    };
+                    match key {
+                        "diffuse" => {
+                            let nums = cursor.take_f32s(4);
+                            if nums.len() < 3 {
+                                return Err(AssetError::OgreMaterialParse {
+                                    line: tok.line,
+                                    message:
+                                        "diffuse directive requires at least 3 numeric channels"
+                                            .to_string(),
+                                });
+                            }
+                            mat.base_color =
+                                [nums[0], nums[1], nums[2], *nums.get(3).unwrap_or(&1.0)];
+                        }
+                        "emissive" => {
+                            let nums = cursor.take_f32s(4);
+                            if nums.len() < 3 {
+                                return Err(AssetError::OgreMaterialParse {
+                                    line: tok.line,
+                                    message:
+                                        "emissive directive requires at least 3 numeric channels"
+                                            .to_string(),
+                                });
+                            }
+                            mat.emissive = [nums[0], nums[1], nums[2]];
+                        }
+                        "specular" => {
+                            let nums = cursor.take_f32s(5);
+                            if let Some(&shininess) = nums.last() {
                                 let clamped = shininess.clamp(1.0, 256.0);
                                 mat.roughness = (2.0 / (clamped + 2.0)).sqrt().clamp(0.05, 1.0);
                             }
-                        }
-                        if tokens.len() >= 4 {
-                            if let (Ok(r), Ok(g), Ok(b)) = (
-                                tokens[1].parse::<f32>(),
-                                tokens[2].parse::<f32>(),
-                                tokens[3].parse::<f32>(),
-                            ) {
-                                let spec_luma = (r + g + b) / 3.0;
+                            if nums.len() >= 3 {
+                                let spec_luma = (nums[0] + nums[1] + nums[2]) / 3.0;
                                 mat.metallic = (spec_luma * 0.5).clamp(0.0, 1.0);
                             }
                         }
-                    }
-                    "cull_hardware" if tokens.get(1) == Some(&"none") => {
-                        mat.double_sided = true;
-                    }
-                    "clearcoat" if tokens.len() >= 2 => {
-                        if let Ok(factor) = tokens[1].parse::<f32>() {
-                            mat.clearcoat = factor.clamp(0.0, 1.0);
+                        "cull_hardware" => {
+                            if let Some((mode, _)) = cursor.next_word() {
+                                if mode == "none" {
+                                    mat.double_sided = true;
+                                }
+                            }
                         }
-                        if let Some(Ok(r)) = tokens.get(2).map(|s| s.parse::<f32>()) {
-                            mat.clearcoat_roughness = r.clamp(0.04, 1.0);
+                        "clearcoat" => {
+                            let nums = cursor.take_f32s(2);
+                            if let Some(&factor) = nums.first() {
+                                mat.clearcoat = factor.clamp(0.0, 1.0);
+                            }
+                            if let Some(&rough) = nums.get(1) {
+                                mat.clearcoat_roughness = rough.clamp(0.04, 1.0);
+                            }
                         }
-                    }
-                    "depth_write" if tokens.get(1) == Some(&"off") => {
-                        mat.depth_write = false;
-                    }
-                    "scene_blend" if matches!(tokens.get(1), Some(&"alpha_blend" | &"add")) => {
-                        mat.alpha_mode = AlphaMode::Blend;
-                        mat.depth_write = false;
-                    }
-                    "alpha_rejection" if tokens.len() >= 3 => {
-                        if let Ok(raw_cutoff) = tokens[2].parse::<f32>() {
-                            let cutoff = if raw_cutoff > 1.0 {
-                                (raw_cutoff / 255.0).clamp(0.0, 1.0)
-                            } else {
-                                raw_cutoff.clamp(0.0, 1.0)
-                            };
-                            mat.alpha_mode = AlphaMode::Mask { cutoff };
+                        "depth_write" => {
+                            if let Some((mode, _)) = cursor.next_word() {
+                                if mode == "off" {
+                                    mat.depth_write = false;
+                                }
+                            }
                         }
+                        "scene_blend" => {
+                            if let Some((mode, _)) = cursor.next_word() {
+                                if matches!(mode, "alpha_blend" | "add") {
+                                    mat.alpha_mode = AlphaMode::Blend;
+                                    mat.depth_write = false;
+                                }
+                            }
+                        }
+                        "alpha_rejection" => {
+                            let _ = cursor.next_word(); // comparison op e.g. greater_equal
+                            if let Some((val_str, _)) = cursor.next_word() {
+                                if let Ok(raw_cutoff) = val_str.parse::<f32>() {
+                                    let cutoff = if raw_cutoff > 1.0 {
+                                        (raw_cutoff / 255.0).clamp(0.0, 1.0)
+                                    } else {
+                                        raw_cutoff.clamp(0.0, 1.0)
+                                    };
+                                    mat.alpha_mode = AlphaMode::Mask { cutoff };
+                                }
+                            }
+                        }
+                        "texture" => {
+                            if let Some((uri, _)) = cursor.next_word() {
+                                mat.source_texture_uri = Some(uri.to_string());
+                            }
+                        }
+                        _ => {}
                     }
-                    "texture" if tokens.len() >= 2 => {
-                        mat.source_texture_uri = Some(tokens[1].to_string());
-                    }
-                    _ => {}
                 }
-            }
-        }
-
-        brace_depth = brace_depth.saturating_add(opens);
-        if closes > brace_depth {
-            return Err(AssetError::OgreMaterialParse {
-                line: line_no,
-                message: "unexpected closing brace".to_string(),
-            });
-        }
-        brace_depth -= closes;
-        if brace_depth == 0 {
-            if let Some(mat) = current.take() {
-                materials.push(mat);
-            }
+            },
         }
     }
 
     if brace_depth != 0 {
         return Err(AssetError::OgreMaterialParse {
-            line: source.lines().count(),
+            line: source.lines().count().max(1),
             message: "unclosed brace in material script".to_string(),
         });
     }
 
     Ok(materials)
-}
-
-fn parse_rgba(tokens: &[&str], line: usize) -> Result<[f32; 4], AssetError> {
-    if tokens.len() < 3 {
-        return Err(AssetError::OgreMaterialParse {
-            line,
-            message: "color directive requires at least 3 numeric channels".to_string(),
-        });
-    }
-    let parse_channel = |raw: &str| {
-        raw.parse::<f32>()
-            .map_err(|_| AssetError::OgreMaterialParse {
-                line,
-                message: format!("invalid float channel '{raw}'"),
-            })
-    };
-    let r = parse_channel(tokens[0])?;
-    let g = parse_channel(tokens[1])?;
-    let b = parse_channel(tokens[2])?;
-    let a = if tokens.len() >= 4 {
-        parse_channel(tokens[3])?
-    } else {
-        1.0
-    };
-    Ok([r, g, b, a])
 }
 
 #[cfg(test)]
@@ -221,5 +203,17 @@ mod tests {
         assert!(
             matches!(mats[0].alpha_mode, AlphaMode::Mask { cutoff } if (cutoff - 128.0 / 255.0).abs() < 1e-3)
         );
+    }
+
+    #[test]
+    fn parses_single_line_ogre_material_with_clearcoat() {
+        let mats = parse_ogre_material_script(
+            "material Inline/CarPaint { technique { pass { diffuse 0.9 0.1 0.1 1.0 clearcoat 0.95 0.08 texture_unit { texture paint.png } } } }",
+        )
+        .unwrap();
+        assert_eq!(mats.len(), 1);
+        assert_eq!(mats[0].name, "Inline/CarPaint");
+        assert!((mats[0].clearcoat - 0.95).abs() < 1e-4);
+        assert_eq!(mats[0].source_texture_uri.as_deref(), Some("paint.png"));
     }
 }

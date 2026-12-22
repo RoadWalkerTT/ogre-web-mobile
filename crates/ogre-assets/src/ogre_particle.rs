@@ -1,4 +1,5 @@
 use crate::error::AssetError;
+use crate::ogre_lexer::{tokenize_ogre_script, OgreTokenCursor, OgreTokenKind};
 use glam::{Mat4, Quat, Vec3};
 
 /// Parsed classic OGRE `.particle` system script definition.
@@ -34,131 +35,132 @@ impl Default for ParticleSystemDef {
 }
 
 /// Parses classic OGRE `.particle` script blocks (`particle_system`, `emitter`, `affector`).
+/// Supports both classic multi-line scripts and compact single-line `{ ... }` blocks.
 pub fn parse_ogre_particle_script(source: &str) -> Result<Vec<ParticleSystemDef>, AssetError> {
+    let tokens = tokenize_ogre_script(source);
+    let mut cursor = OgreTokenCursor::new(&tokens);
     let mut systems = Vec::new();
     let mut current: Option<ParticleSystemDef> = None;
     let mut depth: usize = 0;
 
-    for (idx, raw_line) in source.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw_line.split("//").next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("particle_system ") {
-            let name = rest.trim_end_matches('{').trim().to_string();
-            if name.is_empty() {
-                return Err(AssetError::OgreMaterialParse {
-                    line: line_no,
-                    message: "particle_system missing name".to_string(),
-                });
-            }
-            current = Some(ParticleSystemDef {
-                name,
-                ..ParticleSystemDef::default()
-            });
-            if line.contains('{') {
+    while let Some(tok) = cursor.next_token() {
+        match &tok.kind {
+            OgreTokenKind::OpenBrace => {
                 depth += 1;
             }
-            continue;
-        }
-        if line == "{" {
-            depth += 1;
-            continue;
-        }
-        if line == "}" {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                if let Some(sys) = current.take() {
-                    systems.push(sys);
+            OgreTokenKind::CloseBrace => {
+                if depth == 0 {
+                    return Err(AssetError::OgreMaterialParse {
+                        line: tok.line,
+                        message: "unexpected closing brace in particle script".to_string(),
+                    });
+                }
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(sys) = current.take() {
+                        systems.push(sys);
+                    }
                 }
             }
-            continue;
-        }
-
-        let opens = line.matches('{').count();
-        let closes = line.matches('}').count();
-        if let Some(sys) = current.as_mut() {
-            let cleaned = line.trim_end_matches('{').trim();
-            let tokens: Vec<&str> = cleaned.split_whitespace().collect();
-            if tokens.len() >= 2 {
-                match tokens[0] {
-                    "quota" => {
-                        if let Ok(q) = tokens[1].parse::<usize>() {
-                            sys.quota = q.clamp(1, 10_000);
-                        }
-                    }
-                    "particle_width" | "particle_height" => {
-                        if let Ok(v) = tokens[1].parse::<f32>() {
-                            sys.particle_size = v.max(0.01);
-                        }
-                    }
-                    "emission_rate" => {
-                        if let Ok(v) = tokens[1].parse::<f32>() {
-                            sys.emission_rate = v.max(0.0);
-                        }
-                    }
-                    "time_to_live" => {
-                        if let Ok(v) = tokens[1].parse::<f32>() {
-                            sys.time_to_live = v.max(0.05);
-                        }
-                    }
-                    "velocity" => {
-                        if let Ok(v) = tokens[1].parse::<f32>() {
-                            sys.velocity = v;
-                        }
-                    }
-                    "angle" => {
-                        if let Ok(deg) = tokens[1].parse::<f32>() {
-                            sys.spread_angle_rad = deg.to_radians();
-                        }
-                    }
-                    "direction" if tokens.len() >= 4 => {
-                        if let (Ok(x), Ok(y), Ok(z)) = (
-                            tokens[1].parse::<f32>(),
-                            tokens[2].parse::<f32>(),
-                            tokens[3].parse::<f32>(),
-                        ) {
-                            let d = Vec3::new(x, y, z).normalize_or_zero();
-                            if d.length_squared() > 1e-4 {
-                                sys.direction = d;
+            OgreTokenKind::Word(word) => match word.as_str() {
+                "particle_system" if current.is_none() => {
+                    let Some((name, _)) = cursor.next_word() else {
+                        return Err(AssetError::OgreMaterialParse {
+                            line: tok.line,
+                            message: "particle_system missing name".to_string(),
+                        });
+                    };
+                    current = Some(ParticleSystemDef {
+                        name: name.to_string(),
+                        ..ParticleSystemDef::default()
+                    });
+                }
+                "emitter" | "affector" => {
+                    // Consume optional emitter/affector type name before `{`.
+                    let _ = cursor.next_word();
+                }
+                key => {
+                    let Some(sys) = current.as_mut() else {
+                        continue;
+                    };
+                    match key {
+                        "quota" => {
+                            if let Some((v, _)) = cursor.next_word() {
+                                if let Ok(q) = v.parse::<usize>() {
+                                    sys.quota = q.clamp(1, 10_000);
+                                }
                             }
                         }
-                    }
-                    "force_vector" if tokens.len() >= 4 => {
-                        if let (Ok(x), Ok(y), Ok(z)) = (
-                            tokens[1].parse::<f32>(),
-                            tokens[2].parse::<f32>(),
-                            tokens[3].parse::<f32>(),
-                        ) {
-                            sys.force_vector = Vec3::new(x, y, z);
+                        "particle_width" | "particle_height" => {
+                            if let Some((v, _)) = cursor.next_word() {
+                                if let Ok(sz) = v.parse::<f32>() {
+                                    sys.particle_size = sz.max(0.01);
+                                }
+                            }
                         }
-                    }
-                    "colour" if tokens.len() >= 4 => {
-                        if let (Ok(r), Ok(g), Ok(b)) = (
-                            tokens[1].parse::<f32>(),
-                            tokens[2].parse::<f32>(),
-                            tokens[3].parse::<f32>(),
-                        ) {
-                            let a = tokens
-                                .get(4)
-                                .and_then(|s| s.parse::<f32>().ok())
-                                .unwrap_or(1.0);
-                            sys.color = [r, g, b, a];
+                        "emission_rate" => {
+                            if let Some((v, _)) = cursor.next_word() {
+                                if let Ok(rate) = v.parse::<f32>() {
+                                    sys.emission_rate = rate.max(0.0);
+                                }
+                            }
                         }
+                        "time_to_live" => {
+                            if let Some((v, _)) = cursor.next_word() {
+                                if let Ok(ttl) = v.parse::<f32>() {
+                                    sys.time_to_live = ttl.max(0.05);
+                                }
+                            }
+                        }
+                        "velocity" => {
+                            if let Some((v, _)) = cursor.next_word() {
+                                if let Ok(vel) = v.parse::<f32>() {
+                                    sys.velocity = vel;
+                                }
+                            }
+                        }
+                        "angle" => {
+                            if let Some((v, _)) = cursor.next_word() {
+                                if let Ok(deg) = v.parse::<f32>() {
+                                    sys.spread_angle_rad = deg.to_radians();
+                                }
+                            }
+                        }
+                        "direction" => {
+                            let nums = cursor.take_f32s(3);
+                            if nums.len() == 3 {
+                                let d = Vec3::new(nums[0], nums[1], nums[2]).normalize_or_zero();
+                                if d.length_squared() > 1e-4 {
+                                    sys.direction = d;
+                                }
+                            }
+                        }
+                        "force_vector" => {
+                            let nums = cursor.take_f32s(3);
+                            if nums.len() == 3 {
+                                sys.force_vector = Vec3::new(nums[0], nums[1], nums[2]);
+                            }
+                        }
+                        "colour" => {
+                            let nums = cursor.take_f32s(4);
+                            if nums.len() >= 3 {
+                                sys.color =
+                                    [nums[0], nums[1], nums[2], *nums.get(3).unwrap_or(&1.0)];
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-        }
-        depth = depth.saturating_add(opens).saturating_sub(closes);
-        if depth == 0 {
-            if let Some(sys) = current.take() {
-                systems.push(sys);
-            }
+            },
         }
     }
 
+    if depth != 0 {
+        return Err(AssetError::OgreMaterialParse {
+            line: source.lines().count().max(1),
+            message: "unclosed brace in particle script".to_string(),
+        });
+    }
     if systems.is_empty() {
         return Err(AssetError::OgreMaterialParse {
             line: 1,
@@ -294,5 +296,17 @@ mod tests {
         }
         assert!(sim.active_count() >= 10);
         assert_eq!(sim.collect_instance_matrices().len(), sim.active_count());
+    }
+
+    #[test]
+    fn parses_single_line_ogre_particle_script() {
+        let defs = parse_ogre_particle_script(
+            "particle_system InlineSparks { quota 32 emitter Point { emission_rate 40 time_to_live 1.0 velocity 2.5 } }",
+        )
+        .unwrap();
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "InlineSparks");
+        assert_eq!(defs[0].quota, 32);
+        assert!((defs[0].emission_rate - 40.0).abs() < 1e-4);
     }
 }

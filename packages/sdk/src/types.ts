@@ -37,6 +37,11 @@ export interface WasmModuleExports {
       sceneName: string,
       preferredBackend: string
     ): Promise<WasmEngineBridge>;
+    create_with_offscreen_canvas?(
+      canvas: OffscreenCanvas,
+      sceneName: string,
+      preferredBackend: string
+    ): Promise<WasmEngineBridge>;
   };
 }
 

@@ -23,6 +23,7 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
     private lateinit var pickLabel: TextView
     private var running = false
     private var animClip = 0
+    private var debugDrawEnabled = false
     private var lastFrameNanos = 0L
     private var smoothedFps = 60.0
     private var frameCounter = 0
@@ -50,7 +51,7 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
         }
 
         val title = TextView(this).apply {
-            text = "OgreWM Android Vulkan v0.5"
+            text = "OgreWM Android Vulkan v0.7"
             setTextColor(Color.WHITE)
             textSize = 15f
             setTypeface(null, Typeface.BOLD)
@@ -100,6 +101,20 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
         }
         btnRow.addView(
             animBtn,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = 10 }
+        )
+
+        lateinit var debugBtn: Button
+        debugBtn = makeBtn("AABB: OFF") {
+            debugDrawEnabled = !debugDrawEnabled
+            ogreView.setDebugDraw(debugDrawEnabled, debugDrawEnabled)
+            debugBtn.text = if (debugDrawEnabled) "AABB: ON" else "AABB: OFF"
+        }
+        btnRow.addView(
+            debugBtn,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT

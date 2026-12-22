@@ -4,17 +4,20 @@ import SwiftUI
 public struct OgreMetalViewRepresentable: UIViewRepresentable {
     public var environmentPreset: UInt32
     public var animationClip: UInt32
+    public var debugDrawEnabled: Bool
     public var onFrameStats: ((Double, UInt32) -> Void)?
     public var onEntityPicked: ((UInt64) -> Void)?
 
     public init(
         environmentPreset: UInt32 = 0,
         animationClip: UInt32 = 0,
+        debugDrawEnabled: Bool = false,
         onFrameStats: ((Double, UInt32) -> Void)? = nil,
         onEntityPicked: ((UInt64) -> Void)? = nil
     ) {
         self.environmentPreset = environmentPreset
         self.animationClip = animationClip
+        self.debugDrawEnabled = debugDrawEnabled
         self.onFrameStats = onFrameStats
         self.onEntityPicked = onEntityPicked
     }
@@ -25,6 +28,7 @@ public struct OgreMetalViewRepresentable: UIViewRepresentable {
         view.onEntityPicked = onEntityPicked
         view.setEnvironmentPreset(environmentPreset)
         view.playAnimation(clipIndex: animationClip, blendDurationSec: 0.0)
+        view.setDebugDraw(enabled: debugDrawEnabled)
         return view
     }
 
@@ -33,6 +37,7 @@ public struct OgreMetalViewRepresentable: UIViewRepresentable {
         uiView.onEntityPicked = onEntityPicked
         uiView.setEnvironmentPreset(environmentPreset)
         uiView.playAnimation(clipIndex: animationClip, blendDurationSec: 0.35)
+        uiView.setDebugDraw(enabled: debugDrawEnabled)
     }
 
     public static func dismantleUIView(_ uiView: OgreMetalView, coordinator: ()) {
@@ -44,6 +49,7 @@ public struct OgreMetalViewRepresentable: UIViewRepresentable {
 struct OgreDemoApp: App {
     @State private var envPreset: UInt32 = 0
     @State private var animClip: UInt32 = 0
+    @State private var debugDrawEnabled: Bool = false
     @State private var fps: Int = 60
     @State private var drawCalls: UInt32 = 0
     @State private var pickedLabel: String = "Tap object to pick"
@@ -54,6 +60,7 @@ struct OgreDemoApp: App {
                 OgreMetalViewRepresentable(
                     environmentPreset: envPreset,
                     animationClip: animClip,
+                    debugDrawEnabled: debugDrawEnabled,
                     onFrameStats: { measuredFps, calls in
                         fps = Int(measuredFps.rounded())
                         drawCalls = calls
@@ -65,7 +72,7 @@ struct OgreDemoApp: App {
                 .ignoresSafeArea()
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("OgreWM iOS Metal v0.5")
+                    Text("OgreWM iOS Metal v0.7")
                         .font(.headline)
                     Text("FPS: \(fps)  |  Draw Calls: \(drawCalls)")
                         .font(.system(.caption, design: .monospaced))
@@ -81,11 +88,19 @@ struct OgreDemoApp: App {
                     .pickerStyle(.segmented)
                     .frame(width: 210)
 
-                    Button(animClip == 0 ? "Blend Anim: Twist" : "Blend Anim: Wave") {
-                        animClip = animClip == 0 ? 1 : 0
+                    HStack(spacing: 8) {
+                        Button(animClip == 0 ? "Blend: Twist" : "Blend: Wave") {
+                            animClip = animClip == 0 ? 1 : 0
+                        }
+                        .font(.caption)
+                        .buttonStyle(.borderedProminent)
+
+                        Button(debugDrawEnabled ? "AABB: ON" : "AABB: OFF") {
+                            debugDrawEnabled.toggle()
+                        }
+                        .font(.caption)
+                        .buttonStyle(.bordered)
                     }
-                    .font(.caption)
-                    .buttonStyle(.borderedProminent)
                 }
                 .padding(12)
                 .background(.ultraThinMaterial)

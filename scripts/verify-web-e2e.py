@@ -48,13 +48,22 @@ def run_browser_check(url: str, label: str, interact: bool) -> dict:
 
         if interact:
             page.click("#btn-grid-100")
-            page.wait_for_timeout(300)
+            page.wait_for_timeout(250)
             page.click("#btn-dotscene")
-            page.wait_for_timeout(300)
+            page.wait_for_timeout(250)
+            page.click("#btn-particles")
+            page.wait_for_timeout(250)
+            page.click("#btn-anim-blend")
+            page.wait_for_timeout(250)
+            page.check("#opt-debug")
+            page.wait_for_timeout(250)
             page.click("#btn-apply-mat")
-            page.wait_for_timeout(300)
+            page.wait_for_timeout(250)
             page.select_option("#opt-env", "sunset")
-            page.wait_for_timeout(600)
+            page.wait_for_timeout(350)
+            # Trigger canvas raycast picking at viewport center
+            page.mouse.click(640, 400)
+            page.wait_for_timeout(350)
 
             after_hud = page.locator("#hud-metrics").inner_text()
             after_status = page.locator("#status-msg").inner_text()

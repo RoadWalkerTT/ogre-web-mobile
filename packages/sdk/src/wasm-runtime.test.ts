@@ -89,28 +89,14 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
     assert.ok(hit.distance > 0);
     assert.equal(sm.setEntityCastShadows(hit.entityHandle, false), true);
 
-    // Phase 3 (v0.5.0): OGRE .compositor, .particle, .skeleton.xml, physics, and debug draw
-    const compName = sm.loadOgreCompositorScript(`
-      compositor NightCinematic {
-        technique {
-          shadows on
-          exposure 1.3
-          bloom_intensity 0.35
-          environment night
-        }
-      }
-    `);
+    // Phase 3 (v0.5.0 + v0.7.0): Unified brace-aware OGRE lexer (single-line & multi-line)
+    const compName = sm.loadOgreCompositorScript(
+      "compositor NightCinematic { technique { shadows on exposure 1.3 bloom_intensity 0.35 environment night } }"
+    );
     assert.equal(compName, "NightCinematic");
 
     const emitters = sm.loadOgreParticleScript(
-      `particle_system Sparks {
-        quota 32
-        emitter Point {
-          emission_rate 40
-          time_to_live 1.0
-          velocity 2.5
-        }
-      }`,
+      "particle_system Sparks { quota 32 emitter Point { emission_rate 40 time_to_live 1.0 velocity 2.5 } }",
       0,
       0,
       0,

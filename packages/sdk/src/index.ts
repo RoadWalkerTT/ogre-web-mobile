@@ -6,6 +6,11 @@ export type {
   OgreWorkerInboundMessage,
   OgreWorkerOutboundMessage,
 } from "./worker/ogre-worker.js";
+export { attachOgreWorkerHost } from "./worker/ogre-worker-host.js";
+export type {
+  OgreWorkerHostOptions,
+  WorkerScopeLike,
+} from "./worker/ogre-worker-host.js";
 export { WebXrController } from "./xr/webxr-session.js";
 export type { WebXrSessionMode } from "./xr/webxr-session.js";
 export { mountOgreForReact } from "./adapters/react.js";

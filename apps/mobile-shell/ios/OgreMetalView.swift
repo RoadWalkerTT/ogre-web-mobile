@@ -119,6 +119,34 @@ public final class OgreMobileEngine {
         }
     }
 
+    public func setDebugDraw(wireframeAabb: Bool, lightGizmos: Bool) {
+        if let h = handle { ogre_mobile_set_debug_draw(h, wireframeAabb, lightGizmos) }
+    }
+
+    @discardableResult
+    public func loadOgreCompositor(script: String) -> Int32 {
+        guard let h = handle else { return -1 }
+        return script.withCString { ogre_mobile_load_ogre_compositor(h, $0) }
+    }
+
+    @discardableResult
+    public func loadOgreParticle(
+        script: String,
+        x: Float = 0,
+        y: Float = 0,
+        z: Float = 0,
+        materialId: UInt32 = 1
+    ) -> Int32 {
+        guard let h = handle else { return -1 }
+        return script.withCString { ogre_mobile_load_ogre_particle(h, $0, x, y, z, materialId) }
+    }
+
+    @discardableResult
+    public func gcGpuResources() -> UInt32 {
+        guard let h = handle else { return 0 }
+        return ogre_mobile_gc_gpu_resources(h)
+    }
+
     @discardableResult
     public func renderOneFrame() -> UInt32 {
         guard let h = handle else { return 0 }
@@ -142,6 +170,7 @@ public final class OgreMetalView: UIView {
     private var gesturesConfigured = false
     private var pendingEnvPreset: UInt32 = 0
     private var pendingAnimClip: UInt32 = 0
+    private var pendingDebugDraw: Bool = false
     private var lastTickTimestamp: CFTimeInterval = 0
     private var smoothedFps: Double = 60.0
     private var frameCounter: UInt32 = 0
@@ -181,6 +210,7 @@ public final class OgreMetalView: UIView {
         guard eng.attach(view: self, width: width, height: height) else { return }
         eng.setEnvironmentPreset(pendingEnvPreset)
         eng.playAnimation(clipIndex: pendingAnimClip, blendDurationSec: 0.0)
+        eng.setDebugDraw(wireframeAabb: pendingDebugDraw, lightGizmos: pendingDebugDraw)
         self.engine = eng
 
         if !gesturesConfigured {
@@ -211,6 +241,11 @@ public final class OgreMetalView: UIView {
     public func playAnimation(clipIndex: UInt32, blendDurationSec: Float = 0.35) {
         pendingAnimClip = clipIndex
         engine?.playAnimation(clipIndex: clipIndex, blendDurationSec: blendDurationSec)
+    }
+
+    public func setDebugDraw(enabled: Bool) {
+        pendingDebugDraw = enabled
+        engine?.setDebugDraw(wireframeAabb: enabled, lightGizmos: enabled)
     }
 
     private func registerLifecycleObservers() {
