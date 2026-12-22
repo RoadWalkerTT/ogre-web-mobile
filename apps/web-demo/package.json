@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@ogre-wm/sdk": "0.1.0"
+    "@ogre-wm/sdk": "1.0.0"
   },
   "devDependencies": {
     "vite": "^6.2.0"

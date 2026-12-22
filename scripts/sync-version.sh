@@ -58,6 +58,8 @@ for rel in ("package.json", "packages/sdk/package.json", "apps/web-demo/package.
     p = root / rel
     data = json.loads(p.read_text(encoding="utf-8"))
     data["version"] = version
+    if isinstance(data.get("dependencies"), dict) and "@ogre-wm/sdk" in data["dependencies"]:
+        data["dependencies"]["@ogre-wm/sdk"] = version
     p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 # 3. Android app/build.gradle.kts
