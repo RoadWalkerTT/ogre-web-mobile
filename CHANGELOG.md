@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.4.0 (2026-12-22)
+
+### Cascaded Shadow Maps（CSM）與進階 PBR 渲染
+* 將方向光陰影升級為 3 級聯 CSM 圖集（`1536 x 512` `Depth32Float`，單一 `RenderPass` 搭配動態偏移 `ShadowCascadeUniform` 與 `set_viewport`），[pbr.wgsl](crates/ogre-render/src/shaders/pbr.wgsl) 依視空間深度自動選擇級聯執行 3x3 PCF 濾波，並實作聚光燈平滑錐角衰減（Spot Light Cone Attenuation）。
+* 新增非均勻縮放法線矩陣（`cofactor_mat3` Inverse-Transpose）、PBR Clearcoat 雙層鏡面反射、Double-Sided 專用管線與背面法線翻轉（`@builtin(front_facing)`），以及 glTF / 程序 Morph Targets 變形網格（`MeshData::evaluate_morphed`），並通過 Metal 離屏 GPU 像素回歸測試。
+
+### GPU 資源生命週期 GC 與自動 LOD
+* [pipeline.rs](crates/ogre-render/src/pipeline.rs) 新增 `unload_mesh`、`unload_texture`、`gc_unused_resources` 與 `GpuResourceStats` 顯存監控。
+* `ogre-core` 新增 `LodLevel` 與 `SceneManager::set_entity_lods`，於視錐裁剪抽取階段依相機距離自動切換網格細緻度。
+* [build-wasm.sh](scripts/build-wasm.sh) 清除 `wasm-pack` 產生的內層 `.gitignore`，使 `npm pack` 完整封裝雙 WASM 套件。
+
 ## v0.3.0 (2026-12-22)
 
 ### 行動端互動 HUD 與多 ABI `.aar` 函式庫

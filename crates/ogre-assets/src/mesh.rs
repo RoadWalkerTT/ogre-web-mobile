@@ -40,11 +40,20 @@ impl Vertex {
     }
 }
 
+/// Per-vertex morph target (blend shape) displacement deltas.
+#[derive(Debug, Clone)]
+pub struct MorphTarget {
+    pub name: String,
+    pub position_deltas: Vec<[f32; 3]>,
+    pub normal_deltas: Vec<[f32; 3]>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MeshData {
     pub name: String,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+    pub morph_targets: Vec<MorphTarget>,
 }
 
 impl MeshData {
@@ -93,7 +102,73 @@ impl MeshData {
             name: name.into(),
             vertices,
             indices,
+            morph_targets: Vec::new(),
         }
+    }
+
+    /// Generates a unit cube equipped with a radial `"Bulge"` morph target for blend-shape testing.
+    pub fn morphed_cube(name: impl Into<String>) -> Self {
+        let mut mesh = Self::unit_cube(name);
+        let position_deltas: Vec<[f32; 3]> = mesh
+            .vertices
+            .iter()
+            .map(|v| {
+                let len = (v.position[0] * v.position[0]
+                    + v.position[1] * v.position[1]
+                    + v.position[2] * v.position[2])
+                    .sqrt()
+                    .max(1e-5);
+                let scale = 0.35 / len;
+                [
+                    v.position[0] * scale,
+                    v.position[1] * scale,
+                    v.position[2] * scale,
+                ]
+            })
+            .collect();
+        let normal_deltas = vec![[0.0; 3]; mesh.vertices.len()];
+        mesh.morph_targets.push(MorphTarget {
+            name: "Bulge".to_string(),
+            position_deltas,
+            normal_deltas,
+        });
+        mesh
+    }
+
+    /// Evaluates weighted morph target blend shapes into a GPU-uploadable [`MeshData`].
+    pub fn evaluate_morphed(&self, weights: &[f32]) -> Self {
+        if self.morph_targets.is_empty() || weights.is_empty() {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        for (target, &weight) in self.morph_targets.iter().zip(weights.iter()) {
+            if weight.abs() < 1e-6 {
+                continue;
+            }
+            for (i, v) in out.vertices.iter_mut().enumerate() {
+                if let Some(dp) = target.position_deltas.get(i) {
+                    v.position[0] += dp[0] * weight;
+                    v.position[1] += dp[1] * weight;
+                    v.position[2] += dp[2] * weight;
+                }
+                if let Some(dn) = target.normal_deltas.get(i) {
+                    v.normal[0] += dn[0] * weight;
+                    v.normal[1] += dn[1] * weight;
+                    v.normal[2] += dn[2] * weight;
+                }
+            }
+        }
+        for v in &mut out.vertices {
+            let len =
+                (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2])
+                    .sqrt();
+            if len > 1e-6 {
+                v.normal[0] /= len;
+                v.normal[1] /= len;
+                v.normal[2] /= len;
+            }
+        }
+        out
     }
 
     /// Generates an articulated 3-joint skinned column (`y in [0.0, 2.4]`) for GPU skinning verification.
@@ -223,6 +298,7 @@ impl MeshData {
             name: name.into(),
             vertices,
             indices,
+            morph_targets: Vec::new(),
         }
     }
 }

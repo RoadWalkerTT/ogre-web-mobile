@@ -78,6 +78,8 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             base_color: pbr.base_color_factor(),
             metallic: pbr.metallic_factor(),
             roughness: pbr.roughness_factor(),
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.15,
             emissive: mat.emissive_factor(),
             double_sided: mat.double_sided(),
             alpha_mode,
@@ -158,12 +160,30 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                 .map(|idx| idx.into_u32().collect())
                 .unwrap_or_else(|| (0..vertices.len() as u32).collect());
 
+            let mut morph_targets = Vec::new();
+            for (mt_idx, (pos_iter, norm_iter, _tan_iter)) in
+                reader.read_morph_targets().enumerate()
+            {
+                let position_deltas: Vec<[f32; 3]> = pos_iter
+                    .map(|it| it.collect())
+                    .unwrap_or_else(|| vec![[0.0; 3]; vertices.len()]);
+                let normal_deltas: Vec<[f32; 3]> = norm_iter
+                    .map(|it| it.collect())
+                    .unwrap_or_else(|| vec![[0.0; 3]; vertices.len()]);
+                morph_targets.push(crate::mesh::MorphTarget {
+                    name: format!("Morph_{mt_idx}"),
+                    position_deltas,
+                    normal_deltas,
+                });
+            }
+
             let flat_mesh_idx = meshes.len();
             let mat_idx = primitive.material().index().unwrap_or(0);
             meshes.push(MeshData {
                 name: format!("{mesh_name}_{prim_idx}"),
                 vertices,
                 indices,
+                morph_targets,
             });
             prim_entries.push((flat_mesh_idx, mat_idx));
         }

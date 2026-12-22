@@ -606,6 +606,50 @@ impl WasmOgreEngine {
         }
     }
 
+    /// Evaluates a single morph target weight on `mesh_id` and re-uploads deformed vertex buffers.
+    pub fn set_mesh_morph_weight(&mut self, mesh_id: u32, weight: f32) -> bool {
+        let Some(base) = self.meshes.get(mesh_id as usize) else {
+            return false;
+        };
+        if let Some(renderer) = &mut self.renderer {
+            renderer.update_morphed_mesh(mesh_id, base, &[weight]);
+        }
+        true
+    }
+
+    /// Runs GPU resource garbage collection, freeing GPU meshes/textures not currently referenced.
+    pub fn gc_unused_gpu_resources(&mut self) -> u32 {
+        let Some(renderer) = &mut self.renderer else {
+            return 0;
+        };
+        let active_meshes: std::collections::HashSet<u32> = self
+            .scene
+            .collect_renderables()
+            .into_iter()
+            .map(|r| r.mesh_id.0)
+            .collect();
+        let mut active_textures = std::collections::HashSet::new();
+        for mat in &self.materials {
+            if let Some(t) = mat.base_color_texture {
+                active_textures.insert(t);
+            }
+            if let Some(t) = mat.normal_texture {
+                active_textures.insert(t);
+            }
+            if let Some(t) = mat.metallic_roughness_texture {
+                active_textures.insert(t);
+            }
+            if let Some(t) = mat.occlusion_texture {
+                active_textures.insert(t);
+            }
+            if let Some(t) = mat.emissive_texture {
+                active_textures.insert(t);
+            }
+        }
+        let (freed_m, freed_t) = renderer.gc_unused_resources(&active_meshes, &active_textures);
+        (freed_m + freed_t) as u32
+    }
+
     /// Spawns a 3D grid of instanced cubes under `parent_raw` to demonstrate GPU Instancing batching.
     pub fn spawn_instanced_grid(
         &mut self,

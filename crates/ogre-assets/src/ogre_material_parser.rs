@@ -97,6 +97,14 @@ pub fn parse_ogre_material_script(source: &str) -> Result<Vec<PbrMaterial>, Asse
                     "cull_hardware" if tokens.get(1) == Some(&"none") => {
                         mat.double_sided = true;
                     }
+                    "clearcoat" if tokens.len() >= 2 => {
+                        if let Ok(factor) = tokens[1].parse::<f32>() {
+                            mat.clearcoat = factor.clamp(0.0, 1.0);
+                        }
+                        if let Some(Ok(r)) = tokens.get(2).map(|s| s.parse::<f32>()) {
+                            mat.clearcoat_roughness = r.clamp(0.04, 1.0);
+                        }
+                    }
                     "depth_write" if tokens.get(1) == Some(&"off") => {
                         mat.depth_write = false;
                     }

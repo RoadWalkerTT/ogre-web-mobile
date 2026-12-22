@@ -215,6 +215,7 @@ fn parse_submesh_chunk(
         },
         vertices,
         indices,
+        morph_targets: Vec::new(),
     })
 }
 

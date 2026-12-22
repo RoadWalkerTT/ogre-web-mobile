@@ -13,6 +13,13 @@ pub struct MeshId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MaterialId(pub u32);
 
+/// Distance-threshold mesh substitution entry for automatic camera-distance LOD.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LodLevel {
+    pub max_distance: f32,
+    pub mesh_id: MeshId,
+}
+
 /// Classic OGRE Entity concept bound to a SceneNode via generational handle.
 #[derive(Debug, Clone)]
 pub struct Entity {
@@ -20,6 +27,7 @@ pub struct Entity {
     pub mesh_id: MeshId,
     pub material_id: MaterialId,
     pub local_bounds: Aabb,
+    pub lod_levels: Vec<LodLevel>,
     pub attached_node: Option<NodeHandle>,
     pub visible: bool,
     pub cast_shadows: bool,

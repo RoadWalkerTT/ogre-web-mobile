@@ -5,6 +5,10 @@ use ogre_core::{Camera, Light, LightType, Mat4, Vec3};
 
 pub const MAX_LIGHTS: usize = 4;
 pub const MAX_SKIN_JOINTS: usize = 64;
+pub const SHADOW_CASCADE_COUNT: usize = 3;
+pub const SHADOW_TILE_SIZE: u32 = 512;
+pub const SHADOW_ATLAS_WIDTH: u32 = SHADOW_TILE_SIZE * (SHADOW_CASCADE_COUNT as u32);
+pub const SHADOW_ATLAS_HEIGHT: u32 = SHADOW_TILE_SIZE;
 
 /// 16-byte aligned GPU skeletal joint matrix palette (`64 * 64 = 4096 bytes`, WebGL 2 compliant).
 #[repr(C)]
@@ -35,35 +39,102 @@ impl SkinUniform {
     }
 }
 
-/// 16-byte aligned camera + directional shadow matrix uniform buffer.
+/// 16-byte aligned single cascade matrix bound with dynamic offset during the CSM shadow pass.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct CameraUniform {
-    pub view_proj: [[f32; 4]; 4],
+pub struct ShadowCascadeUniform {
     pub light_view_proj: [[f32; 4]; 4],
-    pub camera_pos: [f32; 4],
 }
 
-impl CameraUniform {
-    pub fn from_camera(camera: &Camera, light_view_proj: Mat4) -> Self {
+impl ShadowCascadeUniform {
+    pub fn from_matrix(mat: Mat4) -> Self {
         Self {
-            view_proj: camera.view_projection_matrix().to_cols_array_2d(),
-            light_view_proj: light_view_proj.to_cols_array_2d(),
-            camera_pos: [camera.position.x, camera.position.y, camera.position.z, 1.0],
+            light_view_proj: mat.to_cols_array_2d(),
         }
     }
 }
 
-/// Computes an orthographic directional shadow projection matrix centered on the origin.
+/// 16-byte aligned camera + 3-cascade CSM directional shadow uniform buffer (`304 bytes`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct CameraUniform {
+    pub view_proj: [[f32; 4]; 4],
+    pub cascade_vp: [[[f32; 4]; 4]; SHADOW_CASCADE_COUNT],
+    /// x = split0, y = split1, z = split2, w = cascade count (3.0)
+    pub cascade_splits: [f32; 4],
+    pub camera_pos: [f32; 4],
+    pub camera_forward: [f32; 4],
+}
+
+impl CameraUniform {
+    pub fn from_camera(
+        camera: &Camera,
+        cascade_vps: [Mat4; SHADOW_CASCADE_COUNT],
+        splits: [f32; SHADOW_CASCADE_COUNT],
+    ) -> Self {
+        let forward = (camera.target - camera.position).normalize_or_zero();
+        let fwd = if forward.length_squared() > 1e-4 {
+            forward
+        } else {
+            Vec3::NEG_Z
+        };
+        Self {
+            view_proj: camera.view_projection_matrix().to_cols_array_2d(),
+            cascade_vp: [
+                cascade_vps[0].to_cols_array_2d(),
+                cascade_vps[1].to_cols_array_2d(),
+                cascade_vps[2].to_cols_array_2d(),
+            ],
+            cascade_splits: [splits[0], splits[1], splits[2], SHADOW_CASCADE_COUNT as f32],
+            camera_pos: [camera.position.x, camera.position.y, camera.position.z, 1.0],
+            camera_forward: [fwd.x, fwd.y, fwd.z, 0.0],
+        }
+    }
+}
+
+/// Computes a single orthographic directional shadow projection matrix centered on the origin.
 pub fn compute_directional_light_vp(light: Option<&Light>) -> Mat4 {
+    compute_ortho_light_vp(light, Vec3::ZERO, 12.0, 40.0)
+}
+
+/// Computes 3 tightly fitted Cascaded Shadow Map (CSM) directional light view-projection matrices
+/// covering near (`0..8m`), mid (`8..22m`), and far (`22..55m`) ranges along the camera forward axis.
+pub fn compute_csm_light_vps(
+    camera: &Camera,
+    light: Option<&Light>,
+) -> ([Mat4; SHADOW_CASCADE_COUNT], [f32; SHADOW_CASCADE_COUNT]) {
+    let splits = [8.0_f32, 22.0_f32, 55.0_f32];
+    let radii = [5.5_f32, 14.0_f32, 32.0_f32];
+    let forward = (camera.target - camera.position).normalize_or_zero();
+    let fwd = if forward.length_squared() > 1e-4 {
+        forward
+    } else {
+        Vec3::NEG_Z
+    };
+
+    let centers = [
+        camera.target,
+        camera.position + fwd * 12.0,
+        camera.position + fwd * 26.0,
+    ];
+
+    let vps = [
+        compute_ortho_light_vp(light, centers[0], radii[0], 36.0),
+        compute_ortho_light_vp(light, centers[1], radii[1], 64.0),
+        compute_ortho_light_vp(light, centers[2], radii[2], 120.0),
+    ];
+    (vps, splits)
+}
+
+fn compute_ortho_light_vp(light: Option<&Light>, center: Vec3, radius: f32, depth: f32) -> Mat4 {
     let dir = light
         .map(|l| l.direction.normalize_or_zero())
         .filter(|d| d.length_squared() > 1e-4)
         .unwrap_or_else(|| Vec3::new(-0.5, -1.0, -0.4).normalize());
-    let eye = -dir * 14.0;
+    let eye = center - dir * (depth * 0.5);
     let up = if dir.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
-    let view = Mat4::look_at_rh(eye, Vec3::ZERO, up);
-    let proj = Mat4::orthographic_rh(-12.0, 12.0, -12.0, 12.0, 0.5, 40.0);
+    let view = Mat4::look_at_rh(eye, center, up);
+    let proj = Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.5, depth);
     proj * view
 }
 
@@ -82,7 +153,7 @@ impl ModelUniform {
     }
 }
 
-/// 16-byte aligned PBR material uniform.
+/// 16-byte aligned PBR material uniform (`64 bytes`, WebGL 2 compliant).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct MaterialUniform {
@@ -90,6 +161,8 @@ pub struct MaterialUniform {
     pub emissive_metallic: [f32; 4],
     /// x = roughness, y = normal_scale, z = occlusion_strength, w = alpha_cutoff (< 0 disabled)
     pub pbr_params: [f32; 4],
+    /// x = clearcoat, y = clearcoat_roughness, z = double_sided (0/1), w = unused
+    pub clearcoat_params: [f32; 4],
 }
 
 impl MaterialUniform {
@@ -112,11 +185,17 @@ impl MaterialUniform {
                 mat.occlusion_strength,
                 alpha_cutoff,
             ],
+            clearcoat_params: [
+                mat.clearcoat.clamp(0.0, 1.0),
+                mat.clearcoat_roughness.clamp(0.04, 1.0),
+                if mat.double_sided { 1.0 } else { 0.0 },
+                0.0,
+            ],
         }
     }
 }
 
-/// 16-byte aligned single GPU light entry.
+/// 16-byte aligned single GPU light entry (`64 bytes`, supports Directional, Point, and Spot cone).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct GpuLight {
@@ -126,6 +205,8 @@ pub struct GpuLight {
     pub dir_range: [f32; 4],
     /// rgb = color, w = intensity
     pub color_intensity: [f32; 4],
+    /// x = inner_cone_cos, y = outer_cone_cos, z = 0, w = 0
+    pub spot_params: [f32; 4],
 }
 
 impl Default for GpuLight {
@@ -134,6 +215,7 @@ impl Default for GpuLight {
             pos_type: [0.0; 4],
             dir_range: [-0.4, -1.0, -0.3, 0.0],
             color_intensity: [0.0; 4],
+            spot_params: [0.9, 0.7, 0.0, 0.0],
         }
     }
 }
@@ -145,7 +227,7 @@ pub struct LightArrayUniform {
     pub lights: [GpuLight; MAX_LIGHTS],
     /// rgb = ambient color, w = active light count
     pub ambient_count: [f32; 4],
-    /// x = shadows_enabled (0/1), y = shadow_bias, z = ibl_intensity, w = unused
+    /// x = shadows_enabled (0/1), y = shadow_bias, z = ibl_intensity, w = env_preset
     pub shadow_params: [f32; 4],
 }
 
@@ -155,15 +237,24 @@ impl LightArrayUniform {
         let mut count = 0usize;
 
         for l in lights.iter().take(MAX_LIGHTS) {
-            let (kind, range) = match l.light_type {
-                LightType::Directional => (0.0, 0.0),
-                LightType::Point { range } => (1.0, range.max(0.1)),
-                LightType::Spot { range, .. } => (2.0, range.max(0.1)),
+            let (kind, range, inner_cos, outer_cos) = match l.light_type {
+                LightType::Directional => (0.0, 0.0, 1.0, 0.0),
+                LightType::Point { range } => (1.0, range.max(0.1), 1.0, 0.0),
+                LightType::Spot {
+                    range,
+                    inner_angle_rad,
+                    outer_angle_rad,
+                } => {
+                    let inner = inner_angle_rad.clamp(0.01, 1.5).cos();
+                    let outer = outer_angle_rad.clamp(inner_angle_rad + 0.01, 1.56).cos();
+                    (2.0, range.max(0.1), inner, outer)
+                }
             };
             entries[count] = GpuLight {
                 pos_type: [l.position.x, l.position.y, l.position.z, kind],
                 dir_range: [l.direction.x, l.direction.y, l.direction.z, range],
                 color_intensity: [l.color.x, l.color.y, l.color.z, l.intensity],
+                spot_params: [inner_cos, outer_cos, 0.0, 0.0],
             };
             count += 1;
         }
@@ -173,6 +264,7 @@ impl LightArrayUniform {
                 pos_type: [0.0, 0.0, 0.0, 0.0],
                 dir_range: [-0.5, -1.0, -0.4, 0.0],
                 color_intensity: [1.0, 1.0, 1.0, 1.2],
+                spot_params: [1.0, 0.0, 0.0, 0.0],
             };
             count = 1;
         }
@@ -232,6 +324,7 @@ mod tests {
     #[test]
     fn uniforms_are_16_byte_aligned_for_webgl2() {
         assert_eq!(size_of::<CameraUniform>() % 16, 0);
+        assert_eq!(size_of::<ShadowCascadeUniform>() % 16, 0);
         assert_eq!(size_of::<ModelUniform>() % 16, 0);
         assert_eq!(size_of::<MaterialUniform>() % 16, 0);
         assert_eq!(size_of::<GpuLight>() % 16, 0);
