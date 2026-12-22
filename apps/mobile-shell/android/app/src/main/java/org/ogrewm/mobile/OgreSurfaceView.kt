@@ -1,0 +1,115 @@
+package org.ogrewm.mobile
+
+import android.content.Context
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+
+/**
+ * Type-safe Android SurfaceView shell forwarding ANativeWindow lifecycle events,
+ * foreground/background pauses, and touch orbit/pinch gestures to `crates/ogre-mobile`.
+ */
+class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
+    private var enginePtr: Long = 0L
+    private var lastTouchX: Float = 0f
+    private var lastTouchY: Float = 0f
+
+    private val scaleDetector = ScaleGestureDetector(
+        context,
+        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                if (enginePtr != 0L) {
+                    val zoomDelta = (1.0f - detector.scaleFactor) * 2.5f
+                    nativeOrbitCamera(enginePtr, 0f, 0f, zoomDelta)
+                }
+                return true
+            }
+        }
+    )
+
+    init {
+        holder.addCallback(this)
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        if (enginePtr == 0L) {
+            enginePtr = nativeCreate(w, h)
+            nativeSetDprCap(enginePtr, 2.0f)
+        }
+        nativeAttachSurface(enginePtr, holder.surface, w, h)
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (enginePtr != 0L) {
+            // SurfaceHolder.surfaceChanged already delivers physical ANativeWindow pixels.
+            nativeResize(enginePtr, width.coerceAtLeast(1), height.coerceAtLeast(1), 1.0f)
+        }
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        if (enginePtr != 0L) {
+            nativeDetachSurface(enginePtr)
+        }
+    }
+
+    fun onActivityPause() {
+        if (enginePtr != 0L) nativePause(enginePtr)
+    }
+
+    fun onActivityResume() {
+        if (enginePtr != 0L) nativeResume(enginePtr)
+    }
+
+    fun releaseEngine() {
+        if (enginePtr != 0L) {
+            nativeDetachSurface(enginePtr)
+            nativeDestroy(enginePtr)
+            enginePtr = 0L
+        }
+    }
+
+    fun renderOneFrame(): Int {
+        return if (enginePtr != 0L) nativeRenderFrame(enginePtr) else 0
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        scaleDetector.onTouchEvent(event)
+        if (!scaleDetector.isInProgress && enginePtr != 0L) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastTouchX = event.x
+                    lastTouchY = event.y
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.x - lastTouchX) * 0.008f
+                    val dy = (event.y - lastTouchY) * 0.008f
+                    lastTouchX = event.x
+                    lastTouchY = event.y
+                    nativeOrbitCamera(enginePtr, -dx, dy, 0f)
+                }
+            }
+        }
+        return true
+    }
+
+    private external fun nativeCreate(width: Int, height: Int): Long
+    private external fun nativeAttachSurface(enginePtr: Long, surface: Surface, width: Int, height: Int): Int
+    private external fun nativePause(enginePtr: Long)
+    private external fun nativeResume(enginePtr: Long)
+    private external fun nativeDetachSurface(enginePtr: Long)
+    private external fun nativeResize(enginePtr: Long, width: Int, height: Int, dpr: Float)
+    private external fun nativeSetDprCap(enginePtr: Long, dprCap: Float)
+    private external fun nativeOrbitCamera(enginePtr: Long, deltaYaw: Float, deltaPitch: Float, zoomDelta: Float)
+    private external fun nativeRenderFrame(enginePtr: Long): Int
+    private external fun nativeDestroy(enginePtr: Long)
+
+    companion object {
+        init {
+            System.loadLibrary("ogre_mobile")
+        }
+    }
+}

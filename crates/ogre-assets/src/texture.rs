@@ -1,0 +1,187 @@
+use crate::error::AssetError;
+
+/// Official 12-byte KTX2 file identifier (`«KTX 20»\r\n\x1A\n`).
+pub const KTX2_IDENTIFIER: [u8; 12] = [
+    0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextureFormat {
+    Rgba8UnormSrgb,
+    Rgba8Unorm,
+    Ktx2Compressed {
+        vk_format: u32,
+        supercompression: u32,
+    },
+}
+
+/// Parsed KTX2 80-byte container header for GPU-compressed mobile/web texture streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ktx2Header {
+    pub vk_format: u32,
+    pub type_size: u32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub pixel_depth: u32,
+    pub layer_count: u32,
+    pub face_count: u32,
+    pub level_count: u32,
+    pub supercompression_scheme: u32,
+}
+
+/// Validates and decodes the 80-byte KTX2 container header without allocating full payloads.
+pub fn parse_ktx2_header(bytes: &[u8]) -> Result<Ktx2Header, AssetError> {
+    if bytes.len() < 80 {
+        return Err(AssetError::InvalidKtx2(
+            "buffer shorter than 80-byte KTX2 header".to_string(),
+        ));
+    }
+    if bytes[..12] != KTX2_IDENTIFIER {
+        return Err(AssetError::InvalidKtx2(
+            "missing KTX2 magic bytes".to_string(),
+        ));
+    }
+    let read_u32 = |offset: usize| -> u32 {
+        u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ])
+    };
+    let pixel_width = read_u32(20);
+    let pixel_height = read_u32(24).max(1);
+    if pixel_width == 0 {
+        return Err(AssetError::InvalidKtx2(
+            "pixelWidth must be non-zero".to_string(),
+        ));
+    }
+
+    Ok(Ktx2Header {
+        vk_format: read_u32(12),
+        type_size: read_u32(16),
+        pixel_width,
+        pixel_height,
+        pixel_depth: read_u32(28),
+        layer_count: read_u32(32),
+        face_count: read_u32(36).max(1),
+        level_count: read_u32(40).max(1),
+        supercompression_scheme: read_u32(44),
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct TextureData {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub format: TextureFormat,
+    pub bytes: Vec<u8>,
+}
+
+impl TextureData {
+    pub fn solid_rgba(name: impl Into<String>, rgba: [u8; 4], srgb: bool) -> Self {
+        Self {
+            name: name.into(),
+            width: 1,
+            height: 1,
+            format: if srgb {
+                TextureFormat::Rgba8UnormSrgb
+            } else {
+                TextureFormat::Rgba8Unorm
+            },
+            bytes: rgba.to_vec(),
+        }
+    }
+
+    /// Generates a procedural RGBA8 checkerboard albedo texture for PBR verification.
+    pub fn procedural_checkerboard(
+        name: impl Into<String>,
+        size: u32,
+        cells: u32,
+        color_a: [u8; 4],
+        color_b: [u8; 4],
+    ) -> Self {
+        let size = size.max(2);
+        let cells = cells.max(1);
+        let cell_size = (size / cells).max(1);
+        let mut bytes = Vec::with_capacity((size * size * 4) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                let even = ((x / cell_size) + (y / cell_size)) % 2 == 0;
+                bytes.extend_from_slice(if even { &color_a } else { &color_b });
+            }
+        }
+        Self {
+            name: name.into(),
+            width: size,
+            height: size,
+            format: TextureFormat::Rgba8UnormSrgb,
+            bytes,
+        }
+    }
+
+    /// Generates a procedural tangent-space normal map with beveled panel lines.
+    pub fn procedural_panel_normal(name: impl Into<String>, size: u32) -> Self {
+        let size = size.max(4);
+        let mut bytes = Vec::with_capacity((size * size * 4) as usize);
+        let border = (size / 12).max(1);
+        for y in 0..size {
+            for x in 0..size {
+                let (nx, ny): (f32, f32) = if x < border {
+                    (-0.45, 0.0)
+                } else if x >= size - border {
+                    (0.45, 0.0)
+                } else if y < border {
+                    (0.0, -0.45)
+                } else if y >= size - border {
+                    (0.0, 0.45)
+                } else {
+                    (0.0, 0.0)
+                };
+                let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+                let r = ((nx * 0.5 + 0.5) * 255.0) as u8;
+                let g = ((ny * 0.5 + 0.5) * 255.0) as u8;
+                let b = ((nz * 0.5 + 0.5) * 255.0) as u8;
+                bytes.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        Self {
+            name: name.into(),
+            width: size,
+            height: size,
+            format: TextureFormat::Rgba8Unorm,
+            bytes,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_ktx2_header() {
+        let mut buf = vec![0u8; 80];
+        buf[..12].copy_from_slice(&KTX2_IDENTIFIER);
+        buf[12..16].copy_from_slice(&37u32.to_le_bytes()); // VK_FORMAT_R8G8B8A8_UNORM
+        buf[16..20].copy_from_slice(&1u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&512u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&512u32.to_le_bytes());
+        buf[36..40].copy_from_slice(&1u32.to_le_bytes());
+        buf[40..44].copy_from_slice(&10u32.to_le_bytes());
+        buf[44..48].copy_from_slice(&1u32.to_le_bytes()); // BasisLZ supercompression
+
+        let header = parse_ktx2_header(&buf).unwrap();
+        assert_eq!(header.pixel_width, 512);
+        assert_eq!(header.pixel_height, 512);
+        assert_eq!(header.level_count, 10);
+        assert_eq!(header.supercompression_scheme, 1);
+    }
+
+    #[test]
+    fn rejects_invalid_ktx2_magic() {
+        let buf = vec![0u8; 80];
+        assert!(parse_ktx2_header(&buf).is_err());
+    }
+}

@@ -1,0 +1,136 @@
+export interface Vec3Tuple {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+export type GraphicsBackend =
+  | "webgpu"
+  | "webgl2"
+  | "metal"
+  | "vulkan"
+  | "dx12"
+  | "other"
+  | "headless";
+
+export type EnvironmentPresetName = "studio" | "sunset" | "night";
+
+export interface CompositorOptions {
+  shadowsEnabled: boolean;
+  toneMappingEnabled: boolean;
+  exposure: number;
+  bloomIntensity: number;
+  fxaaEnabled: boolean;
+  iblIntensity: number;
+  environment?: EnvironmentPresetName;
+}
+
+/**
+ * Shape of the compiled `wasm-pack --target web` module produced by `crates/ogre-wasm`.
+ */
+export interface WasmModuleExports {
+  default: (moduleOrPath?: unknown) => Promise<unknown>;
+  WasmOgreEngine: {
+    new (sceneName: string, width: number, height: number): WasmEngineBridge;
+    create_with_canvas(
+      canvas: HTMLCanvasElement,
+      sceneName: string,
+      preferredBackend: string
+    ): Promise<WasmEngineBridge>;
+  };
+}
+
+export interface EngineOptions {
+  /** Target HTMLCanvasElement for browser rendering; omit for headless tests. */
+  canvas?: HTMLCanvasElement;
+  /** Optional scene name shown in diagnostics. */
+  sceneName?: string;
+  /** Preferred backend selection order. Defaults to automatic WebGPU -> WebGL 2. */
+  preferredBackend?: "auto" | "webgpu" | "webgl2";
+  /** Optional pre-instantiated engine bridge. */
+  wasmEngine?: WasmEngineBridge;
+  /** Loader for the slim WebGPU-only WASM bundle (`@ogre-wm/sdk/wasm-webgpu`). */
+  loadWebGpuWasm?: () => Promise<WasmModuleExports>;
+  /** Loader for the WebGL 2 fallback WASM bundle (`@ogre-wm/sdk/wasm-webgl`). */
+  loadWebGlWasm?: () => Promise<WasmModuleExports>;
+}
+
+/**
+ * Low-level bridge contract satisfied by `ogre-wasm` (`WasmOgreEngine`) or the headless fallback.
+ */
+export interface WasmEngineBridge {
+  backend_name(): string;
+  root_scene_node(): bigint;
+  create_child_scene_node(parentRaw: bigint, name: string): bigint;
+  set_node_position(nodeRaw: bigint, x: number, y: number, z: number): void;
+  translate_node(nodeRaw: bigint, dx: number, dy: number, dz: number): void;
+  set_node_rotation_euler(
+    nodeRaw: bigint,
+    pitchRad: number,
+    yawRad: number,
+    rollRad: number
+  ): void;
+  set_node_scale(nodeRaw: bigint, sx: number, sy: number, sz: number): void;
+  set_camera_position(x: number, y: number, z: number): void;
+  set_camera_target(x: number, y: number, z: number): void;
+  set_clear_color(r: number, g: number, b: number, a: number): void;
+  set_compositor_params(
+    shadowsEnabled: boolean,
+    toneMappingEnabled: boolean,
+    exposure: number,
+    bloomIntensity: number,
+    fxaaEnabled: boolean,
+    iblIntensity: number,
+    environmentPreset: number
+  ): void;
+  upload_texture_rgba(
+    name: string,
+    width: number,
+    height: number,
+    rgbaBytes: Uint8Array,
+    srgb: boolean
+  ): number;
+  bind_material_textures(
+    materialId: number,
+    albedoTex: number,
+    normalTex: number,
+    ormTex: number,
+    emissiveTex: number
+  ): void;
+  load_ogre_binary_mesh(bytes: Uint8Array): number;
+  create_entity_and_attach(
+    name: string,
+    meshId: number,
+    materialId: number,
+    nodeRaw: bigint
+  ): bigint;
+  set_entity_material(entityRaw: bigint, materialId: number): void;
+  load_ogre_material_script(script: string): number;
+  load_ogre_mesh_xml(xml: string): number;
+  load_ogre_dotscene_xml(parentRaw: bigint, xml: string): number;
+  load_gltf_bytes(bytes: Uint8Array): number;
+  instantiate_gltf_bytes(parentRaw: bigint, bytes: Uint8Array): number;
+  spawn_instanced_grid(
+    parentRaw: bigint,
+    side: number,
+    spacing: number,
+    materialId: number
+  ): number;
+  material_count(): number;
+  resize(width: number, height: number): void;
+  step_frame(): number;
+  active_node_count(): number;
+  scene_tree_text(maxLines: number): string;
+  last_draw_calls(): number;
+  last_instance_count(): number;
+  last_culled_count(): number;
+}
+
+export interface FrameStats {
+  readonly frameIndex: number;
+  readonly queuedDrawCalls: number;
+  readonly instanceCount: number;
+  readonly culledEntities: number;
+  readonly activeNodes: number;
+  readonly backend: GraphicsBackend;
+}

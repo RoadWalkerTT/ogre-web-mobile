@@ -1,0 +1,456 @@
+use crate::error::AssetError;
+use crate::material::{AlphaMode, PbrMaterial};
+use crate::mesh::{MeshData, Vertex};
+use crate::skeleton::{AnimationChannel, AnimationClip, Joint, Keyframe, Skeleton};
+use glam::{Mat4, Quat, Vec3};
+use std::collections::HashMap;
+
+/// Scene graph node definition extracted from glTF 2.0 for direct mapping to OGRE `SceneNode`.
+#[derive(Debug, Clone)]
+pub struct SceneNodeDef {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub mesh_indices: Vec<usize>,
+    pub material_indices: Vec<usize>,
+}
+
+/// Raw embedded image bytes extracted from a `.glb` / data-URI `.gltf` asset
+/// (ready for Web `createImageBitmap` or native image decoding without WASM decoder bloat).
+#[derive(Debug, Clone)]
+pub struct EmbeddedImage {
+    pub name: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedSceneAsset {
+    pub meshes: Vec<MeshData>,
+    pub materials: Vec<PbrMaterial>,
+    pub nodes: Vec<SceneNodeDef>,
+    pub skeletons: Vec<Skeleton>,
+    pub animations: Vec<AnimationClip>,
+    pub images: Vec<EmbeddedImage>,
+}
+
+/// Decodes a binary `.glb` or embedded `.gltf` byte slice into meshes, PBR materials,
+/// hierarchical scene nodes, skeletons, and animations without pulling in software image decoders.
+pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError> {
+    let gltf =
+        gltf::Gltf::from_slice(bytes).map_err(|err| AssetError::GltfDecode(err.to_string()))?;
+
+    let mut buffer_storage: Vec<Vec<u8>> = Vec::new();
+    for buffer in gltf.buffers() {
+        match buffer.source() {
+            gltf::buffer::Source::Bin => {
+                let blob = gltf.blob.as_ref().ok_or_else(|| {
+                    AssetError::GltfDecode("missing GLB binary chunk".to_string())
+                })?;
+                buffer_storage.push(blob.clone());
+            }
+            gltf::buffer::Source::Uri(uri) => {
+                if let Some(decoded) = decode_data_uri_base64(uri) {
+                    buffer_storage.push(decoded);
+                } else {
+                    return Err(AssetError::GltfDecode(format!(
+                        "external buffer URI '{uri}' is not supported in slice loader; pack as .glb"
+                    )));
+                }
+            }
+        }
+    }
+
+    let mut materials = Vec::new();
+    for mat in gltf.materials() {
+        let pbr = mat.pbr_metallic_roughness();
+        let alpha_mode = match mat.alpha_mode() {
+            gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
+            gltf::material::AlphaMode::Mask => AlphaMode::Mask {
+                cutoff: mat.alpha_cutoff().unwrap_or(0.5),
+            },
+            gltf::material::AlphaMode::Blend => AlphaMode::Blend,
+        };
+        materials.push(PbrMaterial {
+            name: mat.name().unwrap_or("UnnamedGltfMaterial").to_string(),
+            base_color: pbr.base_color_factor(),
+            metallic: pbr.metallic_factor(),
+            roughness: pbr.roughness_factor(),
+            emissive: mat.emissive_factor(),
+            double_sided: mat.double_sided(),
+            alpha_mode,
+            depth_write: !matches!(alpha_mode, AlphaMode::Blend),
+            normal_scale: mat.normal_texture().map(|n| n.scale()).unwrap_or(1.0),
+            occlusion_strength: mat.occlusion_texture().map(|o| o.strength()).unwrap_or(1.0),
+            base_color_texture: pbr.base_color_texture().map(|t| t.texture().index() as u32),
+            normal_texture: mat.normal_texture().map(|t| t.texture().index() as u32),
+            metallic_roughness_texture: pbr
+                .metallic_roughness_texture()
+                .map(|t| t.texture().index() as u32),
+            occlusion_texture: mat.occlusion_texture().map(|t| t.texture().index() as u32),
+            emissive_texture: mat.emissive_texture().map(|t| t.texture().index() as u32),
+            source_texture_uri: None,
+        });
+    }
+    if materials.is_empty() {
+        materials.push(PbrMaterial::default());
+    }
+
+    let mut meshes = Vec::new();
+    let mut mesh_primitive_ranges: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+
+    for mesh in gltf.meshes() {
+        let mesh_name = mesh.name().unwrap_or("UnnamedGltfMesh").to_string();
+        let mut prim_entries = Vec::new();
+        for (prim_idx, primitive) in mesh.primitives().enumerate() {
+            let reader =
+                primitive.reader(|buffer| buffer_storage.get(buffer.index()).map(Vec::as_slice));
+            let Some(positions) = reader.read_positions() else {
+                continue;
+            };
+            let pos_vec: Vec<[f32; 3]> = positions.collect();
+            let norm_vec: Vec<[f32; 3]> = reader
+                .read_normals()
+                .map(|iter| iter.collect())
+                .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; pos_vec.len()]);
+            let uv_vec: Vec<[f32; 2]> = reader
+                .read_tex_coords(0)
+                .map(|coords| coords.into_f32().collect())
+                .unwrap_or_else(|| vec![[0.0, 0.0]; pos_vec.len()]);
+
+            let vertices: Vec<Vertex> = pos_vec
+                .into_iter()
+                .enumerate()
+                .map(|(i, position)| Vertex {
+                    position,
+                    normal: norm_vec.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
+                    uv: uv_vec.get(i).copied().unwrap_or([0.0, 0.0]),
+                })
+                .collect();
+
+            let indices: Vec<u32> = reader
+                .read_indices()
+                .map(|idx| idx.into_u32().collect())
+                .unwrap_or_else(|| (0..vertices.len() as u32).collect());
+
+            let flat_mesh_idx = meshes.len();
+            let mat_idx = primitive.material().index().unwrap_or(0);
+            meshes.push(MeshData {
+                name: format!("{mesh_name}_{prim_idx}"),
+                vertices,
+                indices,
+            });
+            prim_entries.push((flat_mesh_idx, mat_idx));
+        }
+        mesh_primitive_ranges.insert(mesh.index(), prim_entries);
+    }
+
+    // Build parent index lookup for glTF nodes.
+    let mut parent_map: HashMap<usize, usize> = HashMap::new();
+    for node in gltf.nodes() {
+        for child in node.children() {
+            parent_map.insert(child.index(), node.index());
+        }
+    }
+
+    let mut nodes = Vec::new();
+    for node in gltf.nodes() {
+        let (translation, rotation, scale) = node.transform().decomposed();
+        let (mesh_indices, material_indices) = if let Some(m) = node.mesh() {
+            if let Some(entries) = mesh_primitive_ranges.get(&m.index()) {
+                (
+                    entries.iter().map(|(mi, _)| *mi).collect(),
+                    entries.iter().map(|(_, mati)| *mati).collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        nodes.push(SceneNodeDef {
+            name: node
+                .name()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("Node_{}", node.index())),
+            parent: parent_map.get(&node.index()).copied(),
+            translation,
+            rotation,
+            scale,
+            mesh_indices,
+            material_indices,
+        });
+    }
+
+    // Extract skins -> Skeletons.
+    let mut skeletons = Vec::new();
+    let mut node_to_joint: HashMap<usize, usize> = HashMap::new();
+    for skin in gltf.skins() {
+        let reader = skin.reader(|buffer| buffer_storage.get(buffer.index()).map(Vec::as_slice));
+        let inv_binds: Vec<Mat4> = reader
+            .read_inverse_bind_matrices()
+            .map(|iter| iter.map(|m| Mat4::from_cols_array_2d(&m)).collect())
+            .unwrap_or_default();
+
+        let joint_nodes: Vec<gltf::Node<'_>> = skin.joints().collect();
+        let mut local_map: HashMap<usize, usize> = HashMap::new();
+        for (j_idx, j_node) in joint_nodes.iter().enumerate() {
+            local_map.insert(j_node.index(), j_idx);
+            node_to_joint.insert(j_node.index(), j_idx);
+        }
+
+        let joints: Vec<Joint> = joint_nodes
+            .iter()
+            .enumerate()
+            .map(|(j_idx, j_node)| {
+                let (t, r, s) = j_node.transform().decomposed();
+                let parent_joint = parent_map
+                    .get(&j_node.index())
+                    .and_then(|p_node_idx| local_map.get(p_node_idx).copied());
+                Joint {
+                    name: j_node
+                        .name()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("Joint_{j_idx}")),
+                    parent: parent_joint,
+                    inverse_bind_matrix: inv_binds.get(j_idx).copied().unwrap_or(Mat4::IDENTITY),
+                    rest_translation: Vec3::from_array(t),
+                    rest_rotation: Quat::from_array(r),
+                    rest_scale: Vec3::from_array(s),
+                }
+            })
+            .collect();
+
+        skeletons.push(Skeleton {
+            name: skin.name().unwrap_or("Skin").to_string(),
+            joints,
+        });
+    }
+
+    // Extract animation clips.
+    let mut animations = Vec::new();
+    for anim in gltf.animations() {
+        let mut duration_sec: f32 = 0.0;
+        let mut channels_by_joint: HashMap<usize, AnimationChannel> = HashMap::new();
+        for channel in anim.channels() {
+            let target_node_idx = channel.target().node().index();
+            let joint_idx = node_to_joint
+                .get(&target_node_idx)
+                .copied()
+                .unwrap_or(target_node_idx);
+            let reader =
+                channel.reader(|buffer| buffer_storage.get(buffer.index()).map(Vec::as_slice));
+            let Some(inputs) = reader.read_inputs() else {
+                continue;
+            };
+            let times: Vec<f32> = inputs.collect();
+            if let Some(&last_t) = times.last() {
+                duration_sec = duration_sec.max(last_t);
+            }
+            let Some(outputs) = reader.read_outputs() else {
+                continue;
+            };
+            let entry = channels_by_joint
+                .entry(joint_idx)
+                .or_insert_with(|| AnimationChannel {
+                    joint_index: joint_idx,
+                    translations: Vec::new(),
+                    rotations: Vec::new(),
+                    scales: Vec::new(),
+                });
+
+            match outputs {
+                gltf::animation::util::ReadOutputs::Translations(iter) => {
+                    for (time_sec, v) in times.iter().copied().zip(iter) {
+                        entry.translations.push(Keyframe {
+                            time_sec,
+                            value: Vec3::from_array(v),
+                        });
+                    }
+                }
+                gltf::animation::util::ReadOutputs::Rotations(rot) => {
+                    for (time_sec, q) in times.iter().copied().zip(rot.into_f32()) {
+                        entry.rotations.push(Keyframe {
+                            time_sec,
+                            value: Quat::from_array(q),
+                        });
+                    }
+                }
+                gltf::animation::util::ReadOutputs::Scales(iter) => {
+                    for (time_sec, s) in times.iter().copied().zip(iter) {
+                        entry.scales.push(Keyframe {
+                            time_sec,
+                            value: Vec3::from_array(s),
+                        });
+                    }
+                }
+                gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => {}
+            }
+        }
+        animations.push(AnimationClip {
+            name: anim.name().unwrap_or("Animation").to_string(),
+            duration_sec,
+            channels: channels_by_joint.into_values().collect(),
+        });
+    }
+
+    // Extract raw embedded image slices (PNG/JPEG/KTX2) without decoding in Rust WASM.
+    let mut images = Vec::new();
+    for img in gltf.images() {
+        let name = img
+            .name()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Image_{}", img.index()));
+        match img.source() {
+            gltf::image::Source::View { view, mime_type } => {
+                if let Some(buf) = buffer_storage.get(view.buffer().index()) {
+                    let start = view.offset();
+                    let end = start + view.length();
+                    if end <= buf.len() {
+                        images.push(EmbeddedImage {
+                            name,
+                            mime_type: mime_type.to_string(),
+                            bytes: buf[start..end].to_vec(),
+                        });
+                    }
+                }
+            }
+            gltf::image::Source::Uri { uri, mime_type } => {
+                if let Some(decoded) = decode_data_uri_base64(uri) {
+                    images.push(EmbeddedImage {
+                        name,
+                        mime_type: mime_type.unwrap_or("application/octet-stream").to_string(),
+                        bytes: decoded,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(LoadedSceneAsset {
+        meshes,
+        materials,
+        nodes,
+        skeletons,
+        animations,
+        images,
+    })
+}
+
+fn decode_data_uri_base64(uri: &str) -> Option<Vec<u8>> {
+    let (_, b64) = uri.split_once(";base64,")?;
+    let mut out = Vec::with_capacity(b64.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for byte in b64.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Constructs a minimal valid binary `.glb` containing a single triangle and node hierarchy.
+    fn build_minimal_glb() -> Vec<u8> {
+        let positions: [f32; 9] = [0.0, 0.5, 0.0, -0.5, -0.5, 0.0, 0.5, -0.5, 0.0];
+        let bin_bytes: Vec<u8> = bytemuck::cast_slice(&positions).to_vec();
+        let mut bin_padded = bin_bytes.clone();
+        while bin_padded.len() % 4 != 0 {
+            bin_padded.push(0);
+        }
+
+        let json = format!(
+            r#"{{
+                "asset": {{ "version": "2.0" }},
+                "scene": 0,
+                "scenes": [{{ "nodes": [0] }}],
+                "nodes": [
+                    {{ "name": "Root", "children": [1], "translation": [0.0, 1.0, 0.0] }},
+                    {{ "name": "TriangleNode", "mesh": 0 }}
+                ],
+                "materials": [
+                    {{
+                        "name": "CopperMat",
+                        "pbrMetallicRoughness": {{
+                            "baseColorFactor": [0.9, 0.5, 0.3, 1.0],
+                            "metallicFactor": 0.85,
+                            "roughnessFactor": 0.25
+                        }}
+                    }}
+                ],
+                "meshes": [
+                    {{
+                        "name": "TriMesh",
+                        "primitives": [{{ "attributes": {{ "POSITION": 0 }}, "material": 0 }}]
+                    }}
+                ],
+                "buffers": [{{ "byteLength": {} }}],
+                "bufferViews": [{{ "buffer": 0, "byteOffset": 0, "byteLength": {} }}],
+                "accessors": [{{
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC3",
+                    "min": [-0.5, -0.5, 0.0],
+                    "max": [0.5, 0.5, 0.0]
+                }}]
+            }}"#,
+            bin_bytes.len(),
+            bin_bytes.len()
+        );
+
+        let mut json_padded = json.into_bytes();
+        while json_padded.len() % 4 != 0 {
+            json_padded.push(b' ');
+        }
+
+        let total_len = 12 + 8 + json_padded.len() + 8 + bin_padded.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+
+        glb.extend_from_slice(&(json_padded.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes()); // JSON
+        glb.extend_from_slice(&json_padded);
+
+        glb.extend_from_slice(&(bin_padded.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes()); // BIN
+        glb.extend_from_slice(&bin_padded);
+        glb
+    }
+
+    #[test]
+    fn loads_glb_hierarchy_mesh_and_pbr_material() {
+        let glb = build_minimal_glb();
+        let loaded = load_gltf_from_slice(&glb).unwrap();
+
+        assert_eq!(loaded.meshes.len(), 1);
+        assert_eq!(loaded.meshes[0].vertices.len(), 3);
+        assert_eq!(loaded.materials.len(), 1);
+        assert_eq!(loaded.materials[0].name, "CopperMat");
+        assert!((loaded.materials[0].metallic - 0.85).abs() < 1e-5);
+        assert_eq!(loaded.nodes.len(), 2);
+        assert_eq!(loaded.nodes[1].parent, Some(0));
+        assert_eq!(loaded.nodes[1].mesh_indices, vec![0]);
+    }
+}

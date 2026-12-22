@@ -1,0 +1,83 @@
+#ifndef OGRE_MOBILE_H
+#define OGRE_MOBILE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct MobileEngineHandle MobileEngineHandle;
+
+typedef enum OgreSurfaceLifecycleState {
+    OGRE_SURFACE_DETACHED = 0,
+    OGRE_SURFACE_ATTACHED = 1,
+    OGRE_SURFACE_PAUSED = 2
+} OgreSurfaceLifecycleState;
+
+MobileEngineHandle* ogre_mobile_create(uint32_t width, uint32_t height);
+int32_t ogre_mobile_attach_surface(
+    MobileEngineHandle* engine,
+    void* native_surface,
+    uint32_t width,
+    uint32_t height
+);
+void ogre_mobile_pause(MobileEngineHandle* engine);
+void ogre_mobile_resume(MobileEngineHandle* engine);
+void ogre_mobile_detach_surface(MobileEngineHandle* engine);
+uint32_t ogre_mobile_lifecycle_state(const MobileEngineHandle* engine);
+
+void ogre_mobile_resize(
+    MobileEngineHandle* engine,
+    uint32_t logical_width,
+    uint32_t logical_height,
+    float dpr
+);
+void ogre_mobile_set_dpr_cap(MobileEngineHandle* engine, float dpr_cap);
+void ogre_mobile_orbit_camera(
+    MobileEngineHandle* engine,
+    float delta_yaw,
+    float delta_pitch,
+    float zoom_delta
+);
+
+uint64_t ogre_mobile_create_node(
+    MobileEngineHandle* engine,
+    uint64_t parent_raw,
+    const char* name_utf8
+);
+int32_t ogre_mobile_set_node_rotation(
+    MobileEngineHandle* engine,
+    uint64_t node_raw,
+    float pitch_rad,
+    float yaw_rad,
+    float roll_rad
+);
+int32_t ogre_mobile_load_ogre_material(
+    MobileEngineHandle* engine,
+    const char* script_utf8
+);
+int32_t ogre_mobile_load_gltf(
+    MobileEngineHandle* engine,
+    const uint8_t* data,
+    size_t len
+);
+void ogre_mobile_set_compositor(
+    MobileEngineHandle* engine,
+    bool shadows_enabled,
+    bool tone_mapping_enabled,
+    float exposure,
+    float bloom_intensity,
+    bool fxaa_enabled
+);
+
+uint32_t ogre_mobile_render_frame(MobileEngineHandle* engine);
+void ogre_mobile_destroy(MobileEngineHandle* engine);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // OGRE_MOBILE_H

@@ -1,0 +1,390 @@
+use crate::camera::{Camera, CameraHandle, ProjectionType};
+use crate::entity::{Entity, EntityHandle, MaterialId, MeshId};
+use crate::error::CoreError;
+use crate::frustum::{Aabb, Frustum};
+use crate::light::{Light, LightHandle};
+use crate::math::{Mat4, Vec3};
+use crate::scene_node::{NodeHandle, TransformStorage};
+
+/// Extracted DOD draw payload submitted to `ogre-render` each frame.
+#[derive(Debug, Clone, Copy)]
+pub struct RenderableInstance {
+    pub entity: EntityHandle,
+    pub mesh_id: MeshId,
+    pub material_id: MaterialId,
+    pub world_matrix: Mat4,
+    pub cast_shadows: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CullingStats {
+    pub total_entities: usize,
+    pub visible_entities: usize,
+    pub culled_entities: usize,
+}
+
+/// Classic OGRE SceneManager facade backed by DOD SoA transform storage.
+#[derive(Debug)]
+pub struct SceneManager {
+    name: String,
+    nodes: TransformStorage,
+    entities: Vec<Option<Entity>>,
+    entity_generations: Vec<u32>,
+    cameras: Vec<Option<Camera>>,
+    camera_generations: Vec<u32>,
+    lights: Vec<Light>,
+    ambient_light: Vec3,
+    active_camera: Option<CameraHandle>,
+    frustum_culling_enabled: bool,
+    last_culling_stats: CullingStats,
+}
+
+impl SceneManager {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            nodes: TransformStorage::new(),
+            entities: Vec::new(),
+            entity_generations: Vec::new(),
+            cameras: Vec::new(),
+            camera_generations: Vec::new(),
+            lights: Vec::new(),
+            ambient_light: Vec3::splat(0.15),
+            active_camera: None,
+            frustum_culling_enabled: true,
+            last_culling_stats: CullingStats::default(),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub const fn root_scene_node(&self) -> NodeHandle {
+        self.nodes.root_handle()
+    }
+
+    pub fn nodes(&self) -> &TransformStorage {
+        &self.nodes
+    }
+
+    pub fn nodes_mut(&mut self) -> &mut TransformStorage {
+        &mut self.nodes
+    }
+
+    pub fn set_frustum_culling_enabled(&mut self, enabled: bool) {
+        self.frustum_culling_enabled = enabled;
+    }
+
+    pub const fn frustum_culling_enabled(&self) -> bool {
+        self.frustum_culling_enabled
+    }
+
+    pub const fn last_culling_stats(&self) -> CullingStats {
+        self.last_culling_stats
+    }
+
+    pub fn create_scene_node(
+        &mut self,
+        parent: NodeHandle,
+        name: impl Into<String>,
+    ) -> Result<NodeHandle, CoreError> {
+        self.nodes.create_child(parent, name)
+    }
+
+    pub fn create_entity(
+        &mut self,
+        name: impl Into<String>,
+        mesh_id: MeshId,
+        material_id: MaterialId,
+    ) -> EntityHandle {
+        self.create_entity_with_bounds(name, mesh_id, material_id, Aabb::unit_cube())
+    }
+
+    pub fn create_entity_with_bounds(
+        &mut self,
+        name: impl Into<String>,
+        mesh_id: MeshId,
+        material_id: MaterialId,
+        local_bounds: Aabb,
+    ) -> EntityHandle {
+        let index = self.entities.len() as u32;
+        self.entities.push(Some(Entity {
+            name: name.into(),
+            mesh_id,
+            material_id,
+            local_bounds,
+            attached_node: None,
+            visible: true,
+            cast_shadows: true,
+        }));
+        self.entity_generations.push(0);
+        EntityHandle::new(index, 0)
+    }
+
+    pub fn set_entity_material(
+        &mut self,
+        entity: EntityHandle,
+        material_id: MaterialId,
+    ) -> Result<(), CoreError> {
+        let idx = entity.index() as usize;
+        if idx < self.entities.len() && self.entity_generations[idx] == entity.generation() {
+            if let Some(ent) = &mut self.entities[idx] {
+                ent.material_id = material_id;
+                return Ok(());
+            }
+        }
+        Err(CoreError::InvalidEntityHandle {
+            index: entity.index(),
+            generation: entity.generation(),
+        })
+    }
+
+    pub fn attach_entity_to_node(
+        &mut self,
+        entity: EntityHandle,
+        node: NodeHandle,
+    ) -> Result<(), CoreError> {
+        if !self.nodes.is_valid(node) {
+            return Err(CoreError::InvalidNodeHandle {
+                index: node.index(),
+                generation: node.generation(),
+            });
+        }
+        let idx = entity.index() as usize;
+        let valid = idx < self.entities.len()
+            && self.entity_generations[idx] == entity.generation()
+            && self.entities[idx].is_some();
+        if !valid {
+            return Err(CoreError::InvalidEntityHandle {
+                index: entity.index(),
+                generation: entity.generation(),
+            });
+        }
+        if let Some(ent) = &mut self.entities[idx] {
+            ent.attached_node = Some(node);
+        }
+        Ok(())
+    }
+
+    pub fn create_camera(&mut self, name: impl Into<String>, aspect_ratio: f32) -> CameraHandle {
+        let index = self.cameras.len() as u32;
+        self.cameras
+            .push(Some(Camera::new_perspective(name, aspect_ratio)));
+        self.camera_generations.push(0);
+        let handle = CameraHandle::new(index, 0);
+        if self.active_camera.is_none() {
+            self.active_camera = Some(handle);
+        }
+        handle
+    }
+
+    pub fn set_active_camera(&mut self, handle: CameraHandle) -> Result<(), CoreError> {
+        self.camera(handle)?;
+        self.active_camera = Some(handle);
+        Ok(())
+    }
+
+    pub fn active_camera(&self) -> Option<&Camera> {
+        let handle = self.active_camera?;
+        self.camera(handle).ok()
+    }
+
+    pub fn active_camera_mut(&mut self) -> Option<&mut Camera> {
+        let handle = self.active_camera?;
+        self.camera_mut(handle).ok()
+    }
+
+    pub fn camera(&self, handle: CameraHandle) -> Result<&Camera, CoreError> {
+        let idx = handle.index() as usize;
+        if idx < self.cameras.len() && self.camera_generations[idx] == handle.generation() {
+            if let Some(cam) = &self.cameras[idx] {
+                return Ok(cam);
+            }
+        }
+        Err(CoreError::InvalidCameraHandle {
+            index: handle.index(),
+            generation: handle.generation(),
+        })
+    }
+
+    pub fn camera_mut(&mut self, handle: CameraHandle) -> Result<&mut Camera, CoreError> {
+        let idx = handle.index() as usize;
+        if idx < self.cameras.len() && self.camera_generations[idx] == handle.generation() {
+            if let Some(cam) = &mut self.cameras[idx] {
+                return Ok(cam);
+            }
+        }
+        Err(CoreError::InvalidCameraHandle {
+            index: handle.index(),
+            generation: handle.generation(),
+        })
+    }
+
+    pub fn update_active_camera_aspect(&mut self, aspect_ratio: f32) {
+        if let Some(handle) = self.active_camera {
+            if let Ok(cam) = self.camera_mut(handle) {
+                if let ProjectionType::Perspective {
+                    aspect_ratio: ref mut ratio,
+                    ..
+                } = cam.projection
+                {
+                    *ratio = aspect_ratio.max(0.001);
+                }
+            }
+        }
+    }
+
+    pub fn create_light(&mut self, light: Light) -> LightHandle {
+        let index = self.lights.len() as u32;
+        self.lights.push(light);
+        LightHandle::new(index, 0)
+    }
+
+    pub fn lights(&self) -> &[Light] {
+        &self.lights
+    }
+
+    pub fn set_ambient_light(&mut self, color: Vec3) {
+        self.ambient_light = color;
+    }
+
+    pub fn ambient_light(&self) -> Vec3 {
+        self.ambient_light
+    }
+
+    /// Updates all dirty scene nodes in DOD batches and returns count of recalculated nodes.
+    pub fn update_scene_graph(&mut self) -> usize {
+        self.nodes.update_world_transforms()
+    }
+
+    /// Extracts flat draw payloads for all visible attached entities (without frustum culling).
+    pub fn collect_renderables(&self) -> Vec<RenderableInstance> {
+        let mut out = Vec::with_capacity(self.entities.len());
+        for (idx, maybe_entity) in self.entities.iter().enumerate() {
+            let Some(entity) = maybe_entity else {
+                continue;
+            };
+            if !entity.visible {
+                continue;
+            }
+            let Some(node) = entity.attached_node else {
+                continue;
+            };
+            if let Ok(world_matrix) = self.nodes.world_matrix(node) {
+                out.push(RenderableInstance {
+                    entity: EntityHandle::new(idx as u32, self.entity_generations[idx]),
+                    mesh_id: entity.mesh_id,
+                    material_id: entity.material_id,
+                    world_matrix,
+                    cast_shadows: entity.cast_shadows,
+                });
+            }
+        }
+        out
+    }
+
+    /// Extracts frustum-culled draw payloads against the active camera and records culling stats.
+    pub fn collect_visible_renderables(&mut self) -> Vec<RenderableInstance> {
+        let frustum = if self.frustum_culling_enabled {
+            self.active_camera()
+                .map(|cam| Frustum::from_view_projection(cam.view_projection_matrix()))
+        } else {
+            None
+        };
+
+        let mut total = 0usize;
+        let mut culled = 0usize;
+        let mut out = Vec::with_capacity(self.entities.len());
+
+        for (idx, maybe_entity) in self.entities.iter().enumerate() {
+            let Some(entity) = maybe_entity else {
+                continue;
+            };
+            if !entity.visible {
+                continue;
+            }
+            let Some(node) = entity.attached_node else {
+                continue;
+            };
+            let Ok(world_matrix) = self.nodes.world_matrix(node) else {
+                continue;
+            };
+            total += 1;
+
+            if let Some(ref f) = frustum {
+                let world_aabb = entity.local_bounds.transform(world_matrix);
+                if !f.intersects_aabb(&world_aabb) {
+                    culled += 1;
+                    continue;
+                }
+            }
+
+            out.push(RenderableInstance {
+                entity: EntityHandle::new(idx as u32, self.entity_generations[idx]),
+                mesh_id: entity.mesh_id,
+                material_id: entity.material_id,
+                world_matrix,
+                cast_shadows: entity.cast_shadows,
+            });
+        }
+
+        self.last_culling_stats = CullingStats {
+            total_entities: total,
+            visible_entities: out.len(),
+            culled_entities: culled,
+        };
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collects_attached_visible_entities() {
+        let mut sm = SceneManager::new("MainScene");
+        let root = sm.root_scene_node();
+        let node = sm.create_scene_node(root, "CubeNode").unwrap();
+        sm.nodes_mut()
+            .set_position(node, Vec3::new(1.0, 2.0, 3.0))
+            .unwrap();
+
+        let entity = sm.create_entity("Cube", MeshId(0), MaterialId(0));
+        sm.attach_entity_to_node(entity, node).unwrap();
+        sm.update_scene_graph();
+
+        let items = sm.collect_renderables();
+        assert_eq!(items.len(), 1);
+        let pos = items[0].world_matrix.transform_point3(Vec3::ZERO);
+        assert!((pos - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn frustum_culling_filters_offscreen_entities() {
+        let mut sm = SceneManager::new("CullTest");
+        sm.create_camera("Main", 16.0 / 9.0);
+        let root = sm.root_scene_node();
+
+        let visible_node = sm.create_scene_node(root, "Visible").unwrap();
+        sm.nodes_mut()
+            .set_position(visible_node, Vec3::ZERO)
+            .unwrap();
+        let e1 = sm.create_entity("E1", MeshId(0), MaterialId(0));
+        sm.attach_entity_to_node(e1, visible_node).unwrap();
+
+        let hidden_node = sm.create_scene_node(root, "BehindCamera").unwrap();
+        sm.nodes_mut()
+            .set_position(hidden_node, Vec3::new(0.0, 0.0, 50.0))
+            .unwrap();
+        let e2 = sm.create_entity("E2", MeshId(0), MaterialId(0));
+        sm.attach_entity_to_node(e2, hidden_node).unwrap();
+
+        sm.update_scene_graph();
+        let visible = sm.collect_visible_renderables();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(sm.last_culling_stats().total_entities, 2);
+        assert_eq!(sm.last_culling_stats().culled_entities, 1);
+    }
+}

@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-core:
+    name: Rust Core, Clippy & Dual WASM Budget
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - uses: jetli/wasm-pack-action@v0.4.0
+      - run: ./scripts/build-wasm.sh
+      - name: Enforce slim WebGPU WASM gzip budget (< 400 KB)
+        run: |
+          GZIP_BYTES=$(gzip -c packages/sdk/wasm-webgpu/ogre_wasm_bg.wasm | wc -c)
+          echo "wasm-webgpu gzip bytes: ${GZIP_BYTES}"
+          test "${GZIP_BYTES}" -lt 409600
+
+  typescript-sdk:
+    name: TypeScript SDK & Web Playground
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: jetli/wasm-pack-action@v0.4.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: ./scripts/build-wasm.sh
+      - run: npm install
+      - run: npm run typecheck
+      - run: npm run test:ts
+      - run: npm run build:web
+
+  ios-xcframework:
+    name: iOS Metal XCFramework Cross-Compile
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+      - run: ./scripts/build-ios.sh
+
+  android-ndk:
+    name: Android Vulkan/GLES arm64-v8a Cross-Compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Build Android arm64-v8a shared library
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: ./scripts/build-android.sh

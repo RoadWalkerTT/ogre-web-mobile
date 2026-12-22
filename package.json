@@ -1,0 +1,20 @@
+{
+  "name": "ogre-web-mobile",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:sdk": "npm --workspace=@ogre-wm/sdk run build",
+    "typecheck": "npm --workspace=@ogre-wm/sdk run typecheck && npm --workspace=@ogre-wm/web-demo run typecheck",
+    "test:ts": "npm --workspace=@ogre-wm/sdk run test",
+    "dev:web": "npm --workspace=@ogre-wm/web-demo run dev",
+    "build:web": "npm --workspace=@ogre-wm/sdk run build && npm --workspace=@ogre-wm/web-demo run build"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}

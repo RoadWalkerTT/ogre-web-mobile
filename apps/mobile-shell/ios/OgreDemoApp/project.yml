@@ -1,0 +1,21 @@
+name: OgreDemoApp
+options:
+  bundleIdPrefix: org.ogrewm
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  OgreDemoApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: .
+      - path: ../OgreMetalView.swift
+    settings:
+      base:
+        SWIFT_OBJC_BRIDGING_HEADER: ../OgreMobile.h
+        PRODUCT_BUNDLE_IDENTIFIER: org.ogrewm.demo
+    dependencies:
+      - framework: ../build/OgreMobile.xcframework
+        embed: false
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework

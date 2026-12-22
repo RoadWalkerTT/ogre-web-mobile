@@ -1,0 +1,419 @@
+use crate::error::AssetError;
+use crate::mesh::{MeshData, Vertex};
+
+const CHUNK_HEADER: u16 = 0x1000;
+const CHUNK_MESH: u16 = 0x3000;
+const CHUNK_SUBMESH: u16 = 0x4000;
+const CHUNK_GEOMETRY: u16 = 0x5000;
+const CHUNK_GEOMETRY_VERTEX_DECL: u16 = 0x5100;
+const CHUNK_GEOMETRY_VERTEX_ELEMENT: u16 = 0x5110;
+const CHUNK_GEOMETRY_VERTEX_BUFFER: u16 = 0x5200;
+const CHUNK_GEOMETRY_VERTEX_BUFFER_DATA: u16 = 0x5210;
+
+const VES_POSITION: u16 = 1;
+const VES_NORMAL: u16 = 4;
+const VES_TEXTURE_COORDINATES: u16 = 7;
+
+#[derive(Debug, Clone, Copy)]
+struct VertexElem {
+    source: u16,
+    semantic: u16,
+    offset: u16,
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, AssetError> {
+        if self.remaining() < 1 {
+            return Err(AssetError::OgreBinaryMesh(
+                "unexpected EOF reading u8".into(),
+            ));
+        }
+        let v = self.bytes[self.pos];
+        self.pos += 1;
+        Ok(v)
+    }
+
+    fn read_u16(&mut self) -> Result<u16, AssetError> {
+        if self.remaining() < 2 {
+            return Err(AssetError::OgreBinaryMesh(
+                "unexpected EOF reading u16".into(),
+            ));
+        }
+        let v = u16::from_le_bytes([self.bytes[self.pos], self.bytes[self.pos + 1]]);
+        self.pos += 2;
+        Ok(v)
+    }
+
+    fn read_u32(&mut self) -> Result<u32, AssetError> {
+        if self.remaining() < 4 {
+            return Err(AssetError::OgreBinaryMesh(
+                "unexpected EOF reading u32".into(),
+            ));
+        }
+        let v = u32::from_le_bytes([
+            self.bytes[self.pos],
+            self.bytes[self.pos + 1],
+            self.bytes[self.pos + 2],
+            self.bytes[self.pos + 3],
+        ]);
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn read_string_line(&mut self) -> Result<String, AssetError> {
+        let start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+            self.pos += 1;
+        }
+        let s = String::from_utf8_lossy(&self.bytes[start..self.pos])
+            .trim_end_matches('\r')
+            .to_string();
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\n' {
+            self.pos += 1;
+        }
+        Ok(s)
+    }
+
+    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], AssetError> {
+        if self.remaining() < len {
+            return Err(AssetError::OgreBinaryMesh(
+                "unexpected EOF reading slice".into(),
+            ));
+        }
+        let slice = &self.bytes[self.pos..self.pos + len];
+        self.pos += len;
+        Ok(slice)
+    }
+}
+
+/// Parses classic OGRE binary `.mesh` files (`MeshSerializer_v1.40` through `v1.100`)
+/// supporting shared or per-submesh geometry, 16-bit and 32-bit index buffers.
+pub fn parse_ogre_binary_mesh(bytes: &[u8]) -> Result<Vec<MeshData>, AssetError> {
+    let mut cur = Cursor::new(bytes);
+    let header_id = cur.read_u16()?;
+    if header_id != CHUNK_HEADER {
+        return Err(AssetError::OgreBinaryMesh(format!(
+            "expected M_HEADER (0x1000), got 0x{header_id:04X}"
+        )));
+    }
+    let version = cur.read_string_line()?;
+    if !version.starts_with("[MeshSerializer_v1.") {
+        return Err(AssetError::OgreBinaryMesh(format!(
+            "unsupported OGRE mesh serializer header '{version}'"
+        )));
+    }
+
+    let mut shared_vertices: Vec<Vertex> = Vec::new();
+    let mut meshes: Vec<MeshData> = Vec::new();
+
+    while cur.remaining() >= 6 {
+        let chunk_start = cur.pos;
+        let chunk_id = cur.read_u16()?;
+        let chunk_len = cur.read_u32()? as usize;
+        if chunk_len < 6 || chunk_start + chunk_len > bytes.len() {
+            return Err(AssetError::OgreBinaryMesh(format!(
+                "invalid chunk 0x{chunk_id:04X} length {chunk_len}"
+            )));
+        }
+        let chunk_end = chunk_start + chunk_len;
+
+        if chunk_id == CHUNK_MESH {
+            let _skeletally_animated = cur.read_u8()?;
+            while cur.pos + 6 <= chunk_end {
+                let sub_start = cur.pos;
+                let sub_id = cur.read_u16()?;
+                let sub_len = cur.read_u32()? as usize;
+                if sub_len < 6 || sub_start + sub_len > chunk_end {
+                    break;
+                }
+                let sub_end = sub_start + sub_len;
+                match sub_id {
+                    CHUNK_GEOMETRY => {
+                        shared_vertices = parse_geometry_chunk(&bytes[cur.pos..sub_end])?;
+                    }
+                    CHUNK_SUBMESH => {
+                        let submesh =
+                            parse_submesh_chunk(&bytes[cur.pos..sub_end], &shared_vertices)?;
+                        meshes.push(submesh);
+                    }
+                    _ => {}
+                }
+                cur.pos = sub_end;
+            }
+        }
+        cur.pos = chunk_end;
+    }
+
+    if meshes.is_empty() {
+        return Err(AssetError::OgreBinaryMesh(
+            "binary .mesh contained no submeshes".to_string(),
+        ));
+    }
+    Ok(meshes)
+}
+
+fn parse_submesh_chunk(
+    chunk_body: &[u8],
+    shared_vertices: &[Vertex],
+) -> Result<MeshData, AssetError> {
+    let mut cur = Cursor::new(chunk_body);
+    let material_name = cur.read_string_line()?;
+    let use_shared_vertices = cur.read_u8()? != 0;
+    let index_count = cur.read_u32()? as usize;
+    let indexes_32bit = cur.read_u8()? != 0;
+
+    let mut indices = Vec::with_capacity(index_count);
+    if indexes_32bit {
+        for _ in 0..index_count {
+            indices.push(cur.read_u32()?);
+        }
+    } else {
+        for _ in 0..index_count {
+            indices.push(u32::from(cur.read_u16()?));
+        }
+    }
+
+    let mut local_vertices = Vec::new();
+    while cur.remaining() >= 6 {
+        let sub_start = cur.pos;
+        let sub_id = cur.read_u16()?;
+        let sub_len = cur.read_u32()? as usize;
+        if sub_len < 6 || sub_start + sub_len > chunk_body.len() {
+            break;
+        }
+        let sub_end = sub_start + sub_len;
+        if sub_id == CHUNK_GEOMETRY {
+            local_vertices = parse_geometry_chunk(&chunk_body[cur.pos..sub_end])?;
+        }
+        cur.pos = sub_end;
+    }
+
+    let vertices = if use_shared_vertices {
+        shared_vertices.to_vec()
+    } else {
+        local_vertices
+    };
+
+    Ok(MeshData {
+        name: if material_name.is_empty() {
+            "OgreBinarySubmesh".to_string()
+        } else {
+            material_name
+        },
+        vertices,
+        indices,
+    })
+}
+
+fn parse_geometry_chunk(chunk_body: &[u8]) -> Result<Vec<Vertex>, AssetError> {
+    let mut cur = Cursor::new(chunk_body);
+    let vertex_count = cur.read_u32()? as usize;
+    let mut elements: Vec<VertexElem> = Vec::new();
+    let mut vertices = vec![
+        Vertex {
+            position: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.0, 0.0],
+        };
+        vertex_count
+    ];
+
+    while cur.remaining() >= 6 {
+        let sub_start = cur.pos;
+        let sub_id = cur.read_u16()?;
+        let sub_len = cur.read_u32()? as usize;
+        if sub_len < 6 || sub_start + sub_len > chunk_body.len() {
+            break;
+        }
+        let sub_end = sub_start + sub_len;
+
+        match sub_id {
+            CHUNK_GEOMETRY_VERTEX_DECL => {
+                let mut decl_cur = Cursor::new(&chunk_body[cur.pos..sub_end]);
+                while decl_cur.remaining() >= 6 {
+                    let elem_start = decl_cur.pos;
+                    let elem_id = decl_cur.read_u16()?;
+                    let elem_len = decl_cur.read_u32()? as usize;
+                    if elem_len < 6 || elem_start + elem_len > (sub_end - cur.pos) {
+                        break;
+                    }
+                    if elem_id == CHUNK_GEOMETRY_VERTEX_ELEMENT {
+                        let source = decl_cur.read_u16()?;
+                        let _elem_type = decl_cur.read_u16()?;
+                        let semantic = decl_cur.read_u16()?;
+                        let offset = decl_cur.read_u16()?;
+                        let _index = decl_cur.read_u16()?;
+                        elements.push(VertexElem {
+                            source,
+                            semantic,
+                            offset,
+                        });
+                    }
+                    decl_cur.pos = elem_start + elem_len;
+                }
+            }
+            CHUNK_GEOMETRY_VERTEX_BUFFER => {
+                let mut vb_cur = Cursor::new(&chunk_body[cur.pos..sub_end]);
+                let bind_index = vb_cur.read_u16()?;
+                let vertex_size = vb_cur.read_u16()? as usize;
+                if vb_cur.remaining() >= 6 {
+                    let data_id = vb_cur.read_u16()?;
+                    let data_len = vb_cur.read_u32()? as usize;
+                    if data_id == CHUNK_GEOMETRY_VERTEX_BUFFER_DATA && data_len >= 6 {
+                        let raw = vb_cur.read_slice(vertex_count * vertex_size)?;
+                        for (v_idx, vertex) in vertices.iter_mut().enumerate() {
+                            let base = v_idx * vertex_size;
+                            for elem in elements.iter().filter(|e| e.source == bind_index) {
+                                let off = base + elem.offset as usize;
+                                match elem.semantic {
+                                    VES_POSITION if off + 12 <= raw.len() => {
+                                        vertex.position = [
+                                            read_f32_le(raw, off),
+                                            read_f32_le(raw, off + 4),
+                                            read_f32_le(raw, off + 8),
+                                        ];
+                                    }
+                                    VES_NORMAL if off + 12 <= raw.len() => {
+                                        vertex.normal = [
+                                            read_f32_le(raw, off),
+                                            read_f32_le(raw, off + 4),
+                                            read_f32_le(raw, off + 8),
+                                        ];
+                                    }
+                                    VES_TEXTURE_COORDINATES if off + 8 <= raw.len() => {
+                                        vertex.uv =
+                                            [read_f32_le(raw, off), read_f32_le(raw, off + 4)];
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        cur.pos = sub_end;
+    }
+
+    Ok(vertices)
+}
+
+fn read_f32_le(buf: &[u8], offset: usize) -> f32 {
+    f32::from_le_bytes([
+        buf[offset],
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrap_chunk(id: u16, payload: &[u8]) -> Vec<u8> {
+        let len = (6 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn parses_classic_ogre_binary_mesh_v1_100() {
+        // Build vertex declaration chunk (Position @ 0, Normal @ 12, UV @ 24)
+        let mut decl_body = Vec::new();
+        for &(semantic, offset) in &[
+            (VES_POSITION, 0u16),
+            (VES_NORMAL, 12u16),
+            (VES_TEXTURE_COORDINATES, 24u16),
+        ] {
+            let mut elem = Vec::new();
+            elem.extend_from_slice(&0u16.to_le_bytes()); // source
+            elem.extend_from_slice(&2u16.to_le_bytes()); // VET_FLOAT3/2
+            elem.extend_from_slice(&semantic.to_le_bytes());
+            elem.extend_from_slice(&offset.to_le_bytes());
+            elem.extend_from_slice(&0u16.to_le_bytes()); // index
+            decl_body.extend_from_slice(&wrap_chunk(CHUNK_GEOMETRY_VERTEX_ELEMENT, &elem));
+        }
+        let decl_chunk = wrap_chunk(CHUNK_GEOMETRY_VERTEX_DECL, &decl_body);
+
+        // Build vertex buffer data (3 vertices * 32 bytes)
+        let verts = [
+            Vertex {
+                position: [0.0, 1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.5, 0.0],
+            },
+            Vertex {
+                position: [-1.0, -1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 1.0],
+            },
+            Vertex {
+                position: [1.0, -1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [1.0, 1.0],
+            },
+        ];
+        let vb_data_chunk = wrap_chunk(
+            CHUNK_GEOMETRY_VERTEX_BUFFER_DATA,
+            bytemuck::cast_slice(&verts),
+        );
+        let mut vb_body = Vec::new();
+        vb_body.extend_from_slice(&0u16.to_le_bytes()); // bind index
+        vb_body.extend_from_slice(&32u16.to_le_bytes()); // vertex size
+        vb_body.extend_from_slice(&vb_data_chunk);
+        let vb_chunk = wrap_chunk(CHUNK_GEOMETRY_VERTEX_BUFFER, &vb_body);
+
+        let mut geom_body = Vec::new();
+        geom_body.extend_from_slice(&3u32.to_le_bytes());
+        geom_body.extend_from_slice(&decl_chunk);
+        geom_body.extend_from_slice(&vb_chunk);
+        let geom_chunk = wrap_chunk(CHUNK_GEOMETRY, &geom_body);
+
+        // Build submesh chunk
+        let mut sub_body = Vec::new();
+        sub_body.extend_from_slice(b"Examples/BinarySteel\n");
+        sub_body.push(0); // own geometry
+        sub_body.extend_from_slice(&3u32.to_le_bytes()); // 3 indices
+        sub_body.push(0); // 16-bit indices
+        for idx in [0u16, 1u16, 2u16] {
+            sub_body.extend_from_slice(&idx.to_le_bytes());
+        }
+        sub_body.extend_from_slice(&geom_chunk);
+        let sub_chunk = wrap_chunk(CHUNK_SUBMESH, &sub_body);
+
+        let mut mesh_body = Vec::new();
+        mesh_body.push(0); // not skeletally animated
+        mesh_body.extend_from_slice(&sub_chunk);
+        let mesh_chunk = wrap_chunk(CHUNK_MESH, &mesh_body);
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&CHUNK_HEADER.to_le_bytes());
+        file.extend_from_slice(b"[MeshSerializer_v1.100]\n");
+        file.extend_from_slice(&mesh_chunk);
+
+        let parsed = parse_ogre_binary_mesh(&file).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "Examples/BinarySteel");
+        assert_eq!(parsed[0].vertices.len(), 3);
+        assert_eq!(parsed[0].vertices[0].position, [0.0, 1.0, 0.0]);
+        assert_eq!(parsed[0].indices, vec![0, 1, 2]);
+    }
+}

@@ -1,0 +1,323 @@
+import type { GraphicsBackend, WasmEngineBridge } from "./types.js";
+
+/**
+ * Checks whether the current browser exposes the WebGPU API (`navigator.gpu`).
+ */
+export function hasBrowserWebGpu(): boolean {
+  return (
+    typeof navigator !== "undefined" &&
+    "gpu" in navigator &&
+    (navigator as Navigator & { gpu?: unknown }).gpu !== undefined
+  );
+}
+
+/**
+ * Detects browser graphics capability following OgreWM's WebGPU -> WebGL 2 fallback policy.
+ */
+export function detectWebGraphicsBackend(
+  canvas?: HTMLCanvasElement,
+  preferred: "auto" | "webgpu" | "webgl2" = "auto"
+): GraphicsBackend {
+  if (!canvas) {
+    return "headless";
+  }
+
+  if ((preferred === "auto" || preferred === "webgpu") && hasBrowserWebGpu()) {
+    return "webgpu";
+  }
+
+  const gl2 = canvas.getContext("webgl2");
+  if (gl2 !== null) {
+    return "webgl2";
+  }
+
+  return "headless";
+}
+
+export function parseBackendKind(raw: string): GraphicsBackend {
+  switch (raw) {
+    case "webgpu":
+    case "webgl2":
+    case "metal":
+    case "vulkan":
+    case "dx12":
+    case "other":
+    case "headless":
+      return raw;
+    default:
+      return "other";
+  }
+}
+
+interface FallbackNode {
+  name: string;
+  parent: bigint | null;
+  position: [number, number, number];
+  rotationEuler: [number, number, number];
+  scale: [number, number, number];
+}
+
+/**
+ * Deterministic in-memory bridge used for unit testing and pre-WASM prototyping.
+ * Mirrors the exact handle contract of `crates/ogre-wasm`.
+ */
+export class InMemoryEngineBridge implements WasmEngineBridge {
+  private readonly nodes = new Map<bigint, FallbackNode>();
+  private readonly entities = new Map<
+    bigint,
+    { name: string; meshId: number; materialId: number; nodeRaw: bigint }
+  >();
+  private nextNodeId = 1n;
+  private nextEntityId = 1n;
+  private materialCount = 1;
+  private textureCount = 2;
+  private lastDrawCalls = 0;
+  private lastInstanceCount = 0;
+  private cameraPosition: [number, number, number] = [0, 2, 6];
+  private cameraTarget: [number, number, number] = [0, 0, 0];
+
+  constructor(_sceneName: string, _width: number, _height: number) {
+    this.nodes.set(0n, {
+      name: "RootSceneNode",
+      parent: null,
+      position: [0, 0, 0],
+      rotationEuler: [0, 0, 0],
+      scale: [1, 1, 1],
+    });
+  }
+
+  backend_name(): string {
+    return "headless";
+  }
+
+  root_scene_node(): bigint {
+    return 0n;
+  }
+
+  create_child_scene_node(parentRaw: bigint, name: string): bigint {
+    if (!this.nodes.has(parentRaw)) {
+      throw new Error(`Invalid parent node handle: ${parentRaw.toString()}`);
+    }
+    const id = this.nextNodeId++;
+    this.nodes.set(id, {
+      name,
+      parent: parentRaw,
+      position: [0, 0, 0],
+      rotationEuler: [0, 0, 0],
+      scale: [1, 1, 1],
+    });
+    return id;
+  }
+
+  set_node_position(nodeRaw: bigint, x: number, y: number, z: number): void {
+    const node = this.requireNode(nodeRaw);
+    node.position = [x, y, z];
+  }
+
+  translate_node(nodeRaw: bigint, dx: number, dy: number, dz: number): void {
+    const node = this.requireNode(nodeRaw);
+    node.position = [node.position[0] + dx, node.position[1] + dy, node.position[2] + dz];
+  }
+
+  set_node_rotation_euler(
+    nodeRaw: bigint,
+    pitchRad: number,
+    yawRad: number,
+    rollRad: number
+  ): void {
+    const node = this.requireNode(nodeRaw);
+    node.rotationEuler = [pitchRad, yawRad, rollRad];
+  }
+
+  set_node_scale(nodeRaw: bigint, sx: number, sy: number, sz: number): void {
+    const node = this.requireNode(nodeRaw);
+    node.scale = [sx, sy, sz];
+  }
+
+  set_camera_position(x: number, y: number, z: number): void {
+    this.cameraPosition = [x, y, z];
+  }
+
+  set_camera_target(x: number, y: number, z: number): void {
+    this.cameraTarget = [x, y, z];
+  }
+
+  set_clear_color(_r: number, _g: number, _b: number, _a: number): void {
+    // No-op in headless fallback mode.
+  }
+
+  set_compositor_params(
+    _shadowsEnabled: boolean,
+    _toneMappingEnabled: boolean,
+    _exposure: number,
+    _bloomIntensity: number,
+    _fxaaEnabled: boolean,
+    _iblIntensity: number,
+    _environmentPreset: number
+  ): void {
+    // No-op in headless fallback mode.
+  }
+
+  upload_texture_rgba(
+    _name: string,
+    width: number,
+    height: number,
+    rgbaBytes: Uint8Array,
+    _srgb: boolean
+  ): number {
+    if (width <= 0 || height <= 0 || rgbaBytes.byteLength < width * height * 4) {
+      throw new Error("Invalid RGBA texture buffer");
+    }
+    return this.textureCount++;
+  }
+
+  bind_material_textures(
+    _materialId: number,
+    _albedoTex: number,
+    _normalTex: number,
+    _ormTex: number,
+    _emissiveTex: number
+  ): void {
+    // No-op in headless fallback mode.
+  }
+
+  load_ogre_binary_mesh(bytes: Uint8Array): number {
+    if (bytes.byteLength < 10) {
+      throw new Error("Invalid OGRE binary .mesh buffer");
+    }
+    return 1;
+  }
+
+  create_entity_and_attach(
+    name: string,
+    meshId: number,
+    materialId: number,
+    nodeRaw: bigint
+  ): bigint {
+    this.requireNode(nodeRaw);
+    const id = this.nextEntityId++;
+    this.entities.set(id, { name, meshId, materialId, nodeRaw });
+    return id;
+  }
+
+  set_entity_material(entityRaw: bigint, materialId: number): void {
+    const ent = this.entities.get(entityRaw);
+    if (!ent) {
+      throw new Error(`Invalid entity handle: ${entityRaw.toString()}`);
+    }
+    ent.materialId = materialId;
+  }
+
+  load_ogre_material_script(script: string): number {
+    const matches = script.match(/^\s*material\s+\S+/gm);
+    const parsedCount = matches ? matches.length : 0;
+    this.materialCount += parsedCount;
+    return parsedCount;
+  }
+
+  load_ogre_mesh_xml(xml: string): number {
+    const matches = xml.match(/<submesh\b/g);
+    return matches ? matches.length : 0;
+  }
+
+  load_ogre_dotscene_xml(parentRaw: bigint, xml: string): number {
+    const matches = xml.match(/<node\b/g);
+    const count = matches ? matches.length : 0;
+    for (let i = 0; i < count; i++) {
+      const node = this.create_child_scene_node(parentRaw, `DotSceneNode_${i}`);
+      this.create_entity_and_attach(`DotSceneEntity_${i}`, 0, 0, node);
+    }
+    return count;
+  }
+
+  load_gltf_bytes(bytes: Uint8Array): number {
+    return this.instantiate_gltf_bytes(0n, bytes);
+  }
+
+  instantiate_gltf_bytes(parentRaw: bigint, bytes: Uint8Array): number {
+    if (bytes.byteLength < 12) {
+      throw new Error("Invalid glTF/GLB buffer: payload shorter than 12-byte header");
+    }
+    const node = this.create_child_scene_node(parentRaw, "GltfRoot");
+    this.create_entity_and_attach("GltfMesh", 0, 0, node);
+    return 1;
+  }
+
+  spawn_instanced_grid(
+    parentRaw: bigint,
+    side: number,
+    _spacing: number,
+    materialId: number
+  ): number {
+    const clamped = Math.max(1, Math.min(25, Math.floor(side)));
+    const total = clamped * clamped;
+    for (let i = 0; i < total; i++) {
+      const n = this.create_child_scene_node(parentRaw, `InstCube_${i}`);
+      this.create_entity_and_attach(`InstEntity_${i}`, 0, materialId, n);
+    }
+    return total;
+  }
+
+  material_count(): number {
+    return this.materialCount;
+  }
+
+  resize(_width: number, _height: number): void {
+    // Aspect ratio is tracked inside Rust WASM core; no-op in fallback mode.
+  }
+
+  step_frame(): number {
+    const batches = new Set<string>();
+    for (const ent of this.entities.values()) {
+      batches.add(`${ent.meshId}:${ent.materialId}`);
+    }
+    this.lastDrawCalls = batches.size;
+    this.lastInstanceCount = this.entities.size;
+    return this.lastDrawCalls;
+  }
+
+  active_node_count(): number {
+    return this.nodes.size;
+  }
+
+  scene_tree_text(maxLines: number): string {
+    const lines: string[] = [];
+    for (const [id, node] of this.nodes.entries()) {
+      if (lines.length >= maxLines) break;
+      const prefix = node.parent === null ? "" : "|- ";
+      lines.push(`${prefix}${node.name} (#${id.toString()})`);
+    }
+    if (this.nodes.size > lines.length) {
+      lines.push(`... (+${this.nodes.size - lines.length} more nodes)`);
+    }
+    return lines.join("\n");
+  }
+
+  last_draw_calls(): number {
+    return this.lastDrawCalls;
+  }
+
+  last_instance_count(): number {
+    return this.lastInstanceCount;
+  }
+
+  last_culled_count(): number {
+    return 0;
+  }
+
+  getCameraState(): { position: [number, number, number]; target: [number, number, number] } {
+    return { position: this.cameraPosition, target: this.cameraTarget };
+  }
+
+  getMaterialCount(): number {
+    return this.materialCount;
+  }
+
+  private requireNode(nodeRaw: bigint): FallbackNode {
+    const node = this.nodes.get(nodeRaw);
+    if (!node) {
+      throw new Error(`Invalid scene node handle: ${nodeRaw.toString()}`);
+    }
+    return node;
+  }
+}
