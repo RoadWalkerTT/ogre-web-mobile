@@ -15,6 +15,7 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 def run_browser_check(url: str, label: str, interact: bool) -> dict:
     console_errors = []
+    gpu_warnings = []
     page_errors = []
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -29,12 +30,18 @@ def run_browser_check(url: str, label: str, interact: bool) -> dict:
             ],
         )
         page = browser.new_page(viewport={"width": 1280, "height": 800})
-        page.on(
-            "console",
-            lambda msg: console_errors.append(f"[{msg.type}] {msg.text}")
-            if msg.type == "error"
-            else None,
-        )
+
+        def handle_console(msg):
+            if msg.type == "error":
+                console_errors.append(f"[{msg.type}] {msg.text}")
+            elif msg.type == "warning" and (
+                "WGSL" in msg.text
+                or "Invalid " in msg.text
+                or "GPUValidationError" in msg.text
+            ):
+                gpu_warnings.append(f"[{msg.type}] {msg.text}")
+
+        page.on("console", handle_console)
         page.on("pageerror", lambda exc: page_errors.append(str(exc)))
 
         page.goto(url, wait_until="networkidle")
@@ -76,6 +83,7 @@ def run_browser_check(url: str, label: str, interact: bool) -> dict:
             "after_hud": after_hud,
             "after_status": after_status,
             "console_errors": console_errors,
+            "gpu_warnings": gpu_warnings,
             "page_errors": page_errors,
         }
 
@@ -102,8 +110,9 @@ def main() -> int:
                 print(res["after_hud"])
                 print("STATUS:", res["after_status"])
             print("CONSOLE ERRORS:", res["console_errors"])
+            print("GPU WARNINGS:", res["gpu_warnings"][:3])
             print("PAGE ERRORS:", res["page_errors"])
-            if res["console_errors"] or res["page_errors"]:
+            if res["console_errors"] or res["gpu_warnings"] or res["page_errors"]:
                 failed = True
     finally:
         server.terminate()

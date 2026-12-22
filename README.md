@@ -1,11 +1,11 @@
 # OgreWM（OGRE for Web & Mobile）
 
-OgreWM 是一個採用 Rust（`wgpu`）核心與 TypeScript 高階封裝的開源跨平台 3D 渲染引擎。
+OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotlin 高階封裝的開源跨平台 3D 渲染引擎（目前本機封版進度：`v0.8.0`）。
 
 專案採取混合架構定位：
-1. **對外開發介面**：沿用經典 OGRE 場景圖概念（`SceneManager`、`SceneNode`、`Entity`、`Camera`、`Light`），並面向 Web 開發者提供型別安全的 TypeScript SDK（`@ogre-wm/sdk`）。
-2. **內部渲染管線**：借鏡 Ogre-Next 的資料導向設計（DOD，SoA 連續記憶體排版）與 PBR（Metallic-Roughness）管線，透過 `wgpu` 統一支援 WebGPU、WebGL 2（降級）、iOS Metal 與 Android Vulkan。
-3. **資產相容策略**：以 glTF 2.0 作為一等公民資產格式，同時提供經典 OGRE `.material` 腳本解析與 PBR 轉譯能力。
+1. **對外開發介面**：沿用經典 OGRE 場景圖概念（`OgreRoot`、`SceneManager`、`SceneNode`、`Entity`、`Camera`、`Light`），面向 Web 開發者提供型別安全的 TypeScript SDK（`@ogre-wm/sdk`，內含 React / Vue 元件封裝、`OffscreenCanvas` Web Worker 與 WebXR 控制器），並向行動端提供原生 Swift（SPM `XCFramework`）與 Kotlin（多 ABI Android `.aar`）。
+2. **內部現代渲染管線**：借鏡 Ogre-Next 的資料導向設計（DOD，SoA 連續記憶體排版、64-bit 世代 Handle、視錐裁剪、距離 LOD 與 GPU Instancing）與 Cook-Torrance GGX PBR 管線，支援 3 級聯 CSM 陰影（含 15% 級聯邊界平滑混合）、動態偏移多骨架 GPU 蒙皮、Split-Sum HDRI IBL + GGX BRDF LUT、Clearcoat / Double-Sided / Morph Targets、GPU 除錯線框疊層與 Compositor 後處理（ACES / Bloom / FXAA）。
+3. **資產相容策略**：以 glTF 2.0（含 `KHR_materials_clearcoat`、多骨架動畫與零 WASM 解碼膨脹之平台原生貼圖橋接）與 KTX2 硬體壓縮紋理為一等公民，並透過統一大括號詞法器深度相容經典 OGRE `.material`、`.mesh.xml`、二進位 `.mesh`、`.scene`、`.skeleton.xml` / `.skeleton`、`.particle` 與 `.compositor`。
 
 ---
 
@@ -14,56 +14,65 @@ OgreWM 是一個採用 Rust（`wgpu`）核心與 TypeScript 高階封裝的開�
 ```text
 ogre-web-mobile/
 ├── crates/
-│   ├── ogre-core/        # DOD 場景圖核心（Handle、Transform SoA、SceneManager、Camera、Light）
-│   ├── ogre-assets/      # glTF 2.0 載入器與 OGRE .material 腳本解析轉譯器
-│   ├── ogre-render/      # wgpu 渲染後端、DrawList 提取與 WGSL PBR 著色器
-│   ├── ogre-wasm/        # wasm-bindgen 橋接層（輸出 WebAssembly 與 TypeScript 宣告）
-│   └── ogre-mobile/      # iOS Metal / Android Vulkan 原生 Surface 橋接層（C-ABI）
+│   ├── ogre-core/        # DOD SoA 場景圖、世代 Handle、視錐裁剪、距離 LOD、射線拾取與解耦 PhysicsWorld
+│   ├── ogre-assets/      # glTF 2.0、KTX2、OGRE 統一詞法器與 .material/.mesh/.scene/.skeleton/.particle/.compositor
+│   ├── ogre-render/      # 統一 wgpu 渲染管線（3-CSM、多骨架蒙皮、Split-Sum IBL、Clearcoat、Debug LineList、Compositor）
+│   ├── ogre-wasm/        # wasm-bindgen 橋接層（支援 HTMLCanvasElement 與 Worker OffscreenCanvas 雙包輸出）
+│   └── ogre-mobile/      # iOS Metal C-ABI 與 Android JNI / ANativeWindow 橋接層 + SurfaceLifecycleState
 ├── packages/
-│   └── sdk/              # @ogre-wm/sdk：經典 OGRE 風格 TypeScript SDK
+│   └── sdk/              # @ogre-wm/sdk（TS SDK、React/Vue 封裝、Worker Client/Host、WebXR、雙 WASM 套件）
 ├── apps/
-│   ├── web-demo/         # Vite + Canvas Web 最小可行範例
-│   └── mobile-shell/     # iOS（Swift）與 Android（Kotlin）原生掛載範本
+│   ├── web-demo/         # Vite + WebGPU/WebGL 2 互動 Playground & Scene Inspector
+│   └── mobile-shell/     # iOS SwiftUI App（Metal）與 Android :ogre-sdk / :app（Vulkan / GLES）
 ├── docs/
-│   ├── ARCHITECTURE.md   # 完整技術架構設計書
-│   └── adr/              # 架構決策紀錄（ADR）
-└── scripts/              # WASM、iOS XCFramework 與 Android JNI 建置腳本
+│   ├── ARCHITECTURE.md          # 完整技術架構設計書
+│   ├── API.md                   # Web / Rust / Mobile 公開介面參考手冊
+│   ├── BENCHMARKS.md            # Release 壓力基準與跨平台產物體積報告
+│   ├── MIGRATION_FROM_OGRE.md   # Classic OGRE / Ogre-Next 遷移指南
+│   ├── ROADMAP.md               # 里程碑交付與驗證紀錄
+│   └── adr/                     # 架構決策紀錄（ADR）
+└── scripts/              # WASM、iOS、Android、Web E2E 與版本同步腳本
 ```
 
 ---
 
 ## 系統需求
 
-1. **Web / TypeScript 開發**：Node.js 20 以上（可使用 npm workspaces 或 pnpm）。
+1. **Web / TypeScript 開發**：Node.js 20 以上（npm workspaces）。
 2. **Rust 核心與 WASM 編譯**：Rust 1.82 以上、`wasm32-unknown-unknown` target 與 `wasm-pack`。
 3. **行動端建置（選用）**：
    * iOS：macOS + Xcode + `aarch64-apple-ios` / `aarch64-apple-ios-sim` target。
-   * Android：Android NDK + `cargo-ndk` + `aarch64-linux-android` target。
+   * Android：JDK 17 + Android NDK 27 + `cargo-ndk` + `aarch64-linux-android` / `armv7-linux-androideabi` target。
 
 ---
 
 ## 快速開始
 
-### 1. 安裝相依套件與驗證 TypeScript 專案
+### 1. 驗證 Rust 核心、GPU 離屏像素回歸與壓力基準
 
 ```bash
-npm install
-npm run typecheck
-npm run test:ts
-```
-
-### 2. 驗證 Rust 核心與單元測試
-
-```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo clippy --workspace --all-targets
+cargo run --release -p ogre-render --example bench_v08_stress
 ```
 
-### 3. 編譯 WebAssembly 並啟動 Web Demo
+### 2. 編譯雙 WASM 套件、驗證 TypeScript SDK 並啟動 Web Playground
 
 ```bash
 ./scripts/build-wasm.sh
+npm install
+npm run typecheck
+npm run test:ts
 npm run dev:web
+```
+
+### 3. 建置行動端原生函式庫與跨平台版本同步
+
+```bash
+./scripts/build-ios.sh
+./scripts/build-android.sh
+./scripts/sync-version.sh 0.8.0
 ```
 
 ---
@@ -71,9 +80,10 @@ npm run dev:web
 ## 架構文件索引
 
 * [系統架構設計書](docs/ARCHITECTURE.md)
-* [專案 Roadmap 與執行計畫](docs/ROADMAP.md)
 * [API 參考手冊](docs/API.md)
+* [從 OGRE 1.x / Ogre-Next 遷移指南](docs/MIGRATION_FROM_OGRE.md)
 * [效能與產物體積基準報告](docs/BENCHMARKS.md)
+* [專案 Roadmap 與執行計畫](docs/ROADMAP.md)
 * 教學文件：[01 Hello Cube](docs/tutorials/01-hello-cube.md) / [02 glTF PBR 貼圖](docs/tutorials/02-gltf-pbr-textures.md) / [03 遷移 OGRE 資產](docs/tutorials/03-migrating-ogre-assets.md)
 * [變更紀錄（CHANGELOG）](CHANGELOG.md)
 * [ADR-0001：採用 Rust 與 wgpu 作為單一跨平台渲染核心](docs/adr/0001-rust-wgpu-core.md)

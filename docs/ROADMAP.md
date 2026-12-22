@@ -19,7 +19,7 @@
 | **v0.5.0** | OGRE `.skeleton`/`.particle`/`.compositor` 擴充、`OffscreenCanvas` Worker、可選物理介面與視覺化除錯層 | 已完成（v0.5.0 本機提交） |
 | **v0.6.0** | 多骨架動態偏移 GPU 蒙皮、glTF 內嵌紋理自動解碼橋接 + `KHR_materials_clearcoat`、`cast_shadows` 過濾與 CSM 級聯平滑混合 | 已完成（v0.6.0 本機提交） |
 | **v0.7.0** | OGRE 統一語法詞法器、行動端 v0.5/v0.6 API 全對齊與除錯 HUD、`OffscreenCanvas` Worker 實機引擎與版本同步腳本 | 已完成（v0.7.0 本機提交） |
-| **v0.8.0** | 綜合壓力基準測試、完整文件同步、`MIGRATION_FROM_OGRE.md` 與三端實機最終稽核 | 規劃中 |
+| **v0.8.0** | 綜合壓力基準測試、完整文件同步、`MIGRATION_FROM_OGRE.md` 與三端實機最終稽核 | 已完成（v0.8.0 本機提交） |
 | **v1.0.0** | SemVer API 凍結、大型複雜 glTF 場景壓力基準、GitHub 公開倉庫首推、CI / Pages / Release 上線與三端套件庫上架 | 規劃中（唯一對外推送節點） |
 
 > 專案策略約束：所有 `v0.1.0` 至 `v0.9.x` 開發與三端驗證均在本機 Git 倉庫完成並以本機 Tag 封版，待 `v1.0.0` 全部驗收通過後再統一推送至 GitHub 與公開發佈。
@@ -72,6 +72,21 @@
 1. 擴充 OGRE `.skeleton`、`.particle` 與 `.compositor` 腳本支援。
 2. 新增 Web `OffscreenCanvas` + Web Worker 背景渲染、WebXR 視口介面與可選物理橋接（Feature Gate）。
 3. 實作 Wireframe / AABB / Skeleton 視覺化除錯繪製層與 GPU Pass 耗時統計。
+
+### v0.6.0：多骨架動態偏移蒙皮、glTF 貼圖橋接與 CSM 平滑混合（已完成）
+1. 升級 `u_skin` 為動態偏移多骨架調色盤（槽位 `1..N`），並通過 Metal 離屏雙骨架獨立變形回歸測試。
+2. 實作 glTF `KHR_materials_clearcoat` 提取與零 WASM 解碼膨脹之內嵌影像原生解碼替換（`loadGltfWithTextures` / `replace_texture_rgba`）。
+3. 新增 `set_entity_cast_shadows` 陰影投射過濾與 CSM 級聯邊界 15% 平滑混合。
+
+### v0.7.0：OGRE 統一詞法器、行動端全對齊與 OffscreenCanvas Worker（已完成）
+1. 建立大括號感知串流詞法器 [ogre_lexer.rs](../crates/ogre-assets/src/ogre_lexer.rs)，使 `.material` / `.particle` / `.compositor` 同步支援單行與多行語法。
+2. 行動端（C-ABI / JNI / Swift / Kotlin）全面補齊 Debug Draw、OGRE Compositor / Particle、GPU GC 與 iOS / Android HUD `AABB` 切換按鈕。
+3. 完成 `PbrRenderer::from_offscreen_canvas`、`attachOgreWorkerHost`、擴充版 Web Playwright E2E 與跨語言版本同步腳本 [sync-version.sh](../scripts/sync-version.sh)。
+
+### v0.8.0：綜合壓力基準、文件全面同步與三端實機稽核（已完成）
+1. 新增 [bench_v08_stress.rs](../crates/ogre-render/examples/bench_v08_stress.rs) 完成 50,000 節點 LOD、16 骨架、10,000 粒子、1,000 實體射線拾取與 Metal 離屏全管線實測。
+2. 新增 [MIGRATION_FROM_OGRE.md](MIGRATION_FROM_OGRE.md) 並全面同步 `README.md`、`docs/API.md`、`docs/ARCHITECTURE.md`、`docs/BENCHMARKS.md` 與 `CHANGELOG.md`。
+3. 通過 Rust、雙 WASM、TypeScript、`npm pack`、WebGPU / WebGL 2 E2E、iOS Simulator Metal 與 Android Emulator Vulkan 三端實機稽核。
 
 ### v1.0.0：API 凍結、真機壓力基準與 GitHub 首次公開推送
 1. 凍結 SemVer 公開 API（Rust crates、`@ogre-wm/sdk`、C-ABI / Swift / Kotlin）。
