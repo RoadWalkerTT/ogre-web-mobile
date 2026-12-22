@@ -1,0 +1,27 @@
+[package]
+name = "ogre-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Unified wgpu PBR renderer targeting WebGPU, WebGL 2, Metal, and Vulkan"
+
+[features]
+default = []
+webgl = ["wgpu/webgl"]
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+log.workspace = true
+ogre-assets = { path = "../ogre-assets" }
+ogre-core = { path = "../ogre-core" }
+thiserror.workspace = true
+wgpu.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
+
+[dev-dependencies]
+pollster.workspace = true

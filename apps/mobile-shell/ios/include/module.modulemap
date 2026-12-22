@@ -1,0 +1,4 @@
+module OgreMobileFFI {
+    header "OgreMobile.h"
+    export *
+}

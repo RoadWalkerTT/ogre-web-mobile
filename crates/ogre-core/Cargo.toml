@@ -1,0 +1,12 @@
+[package]
+name = "ogre-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Data-oriented scene graph and math core with classic OGRE ergonomics"
+
+[dependencies]
+glam.workspace = true
+thiserror.workspace = true

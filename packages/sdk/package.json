@@ -1,0 +1,29 @@
+{
+  "name": "@ogre-wm/sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./wasm-webgpu": {
+      "types": "./wasm-webgpu/ogre_wasm.d.ts",
+      "import": "./wasm-webgpu/ogre_wasm.js"
+    },
+    "./wasm-webgl": {
+      "types": "./wasm-webgl/ogre_wasm.d.ts",
+      "import": "./wasm-webgl/ogre_wasm.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/**/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0"
+  }
+}

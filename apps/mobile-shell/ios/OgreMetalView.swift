@@ -1,0 +1,214 @@
+#if canImport(UIKit)
+import QuartzCore
+import UIKit
+#if canImport(OgreMobileFFI)
+import OgreMobileFFI
+#endif
+
+/// Type-safe Swift wrapper around `crates/ogre-mobile` aligning with `@ogre-wm/sdk` ergonomics.
+public final class OgreMobileEngine {
+    private var handle: OpaquePointer?
+
+    public init(width: UInt32, height: UInt32, dprCap: Float = 2.0) {
+        self.handle = ogre_mobile_create(width, height)
+        if let h = self.handle {
+            ogre_mobile_set_dpr_cap(h, dprCap)
+        }
+    }
+
+    public func attach(view: UIView, width: UInt32, height: UInt32) -> Bool {
+        guard let h = handle else { return false }
+        let viewPtr = Unmanaged.passUnretained(view).toOpaque()
+        return ogre_mobile_attach_surface(h, viewPtr, width, height) == 0
+    }
+
+    public func pause() {
+        if let h = handle { ogre_mobile_pause(h) }
+    }
+
+    public func resume() {
+        if let h = handle { ogre_mobile_resume(h) }
+    }
+
+    public func detachSurface() {
+        if let h = handle { ogre_mobile_detach_surface(h) }
+    }
+
+    public func resize(logicalWidth: UInt32, logicalHeight: UInt32, dpr: Float) {
+        if let h = handle { ogre_mobile_resize(h, logicalWidth, logicalHeight, dpr) }
+    }
+
+    public func orbitCamera(deltaYaw: Float, deltaPitch: Float, zoomDelta: Float) {
+        if let h = handle { ogre_mobile_orbit_camera(h, deltaYaw, deltaPitch, zoomDelta) }
+    }
+
+    public func loadOgreMaterial(script: String) -> Int32 {
+        guard let h = handle else { return -1 }
+        return script.withCString { ogre_mobile_load_ogre_material(h, $0) }
+    }
+
+    public func loadGltf(data: Data) -> Int32 {
+        guard let h = handle else { return -1 }
+        return data.withUnsafeBytes { rawBuf in
+            guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+            return ogre_mobile_load_gltf(h, ptr, data.count)
+        }
+    }
+
+    public func configureCompositor(
+        shadows: Bool = true,
+        toneMapping: Bool = true,
+        exposure: Float = 1.15,
+        bloom: Float = 0.22,
+        fxaa: Bool = true
+    ) {
+        if let h = handle {
+            ogre_mobile_set_compositor(h, shadows, toneMapping, exposure, bloom, fxaa)
+        }
+    }
+
+    @discardableResult
+    public func renderOneFrame() -> UInt32 {
+        guard let h = handle else { return 0 }
+        return ogre_mobile_render_frame(h)
+    }
+
+    deinit {
+        if let h = handle {
+            ogre_mobile_destroy(h)
+            handle = nil
+        }
+    }
+}
+
+/// UIView hosting a CAMetalLayer with safe deferred initialization (waits for non-zero bounds),
+/// foreground/background lifecycle protection, and pan/pinch touch orbit gestures.
+public final class OgreMetalView: UIView {
+    private var engine: OgreMobileEngine?
+    private var displayLink: CADisplayLink?
+    private var lastPanPoint: CGPoint = .zero
+    private var gesturesConfigured = false
+
+    public override class var layerClass: AnyClass {
+        CAMetalLayer.self
+    }
+
+    private var metalLayer: CAMetalLayer {
+        guard let layer = self.layer as? CAMetalLayer else {
+            fatalError("OgreMetalView backing layer must be CAMetalLayer")
+        }
+        return layer
+    }
+
+    private var effectiveScale: CGFloat {
+        let screenScale = window?.windowScene?.screen.scale ?? traitCollection.displayScale
+        return min(max(screenScale, 1.0), 2.0)
+    }
+
+    public func startEngine() {
+        guard engine == nil, bounds.width >= 1.0, bounds.height >= 1.0 else { return }
+
+        let scale = effectiveScale
+        let width = UInt32(max(1.0, bounds.width * scale))
+        let height = UInt32(max(1.0, bounds.height * scale))
+
+        metalLayer.contentsScale = scale
+        metalLayer.pixelFormat = .bgra8Unorm
+
+        let eng = OgreMobileEngine(width: width, height: height, dprCap: 2.0)
+        guard eng.attach(view: self, width: width, height: height) else { return }
+        self.engine = eng
+
+        if !gesturesConfigured {
+            setupGestures()
+            gesturesConfigured = true
+        }
+        registerLifecycleObservers()
+
+        let link = CADisplayLink(target: self, selector: #selector(onTick))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    private func setupGestures() {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(onPan(_:)))
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(onPinch(_:)))
+        addGestureRecognizer(pan)
+        addGestureRecognizer(pinch)
+    }
+
+    private func registerLifecycleObservers() {
+        NotificationCenter.default.removeObserver(self)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onAppWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onAppDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.width < 1.0 || bounds.height < 1.0 { return }
+        if engine == nil {
+            startEngine()
+            return
+        }
+        let scale = Float(effectiveScale)
+        metalLayer.contentsScale = CGFloat(scale)
+        engine?.resize(
+            logicalWidth: UInt32(max(1.0, bounds.width)),
+            logicalHeight: UInt32(max(1.0, bounds.height)),
+            dpr: scale
+        )
+    }
+
+    @objc private func onPan(_ gesture: UIPanGestureRecognizer) {
+        let point = gesture.translation(in: self)
+        if gesture.state == .began {
+            lastPanPoint = point
+            return
+        }
+        let dx = Float(point.x - lastPanPoint.x) * 0.008
+        let dy = Float(point.y - lastPanPoint.y) * 0.008
+        lastPanPoint = point
+        engine?.orbitCamera(deltaYaw: -dx, deltaPitch: dy, zoomDelta: 0)
+    }
+
+    @objc private func onPinch(_ gesture: UIPinchGestureRecognizer) {
+        let zoomDelta = Float(1.0 - gesture.scale) * 2.5
+        gesture.scale = 1.0
+        engine?.orbitCamera(deltaYaw: 0, deltaPitch: 0, zoomDelta: zoomDelta)
+    }
+
+    @objc private func onAppWillResignActive() {
+        engine?.pause()
+    }
+
+    @objc private func onAppDidBecomeActive() {
+        engine?.resume()
+    }
+
+    @objc private func onTick() {
+        engine?.renderOneFrame()
+    }
+
+    public func stopEngine() {
+        NotificationCenter.default.removeObserver(self)
+        displayLink?.invalidate()
+        displayLink = nil
+        engine?.detachSurface()
+        engine = nil
+    }
+
+    deinit {
+        stopEngine()
+    }
+}
+#endif

@@ -1,0 +1,596 @@
+use ogre_assets::{
+    load_gltf_from_slice, parse_ogre_binary_mesh, parse_ogre_dotscene, parse_ogre_material_script,
+    parse_ogre_mesh_xml, MeshData, PbrMaterial, TextureData, TextureFormat,
+};
+use ogre_core::{
+    EntityHandle, EulerRot, Light, LightType, MaterialId, MeshId, NodeHandle, Quat, SceneManager,
+    Vec3,
+};
+use ogre_render::{
+    BackendKind, BackendPreference, CompositorConfig, EnvironmentPreset, FrameRenderStats,
+    PbrRenderer, RenderConfig, RenderQueue,
+};
+use wasm_bindgen::prelude::*;
+use web_sys::HtmlCanvasElement;
+
+/// WebAssembly engine facade exposed to `@ogre-wm/sdk`.
+#[wasm_bindgen]
+pub struct WasmOgreEngine {
+    scene: SceneManager,
+    meshes: Vec<MeshData>,
+    materials: Vec<PbrMaterial>,
+    textures: Vec<TextureData>,
+    render_queue: RenderQueue,
+    renderer: Option<PbrRenderer>,
+    compositor: CompositorConfig,
+    last_stats: FrameRenderStats,
+    width: u32,
+    height: u32,
+}
+
+#[wasm_bindgen]
+impl WasmOgreEngine {
+    /// Creates a headless engine instance without a GPU surface.
+    #[wasm_bindgen(constructor)]
+    pub fn new(scene_name: String, width: u32, height: u32) -> Self {
+        Self::build_internal(scene_name, width, height, None)
+    }
+
+    /// Asynchronously initializes the engine with a live `wgpu` PBR renderer bound to `canvas`.
+    ///
+    /// `preferred_backend` accepts `"auto"`, `"webgpu"`, or `"webgl2"`.
+    pub async fn create_with_canvas(
+        canvas: HtmlCanvasElement,
+        scene_name: String,
+        preferred_backend: String,
+    ) -> Result<WasmOgreEngine, JsValue> {
+        let width = canvas.width().max(1);
+        let height = canvas.height().max(1);
+        let preference = match preferred_backend.as_str() {
+            "webgpu" => BackendPreference::WebGpuOnly,
+            "webgl2" => BackendPreference::WebGl2Fallback,
+            _ => BackendPreference::Auto,
+        };
+
+        let config = RenderConfig {
+            width,
+            height,
+            preference,
+            ..RenderConfig::default()
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let renderer = PbrRenderer::from_canvas(canvas, &config)
+                .await
+                .map_err(|err| JsValue::from_str(&err.to_string()))?;
+            Ok(Self::build_internal(
+                scene_name,
+                width,
+                height,
+                Some(renderer),
+            ))
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (canvas, scene_name, config);
+            Err(JsValue::from_str(
+                "create_with_canvas is only supported on wasm32 targets",
+            ))
+        }
+    }
+
+    fn build_internal(
+        scene_name: String,
+        width: u32,
+        height: u32,
+        renderer: Option<PbrRenderer>,
+    ) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        let mut scene = SceneManager::new(scene_name);
+        let aspect = (w as f32) / (h as f32);
+        scene.create_camera("MainCamera", aspect);
+        scene.create_light(Light::directional(
+            "SunKeyLight",
+            Vec3::new(-0.55, -1.0, -0.45),
+            Vec3::new(1.0, 0.96, 0.90),
+            2.4,
+        ));
+        scene.create_light(Light {
+            name: "CoolRimPoint".to_string(),
+            light_type: LightType::Point { range: 18.0 },
+            position: Vec3::new(-4.0, 3.0, -3.0),
+            direction: Vec3::NEG_Y,
+            color: Vec3::new(0.45, 0.72, 1.0),
+            intensity: 3.0,
+        });
+
+        let meshes = vec![MeshData::unit_cube("BuiltinUnitCube")];
+        let textures = vec![
+            TextureData::procedural_checkerboard(
+                "BuiltinCheckerAlbedo",
+                128,
+                8,
+                [235, 240, 248, 255],
+                [160, 178, 205, 255],
+            ),
+            TextureData::procedural_panel_normal("BuiltinPanelNormal", 128),
+        ];
+
+        let default_mat = PbrMaterial {
+            normal_texture: Some(1),
+            ..PbrMaterial::default()
+        };
+        let materials = vec![default_mat];
+
+        Self {
+            scene,
+            meshes,
+            materials,
+            textures,
+            render_queue: RenderQueue::new(),
+            renderer,
+            compositor: CompositorConfig::default(),
+            last_stats: FrameRenderStats::default(),
+            width: w,
+            height: h,
+        }
+    }
+
+    pub fn backend_name(&self) -> String {
+        match self.renderer.as_ref().map(PbrRenderer::backend) {
+            Some(BackendKind::WebGpu) => "webgpu".to_string(),
+            Some(BackendKind::WebGl2) => "webgl2".to_string(),
+            Some(BackendKind::Metal) => "metal".to_string(),
+            Some(BackendKind::Vulkan) => "vulkan".to_string(),
+            Some(BackendKind::Dx12) => "dx12".to_string(),
+            Some(BackendKind::Other) => "other".to_string(),
+            None => "headless".to_string(),
+        }
+    }
+
+    pub fn root_scene_node(&self) -> u64 {
+        self.scene.root_scene_node().to_u64()
+    }
+
+    pub fn create_child_scene_node(
+        &mut self,
+        parent_raw: u64,
+        name: String,
+    ) -> Result<u64, JsValue> {
+        let parent = NodeHandle::from_u64(parent_raw);
+        self.scene
+            .create_scene_node(parent, name)
+            .map(NodeHandle::to_u64)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn set_node_position(
+        &mut self,
+        node_raw: u64,
+        x: f32,
+        y: f32,
+        z: f32,
+    ) -> Result<(), JsValue> {
+        let handle = NodeHandle::from_u64(node_raw);
+        self.scene
+            .nodes_mut()
+            .set_position(handle, Vec3::new(x, y, z))
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn translate_node(
+        &mut self,
+        node_raw: u64,
+        dx: f32,
+        dy: f32,
+        dz: f32,
+    ) -> Result<(), JsValue> {
+        let handle = NodeHandle::from_u64(node_raw);
+        self.scene
+            .nodes_mut()
+            .translate(handle, Vec3::new(dx, dy, dz))
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn set_node_rotation_euler(
+        &mut self,
+        node_raw: u64,
+        pitch_rad: f32,
+        yaw_rad: f32,
+        roll_rad: f32,
+    ) -> Result<(), JsValue> {
+        let handle = NodeHandle::from_u64(node_raw);
+        let quat = Quat::from_euler(EulerRot::YXZ, yaw_rad, pitch_rad, roll_rad);
+        self.scene
+            .nodes_mut()
+            .set_rotation(handle, quat)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn set_node_scale(
+        &mut self,
+        node_raw: u64,
+        sx: f32,
+        sy: f32,
+        sz: f32,
+    ) -> Result<(), JsValue> {
+        let handle = NodeHandle::from_u64(node_raw);
+        self.scene
+            .nodes_mut()
+            .set_scale(handle, Vec3::new(sx, sy, sz))
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn set_camera_position(&mut self, x: f32, y: f32, z: f32) {
+        if let Some(cam) = self.scene.active_camera_mut() {
+            cam.position = Vec3::new(x, y, z);
+        }
+    }
+
+    pub fn set_camera_target(&mut self, x: f32, y: f32, z: f32) {
+        if let Some(cam) = self.scene.active_camera_mut() {
+            cam.target = Vec3::new(x, y, z);
+        }
+    }
+
+    pub fn set_clear_color(&mut self, r: f64, g: f64, b: f64, a: f64) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_clear_color(r, g, b, a);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_compositor_params(
+        &mut self,
+        shadows_enabled: bool,
+        tone_mapping_enabled: bool,
+        exposure: f32,
+        bloom_intensity: f32,
+        fxaa_enabled: bool,
+        ibl_intensity: f32,
+        environment_preset: u32,
+    ) {
+        self.compositor = CompositorConfig {
+            shadows_enabled,
+            tone_mapping_enabled,
+            exposure: exposure.clamp(0.1, 4.0),
+            bloom_intensity: bloom_intensity.clamp(0.0, 2.0),
+            fxaa_enabled,
+            ibl_intensity: ibl_intensity.clamp(0.0, 2.0),
+            environment: EnvironmentPreset::from_u32(environment_preset),
+        };
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_compositor(self.compositor);
+        }
+    }
+
+    /// Uploads raw RGBA8 pixel bytes (e.g. from browser `createImageBitmap`) and returns its texture ID.
+    pub fn upload_texture_rgba(
+        &mut self,
+        name: String,
+        width: u32,
+        height: u32,
+        rgba_bytes: &[u8],
+        srgb: bool,
+    ) -> Result<u32, JsValue> {
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width == 0 || height == 0 || rgba_bytes.len() < expected {
+            return Err(JsValue::from_str(
+                "invalid RGBA texture dimensions or byte length",
+            ));
+        }
+        let id = self.textures.len() as u32;
+        self.textures.push(TextureData {
+            name,
+            width,
+            height,
+            format: if srgb {
+                TextureFormat::Rgba8UnormSrgb
+            } else {
+                TextureFormat::Rgba8Unorm
+            },
+            bytes: rgba_bytes[..expected].to_vec(),
+        });
+        Ok(id)
+    }
+
+    /// Binds texture IDs to a PBR material (`-1` leaves a slot unbound / default).
+    pub fn bind_material_textures(
+        &mut self,
+        material_id: u32,
+        albedo_tex: i32,
+        normal_tex: i32,
+        orm_tex: i32,
+        emissive_tex: i32,
+    ) -> Result<(), JsValue> {
+        let mat = self
+            .materials
+            .get_mut(material_id as usize)
+            .ok_or_else(|| JsValue::from_str("invalid material_id"))?;
+        mat.base_color_texture = u32::try_from(albedo_tex).ok();
+        mat.normal_texture = u32::try_from(normal_tex).ok();
+        mat.metallic_roughness_texture = u32::try_from(orm_tex).ok();
+        mat.occlusion_texture = u32::try_from(orm_tex).ok();
+        mat.emissive_texture = u32::try_from(emissive_tex).ok();
+        Ok(())
+    }
+
+    /// Parses classic OGRE binary `.mesh` bytes and appends submeshes, returning count added.
+    pub fn load_ogre_binary_mesh(&mut self, bytes: &[u8]) -> Result<u32, JsValue> {
+        let parsed =
+            parse_ogre_binary_mesh(bytes).map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let count = parsed.len() as u32;
+        self.meshes.extend(parsed);
+        Ok(count)
+    }
+
+    pub fn create_entity_and_attach(
+        &mut self,
+        name: String,
+        mesh_id: u32,
+        material_id: u32,
+        node_raw: u64,
+    ) -> Result<u64, JsValue> {
+        let node = NodeHandle::from_u64(node_raw);
+        let entity = self
+            .scene
+            .create_entity(name, MeshId(mesh_id), MaterialId(material_id));
+        self.scene
+            .attach_entity_to_node(entity, node)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        Ok(entity.to_u64())
+    }
+
+    pub fn set_entity_material(
+        &mut self,
+        entity_raw: u64,
+        material_id: u32,
+    ) -> Result<(), JsValue> {
+        let handle = EntityHandle::from_u64(entity_raw);
+        self.scene
+            .set_entity_material(handle, MaterialId(material_id))
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Parses classic OGRE `.material` script and appends PBR materials (binds panel normal map by default).
+    pub fn load_ogre_material_script(&mut self, script: &str) -> Result<u32, JsValue> {
+        let mut parsed = parse_ogre_material_script(script)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        for mat in &mut parsed {
+            if mat.source_texture_uri.is_some() && mat.base_color_texture.is_none() {
+                mat.base_color_texture = Some(0);
+            }
+            if mat.normal_texture.is_none() {
+                mat.normal_texture = Some(1);
+            }
+        }
+        let count = parsed.len() as u32;
+        self.materials.extend(parsed);
+        Ok(count)
+    }
+
+    /// Parses classic OGRE `.mesh.xml` and appends submeshes, returning count added.
+    pub fn load_ogre_mesh_xml(&mut self, xml: &str) -> Result<u32, JsValue> {
+        let parsed = parse_ogre_mesh_xml(xml).map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let count = parsed.len() as u32;
+        self.meshes.extend(parsed);
+        Ok(count)
+    }
+
+    /// Parses classic OGRE DotScene (`.scene`) XML and instantiates its node hierarchy under `parent_raw`.
+    pub fn load_ogre_dotscene_xml(&mut self, parent_raw: u64, xml: &str) -> Result<u32, JsValue> {
+        let dot = parse_ogre_dotscene(xml).map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let base_parent = NodeHandle::from_u64(parent_raw);
+        let mut created_handles: Vec<NodeHandle> = Vec::with_capacity(dot.nodes.len());
+
+        for node_def in &dot.nodes {
+            let parent_handle = node_def
+                .parent
+                .and_then(|p_idx| created_handles.get(p_idx).copied())
+                .unwrap_or(base_parent);
+            let h = self
+                .scene
+                .create_scene_node(parent_handle, node_def.name.clone())
+                .map_err(|err| JsValue::from_str(&err.to_string()))?;
+            let _ = self
+                .scene
+                .nodes_mut()
+                .set_position(h, Vec3::from_array(node_def.position));
+            let _ = self
+                .scene
+                .nodes_mut()
+                .set_rotation(h, Quat::from_array(node_def.rotation));
+            let _ = self
+                .scene
+                .nodes_mut()
+                .set_scale(h, Vec3::from_array(node_def.scale));
+
+            for ent in &node_def.entities {
+                let mat_id = ent
+                    .material_name
+                    .as_deref()
+                    .and_then(|m_name| self.materials.iter().position(|m| m.name == m_name))
+                    .unwrap_or(0) as u32;
+                let e = self
+                    .scene
+                    .create_entity(ent.name.clone(), MeshId(0), MaterialId(mat_id));
+                let _ = self.scene.attach_entity_to_node(e, h);
+            }
+            created_handles.push(h);
+        }
+
+        Ok(created_handles.len() as u32)
+    }
+
+    /// Loads a `.glb` / embedded `.gltf` asset and instantiates its full node hierarchy under `parent_raw`.
+    pub fn load_gltf_bytes(&mut self, bytes: &[u8]) -> Result<u32, JsValue> {
+        let root = self.scene.root_scene_node().to_u64();
+        self.instantiate_gltf_bytes(root, bytes)
+    }
+
+    pub fn instantiate_gltf_bytes(
+        &mut self,
+        parent_raw: u64,
+        bytes: &[u8],
+    ) -> Result<u32, JsValue> {
+        let asset =
+            load_gltf_from_slice(bytes).map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let mesh_base = self.meshes.len() as u32;
+        let mat_base = self.materials.len() as u32;
+        let mesh_count = asset.meshes.len() as u32;
+
+        self.meshes.extend(asset.meshes);
+        self.materials.extend(asset.materials);
+
+        let base_parent = NodeHandle::from_u64(parent_raw);
+        let mut node_handles: Vec<NodeHandle> = Vec::with_capacity(asset.nodes.len());
+        for node_def in &asset.nodes {
+            let parent = node_def
+                .parent
+                .and_then(|p| node_handles.get(p).copied())
+                .unwrap_or(base_parent);
+            let h = self
+                .scene
+                .create_scene_node(parent, node_def.name.clone())
+                .map_err(|err| JsValue::from_str(&err.to_string()))?;
+            let _ = self
+                .scene
+                .nodes_mut()
+                .set_position(h, Vec3::from_array(node_def.translation));
+            let _ = self
+                .scene
+                .nodes_mut()
+                .set_rotation(h, Quat::from_array(node_def.rotation));
+            let _ = self
+                .scene
+                .nodes_mut()
+                .set_scale(h, Vec3::from_array(node_def.scale));
+
+            for (m_idx, mat_idx) in node_def
+                .mesh_indices
+                .iter()
+                .zip(node_def.material_indices.iter())
+            {
+                let e = self.scene.create_entity(
+                    format!("{}_Ent_{m_idx}", node_def.name),
+                    MeshId(mesh_base + *m_idx as u32),
+                    MaterialId(mat_base + *mat_idx as u32),
+                );
+                let _ = self.scene.attach_entity_to_node(e, h);
+            }
+            node_handles.push(h);
+        }
+
+        Ok(mesh_count)
+    }
+
+    /// Spawns a 3D grid of instanced cubes under `parent_raw` to demonstrate GPU Instancing batching.
+    pub fn spawn_instanced_grid(
+        &mut self,
+        parent_raw: u64,
+        side: u32,
+        spacing: f32,
+        material_id: u32,
+    ) -> Result<u32, JsValue> {
+        let parent = NodeHandle::from_u64(parent_raw);
+        let side = side.clamp(1, 25);
+        let half = (side as f32 - 1.0) * 0.5;
+        let mut spawned = 0u32;
+
+        for z in 0..side {
+            for x in 0..side {
+                let n = self
+                    .scene
+                    .create_scene_node(parent, format!("InstCube_{x}_{z}"))
+                    .map_err(|err| JsValue::from_str(&err.to_string()))?;
+                let px = (x as f32 - half) * spacing;
+                let pz = (z as f32 - half) * spacing;
+                let py = -1.35 + ((x + z) % 3) as f32 * 0.08;
+                let _ = self
+                    .scene
+                    .nodes_mut()
+                    .set_position(n, Vec3::new(px, py, pz));
+                let _ = self.scene.nodes_mut().set_scale(n, Vec3::splat(0.32));
+                let e = self.scene.create_entity(
+                    format!("InstEntity_{x}_{z}"),
+                    MeshId(0),
+                    MaterialId(material_id),
+                );
+                let _ = self.scene.attach_entity_to_node(e, n);
+                spawned += 1;
+            }
+        }
+        Ok(spawned)
+    }
+
+    pub fn material_count(&self) -> u32 {
+        self.materials.len() as u32
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+        let aspect = (self.width as f32) / (self.height as f32);
+        self.scene.update_active_camera_aspect(aspect);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.resize(self.width, self.height);
+        }
+    }
+
+    /// Runs DOD scene graph propagation, frustum culling, instance batching, and GPU submission.
+    /// Returns the number of instanced GPU draw calls submitted for this frame.
+    pub fn step_frame(&mut self) -> Result<u32, JsValue> {
+        self.scene.update_scene_graph();
+        self.render_queue
+            .extract_visible_from_scene(&mut self.scene);
+
+        if let Some(renderer) = &mut self.renderer {
+            let stats = renderer
+                .render_instanced(
+                    &self.scene,
+                    self.render_queue.instances(),
+                    self.render_queue.batches(),
+                    &self.meshes,
+                    &self.materials,
+                    &self.textures,
+                )
+                .map_err(|err| JsValue::from_str(&err.to_string()))?;
+            self.last_stats = stats;
+            Ok(stats.draw_calls)
+        } else {
+            self.last_stats = FrameRenderStats {
+                draw_calls: self.render_queue.batches().len() as u32,
+                instance_count: self.render_queue.instances().len() as u32,
+                culled_entities: self.scene.last_culling_stats().culled_entities as u32,
+            };
+            Ok(self.last_stats.draw_calls)
+        }
+    }
+
+    pub fn active_node_count(&self) -> u32 {
+        self.scene.nodes().active_node_count() as u32
+    }
+
+    pub fn scene_tree_text(&self, max_lines: u32) -> String {
+        self.scene
+            .nodes()
+            .format_tree_summary(max_lines.clamp(1, 200) as usize)
+    }
+
+    pub fn last_draw_calls(&self) -> u32 {
+        self.last_stats.draw_calls
+    }
+
+    pub fn last_instance_count(&self) -> u32 {
+        self.last_stats.instance_count
+    }
+
+    pub fn last_culled_count(&self) -> u32 {
+        self.last_stats.culled_entities
+    }
+}

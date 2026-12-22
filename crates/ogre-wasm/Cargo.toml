@@ -1,0 +1,31 @@
+[package]
+name = "ogre-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "WebAssembly bindings exposing OgreWM Rust core to @ogre-wm/sdk (supports dual WebGPU / WebGL 2 builds)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+webgl = ["ogre-render/webgl"]
+
+[dependencies]
+ogre-assets = { path = "../ogre-assets" }
+ogre-core = { path = "../ogre-core" }
+ogre-render = { path = "../ogre-render" }
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = [
+    "-Oz",
+    "--enable-bulk-memory",
+    "--enable-bulk-memory-opt",
+    "--enable-nontrapping-float-to-int",
+]

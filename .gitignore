@@ -1,0 +1,28 @@
+# Rust
+/target
+Cargo.lock
+
+# Node / TypeScript
+node_modules/
+dist/
+*.tsbuildinfo
+
+# WASM build artifacts
+packages/sdk/wasm/
+packages/sdk/wasm-webgpu/
+packages/sdk/wasm-webgl/
+pkg/
+
+# Mobile build artifacts
+apps/mobile-shell/ios/build/
+apps/mobile-shell/android/build/
+apps/mobile-shell/android/app/build/
+apps/mobile-shell/android/.gradle/
+apps/mobile-shell/android/local.properties
+apps/mobile-shell/android/jniLibs/
+*.xcframework/
+
+# OS & Editors
+.DS_Store
+.vscode/
+.idea/

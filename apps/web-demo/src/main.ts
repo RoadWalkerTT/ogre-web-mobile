@@ -1,0 +1,261 @@
+import {
+  OgreRoot,
+  OrbitCameraController,
+  type CompositorOptions,
+  type EnvironmentPresetName,
+  type WasmModuleExports,
+} from "@ogre-wm/sdk";
+
+const canvas = document.getElementById("ogre-canvas") as HTMLCanvasElement | null;
+const hudMetrics = document.getElementById("hud-metrics");
+const statusMsg = document.getElementById("status-msg");
+const sceneTreeEl = document.getElementById("scene-tree");
+
+if (!canvas) {
+  throw new Error("Missing #ogre-canvas element");
+}
+
+const syncCanvasBackingSize = () => {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
+  canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+};
+
+syncCanvasBackingSize();
+
+async function bootstrap() {
+  const urlBackend = new URLSearchParams(window.location.search).get("backend");
+  const preferredBackend: "auto" | "webgpu" | "webgl2" =
+    urlBackend === "webgpu" || urlBackend === "webgl2" ? urlBackend : "auto";
+
+  const backendEl = document.getElementById("opt-backend") as HTMLSelectElement | null;
+  if (backendEl) {
+    backendEl.value = preferredBackend;
+    backendEl.addEventListener("change", () => {
+      const next = backendEl.value;
+      const url = new URL(window.location.href);
+      if (next === "auto") {
+        url.searchParams.delete("backend");
+      } else {
+        url.searchParams.set("backend", next);
+      }
+      window.location.href = url.toString();
+    });
+  }
+
+  let root: OgreRoot;
+  let modeLabel = "WASM Dual-Bundle";
+
+  try {
+    root = await OgreRoot.create({
+      canvas: canvas!,
+      sceneName: "OgreWMPlayground",
+      preferredBackend,
+      loadWebGpuWasm: () =>
+        import("@ogre-wm/sdk/wasm-webgpu") as unknown as Promise<WasmModuleExports>,
+      loadWebGlWasm: () =>
+        import("@ogre-wm/sdk/wasm-webgl") as unknown as Promise<WasmModuleExports>,
+    });
+  } catch (err) {
+    modeLabel = `Fallback (${err instanceof Error ? err.message : String(err)})`;
+    root = new OgreRoot({
+      canvas: canvas!,
+      sceneName: "OgreWMPlayground",
+      preferredBackend,
+    });
+  }
+
+  root.setClearColor(0.012, 0.02, 0.042, 1.0);
+
+  const orbit = new OrbitCameraController(root, canvas!, {
+    yaw: 0.55,
+    pitch: 0.42,
+    distance: 6.2,
+  });
+
+  const sceneManager = root.getSceneManager();
+  const parsedCount = sceneManager.loadOgreMaterialScript(`
+    material Demo/AnodizedCobalt {
+      technique {
+        pass {
+          diffuse 0.22 0.56 0.94 1.0
+          specular 1.0 1.0 1.0 96.0
+          texture_unit {
+            texture checker_albedo.png
+          }
+        }
+      }
+    }
+    material Demo/WarmCopper {
+      technique {
+        pass {
+          diffuse 0.92 0.48 0.24 1.0
+          specular 1.0 0.8 0.6 64.0
+        }
+      }
+    }
+    material Demo/FloorSlate {
+      technique {
+        pass {
+          diffuse 0.24 0.28 0.36 1.0
+          specular 0.4 0.4 0.4 24.0
+        }
+      }
+    }
+  `);
+
+  const rootNode = sceneManager.getRootSceneNode();
+
+  // Floor plane to receive directional shadows
+  const floorNode = rootNode
+    .createChildSceneNode("ShadowReceiverFloor")
+    .setPosition(0, -1.65, 0)
+    .setScale(14, 0.2, 14);
+  floorNode.attachNewEntity("FloorEntity", 0, parsedCount >= 3 ? 3 : 0);
+
+  // Rotating hero hierarchy
+  const pivotNode = rootNode.createChildSceneNode("PivotNode").setPosition(0, 0.1, 0);
+  const heroCube = pivotNode
+    .createChildSceneNode("HeroCubeNode")
+    .setPosition(0, 0.2, 0)
+    .setScale(1.4, 1.4, 1.4);
+  const heroEntity = heroCube.attachNewEntity("HeroCube", 0, parsedCount >= 1 ? 1 : 0);
+
+  const satelliteCube = pivotNode
+    .createChildSceneNode("SatelliteCubeNode")
+    .setPosition(2.15, 0.45, 0)
+    .setScale(0.55, 0.55, 0.55);
+  satelliteCube.attachNewEntity("SatelliteCube", 0, parsedCount >= 2 ? 2 : 0);
+
+  const updateInspectorTree = () => {
+    if (sceneTreeEl) {
+      sceneTreeEl.textContent = sceneManager.getSceneTreeText(28);
+    }
+  };
+  updateInspectorTree();
+
+  // Wire Compositor controls
+  const shadowsEl = document.getElementById("opt-shadows") as HTMLInputElement | null;
+  const tonemapEl = document.getElementById("opt-tonemap") as HTMLInputElement | null;
+  const fxaaEl = document.getElementById("opt-fxaa") as HTMLInputElement | null;
+  const exposureEl = document.getElementById("opt-exposure") as HTMLInputElement | null;
+  const bloomEl = document.getElementById("opt-bloom") as HTMLInputElement | null;
+  const envEl = document.getElementById("opt-env") as HTMLSelectElement | null;
+
+  const syncCompositor = () => {
+    const env = (envEl?.value ?? "studio") as EnvironmentPresetName;
+    const opts: CompositorOptions = {
+      shadowsEnabled: shadowsEl?.checked ?? true,
+      toneMappingEnabled: tonemapEl?.checked ?? true,
+      exposure: Number(exposureEl?.value ?? 1.15),
+      bloomIntensity: Number(bloomEl?.value ?? 0.22),
+      fxaaEnabled: fxaaEl?.checked ?? true,
+      iblIntensity: 0.35,
+      environment: env,
+    };
+    root.setCompositor(opts);
+  };
+  [shadowsEl, tonemapEl, fxaaEl, exposureEl, bloomEl, envEl].forEach((el) =>
+    el?.addEventListener("input", syncCompositor)
+  );
+  syncCompositor();
+
+  // Instancing stress test buttons
+  document.getElementById("btn-grid-100")?.addEventListener("click", () => {
+    const spawned = sceneManager.spawnInstancedGrid(10, 0.72, 2);
+    updateInspectorTree();
+    if (statusMsg) statusMsg.textContent = `Spawned ${spawned} instanced cubes (batched).`;
+  });
+
+  document.getElementById("btn-grid-400")?.addEventListener("click", () => {
+    const spawned = sceneManager.spawnInstancedGrid(20, 0.52, 1);
+    updateInspectorTree();
+    if (statusMsg) statusMsg.textContent = `Spawned ${spawned} instanced cubes (batched).`;
+  });
+
+  document.getElementById("btn-dotscene")?.addEventListener("click", () => {
+    const count = sceneManager.loadOgreDotSceneXml(`
+      <scene formatVersion="1.0">
+        <nodes>
+          <node name="DotSceneTower">
+            <position x="-2.4" y="-0.6" z="-1.2" />
+            <scale x="0.8" y="1.8" z="0.8" />
+            <entity name="TowerBase" meshFile="cube.mesh" materialName="Demo/WarmCopper" />
+            <node name="DotSceneCrown">
+              <position x="0" y="0.62" z="0" />
+              <scale x="1.25" y="0.35" z="1.25" />
+              <entity name="TowerCrown" meshFile="cube.mesh" materialName="Demo/AnodizedCobalt" />
+            </node>
+          </node>
+        </nodes>
+      </scene>
+    `);
+    updateInspectorTree();
+    if (statusMsg) statusMsg.textContent = `Loaded OGRE DotScene (${count} nodes).`;
+  });
+
+  document.getElementById("btn-reset-cam")?.addEventListener("click", () => {
+    orbit.reset(0.55, 0.42, 6.2);
+  });
+
+  // Live OGRE .material editor
+  const matEditor = document.getElementById("ogre-mat-editor") as HTMLTextAreaElement | null;
+  document.getElementById("btn-apply-mat")?.addEventListener("click", () => {
+    if (!matEditor) return;
+    try {
+      const added = sceneManager.loadOgreMaterialScript(matEditor.value);
+      if (added > 0) {
+        const latestId = sceneManager.getMaterialCount() - 1;
+        sceneManager.setEntityMaterial(heroEntity.handle, latestId);
+        if (statusMsg) statusMsg.textContent = `Applied OGRE .material (ID #${latestId}).`;
+      }
+    } catch (e) {
+      if (statusMsg) statusMsg.textContent = `Parse error: ${String(e)}`;
+    }
+  });
+
+  // glTF / GLB file picker
+  const glbInput = document.getElementById("file-glb") as HTMLInputElement | null;
+  glbInput?.addEventListener("change", async () => {
+    const file = glbInput.files?.[0];
+    if (!file) return;
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const meshCount = sceneManager.loadGltf(bytes);
+      updateInspectorTree();
+      if (statusMsg) statusMsg.textContent = `Loaded ${file.name} (${meshCount} meshes).`;
+    } catch (e) {
+      if (statusMsg) statusMsg.textContent = `glTF load error: ${String(e)}`;
+    }
+  });
+
+  window.addEventListener("resize", () => {
+    syncCanvasBackingSize();
+    root.resize(canvas!.width, canvas!.height);
+  });
+
+  let elapsed = 0;
+  let smoothedFps = 60;
+  root.startRenderingLoop((stats, dt) => {
+    elapsed += dt;
+    pivotNode.setRotationEuler(0.18, elapsed * 0.65, 0);
+    satelliteCube.setRotationEuler(elapsed * 1.4, elapsed * 1.1, 0);
+
+    if (hudMetrics) {
+      const instantFps = dt > 0.0001 ? 1 / dt : 60;
+      smoothedFps = smoothedFps * 0.9 + instantFps * 0.1;
+      hudMetrics.textContent = [
+        `Mode:       ${modeLabel}`,
+        `Backend:    ${stats.backend}`,
+        `FPS:        ${Math.round(smoothedFps)}`,
+        `Draw Calls: ${stats.queuedDrawCalls} (instanced)`,
+        `Instances:  ${stats.instanceCount}`,
+        `Culled:     ${stats.culledEntities}`,
+        `Nodes:      ${stats.activeNodes}`,
+        `Frame:      ${stats.frameIndex}`,
+      ].join("\n");
+    }
+  });
+}
+
+void bootstrap();

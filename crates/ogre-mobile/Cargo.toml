@@ -1,0 +1,25 @@
+[package]
+name = "ogre-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "C-ABI and Android JNI native bridge for iOS (Metal) and Android (Vulkan / GLES)"
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+ogre-assets = { path = "../ogre-assets" }
+ogre-core = { path = "../ogre-core" }
+ogre-render = { path = "../ogre-render" }
+
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+pollster.workspace = true
+raw-window-handle.workspace = true
+wgpu.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+ndk-sys.workspace = true

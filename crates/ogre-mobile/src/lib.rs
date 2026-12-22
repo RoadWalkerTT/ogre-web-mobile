@@ -1,0 +1,765 @@
+#[cfg(target_os = "android")]
+mod android_jni;
+
+use ogre_assets::{
+    load_gltf_from_slice, parse_ogre_material_script, MeshData, PbrMaterial, TextureData,
+};
+use ogre_core::{EulerRot, Light, MaterialId, MeshId, NodeHandle, Quat, SceneManager, Vec3};
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use ogre_render::{BackendPreference, RenderConfig};
+use ogre_render::{CompositorConfig, FrameRenderStats, PbrRenderer, RenderQueue};
+use std::ffi::{c_char, c_void, CStr};
+
+/// Strict surface lifecycle state machine preventing Metal background commits and
+/// Android ANativeWindow use-after-destroy crashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SurfaceLifecycleState {
+    Detached = 0,
+    Attached = 1,
+    Paused = 2,
+}
+
+/// Opaque engine handle owned by iOS (Swift) or Android (Kotlin / JNI).
+pub struct MobileEngineHandle {
+    scene: SceneManager,
+    meshes: Vec<MeshData>,
+    materials: Vec<PbrMaterial>,
+    textures: Vec<TextureData>,
+    queue: RenderQueue,
+    renderer: Option<PbrRenderer>,
+    lifecycle: SurfaceLifecycleState,
+    compositor: CompositorConfig,
+    last_stats: FrameRenderStats,
+    dpr_cap: f32,
+    orbit_yaw: f32,
+    orbit_pitch: f32,
+    orbit_distance: f32,
+    demo_pivot: Option<NodeHandle>,
+    demo_satellite: Option<NodeHandle>,
+    frame_counter: u64,
+    width: u32,
+    height: u32,
+    #[cfg(target_os = "android")]
+    android_window: *mut c_void,
+}
+
+impl MobileEngineHandle {
+    fn new(width: u32, height: u32) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        let mut scene = SceneManager::new("MobileScene");
+        scene.create_camera("MobileCamera", (w as f32) / (h as f32));
+        scene.create_light(Light::directional(
+            "MobileSun",
+            Vec3::new(-0.5, -1.0, -0.4),
+            Vec3::new(1.0, 0.96, 0.9),
+            2.2,
+        ));
+
+        let root = scene.root_scene_node();
+        if let Ok(floor) = scene.create_scene_node(root, "ShadowFloor") {
+            let _ = scene
+                .nodes_mut()
+                .set_position(floor, Vec3::new(0.0, -1.5, 0.0));
+            let _ = scene
+                .nodes_mut()
+                .set_scale(floor, Vec3::new(10.0, 0.2, 10.0));
+            let e = scene.create_entity("FloorEntity", MeshId(0), MaterialId(2));
+            let _ = scene.attach_entity_to_node(e, floor);
+        }
+
+        let demo_pivot = scene.create_scene_node(root, "DemoPivotNode").ok();
+        let mut demo_satellite = None;
+        if let Some(pivot) = demo_pivot {
+            if let Ok(hero) = scene.create_scene_node(pivot, "HeroCubeNode") {
+                let _ = scene
+                    .nodes_mut()
+                    .set_position(hero, Vec3::new(0.0, 0.2, 0.0));
+                let _ = scene.nodes_mut().set_scale(hero, Vec3::splat(1.35));
+                let entity = scene.create_entity("HeroCube", MeshId(0), MaterialId(0));
+                let _ = scene.attach_entity_to_node(entity, hero);
+            }
+            if let Ok(sat) = scene.create_scene_node(pivot, "SatelliteCubeNode") {
+                let _ = scene
+                    .nodes_mut()
+                    .set_position(sat, Vec3::new(1.85, 0.45, 0.0));
+                let _ = scene.nodes_mut().set_scale(sat, Vec3::splat(0.55));
+                let entity = scene.create_entity("SatelliteCube", MeshId(0), MaterialId(1));
+                let _ = scene.attach_entity_to_node(entity, sat);
+                demo_satellite = Some(sat);
+            }
+        }
+
+        let meshes = vec![MeshData::unit_cube("MobileUnitCube")];
+        let textures = vec![
+            TextureData::procedural_checkerboard(
+                "MobileChecker",
+                128,
+                8,
+                [235, 240, 248, 255],
+                [160, 178, 205, 255],
+            ),
+            TextureData::procedural_panel_normal("MobilePanelNormal", 128),
+        ];
+        let cobalt_mat = PbrMaterial {
+            name: "MobileCobalt".to_string(),
+            base_color: [0.22, 0.56, 0.94, 1.0],
+            metallic: 0.28,
+            roughness: 0.28,
+            base_color_texture: Some(0),
+            normal_texture: Some(1),
+            ..PbrMaterial::default()
+        };
+        let copper_mat = PbrMaterial {
+            name: "MobileCopper".to_string(),
+            base_color: [0.92, 0.48, 0.24, 1.0],
+            metallic: 0.55,
+            roughness: 0.25,
+            normal_texture: Some(1),
+            ..PbrMaterial::default()
+        };
+        let floor_mat = PbrMaterial {
+            name: "MobileSlateFloor".to_string(),
+            base_color: [0.24, 0.28, 0.36, 1.0],
+            metallic: 0.05,
+            roughness: 0.72,
+            ..PbrMaterial::default()
+        };
+        let materials = vec![cobalt_mat, copper_mat, floor_mat];
+
+        let mut engine = Self {
+            scene,
+            meshes,
+            materials,
+            textures,
+            queue: RenderQueue::new(),
+            renderer: None,
+            lifecycle: SurfaceLifecycleState::Detached,
+            compositor: CompositorConfig::default(),
+            last_stats: FrameRenderStats::default(),
+            dpr_cap: 2.0,
+            orbit_yaw: 0.55,
+            orbit_pitch: 0.42,
+            orbit_distance: 6.0,
+            demo_pivot,
+            demo_satellite,
+            frame_counter: 0,
+            width: w,
+            height: h,
+            #[cfg(target_os = "android")]
+            android_window: std::ptr::null_mut(),
+        };
+        engine.apply_orbit_camera();
+        engine
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) unsafe fn replace_android_window(&mut self, window_ptr: *mut c_void) {
+        // SAFETY: Releases any prior retained ANativeWindow* before replacing.
+        unsafe {
+            self.clear_android_window();
+        }
+        self.android_window = window_ptr;
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) unsafe fn clear_android_window(&mut self) {
+        if !self.android_window.is_null() {
+            let ptr = self.android_window;
+            self.android_window = std::ptr::null_mut();
+            // SAFETY: Releases the ANativeWindow* acquired via `ANativeWindow_fromSurface`.
+            unsafe {
+                android_jni::release_android_window(ptr);
+            }
+        }
+    }
+
+    fn apply_orbit_camera(&mut self) {
+        let pitch = self.orbit_pitch.clamp(-1.45, 1.45);
+        let dist = self.orbit_distance.clamp(1.2, 50.0);
+        let x = dist * pitch.cos() * self.orbit_yaw.sin();
+        let y = dist * pitch.sin();
+        let z = dist * pitch.cos() * self.orbit_yaw.cos();
+        if let Some(cam) = self.scene.active_camera_mut() {
+            cam.position = Vec3::new(x, y, z);
+            cam.target = Vec3::ZERO;
+        }
+    }
+
+    fn effective_dimensions(&self, logical_w: u32, logical_h: u32, dpr: f32) -> (u32, u32) {
+        let clamped_dpr = dpr.clamp(1.0, self.dpr_cap);
+        let pw = ((logical_w.max(1) as f32) * clamped_dpr).round() as u32;
+        let ph = ((logical_h.max(1) as f32) * clamped_dpr).round() as u32;
+        (pw.max(1), ph.max(1))
+    }
+
+    /// Initializes a native `wgpu::Surface` from a raw platform window handle on iOS or Android.
+    ///
+    /// On Android, an `ANativeWindow` can only be connected to one graphics API at a time
+    /// (`VK_ERROR_NATIVE_WINDOW_IN_USE_KHR` occurs if Vulkan and EGL initialize simultaneously).
+    /// We therefore probe single-backend instances sequentially: Vulkan first, then GLES fallback.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    unsafe fn attach_native_wgpu_surface(
+        &mut self,
+        native_handle: *mut c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+        use std::ptr::NonNull;
+
+        let non_null =
+            NonNull::new(native_handle).ok_or_else(|| "null native handle".to_string())?;
+
+        #[cfg(target_os = "ios")]
+        let (raw_window_handle, raw_display_handle, preferences) = {
+            let handle = raw_window_handle::UiKitWindowHandle::new(non_null);
+            (
+                RawWindowHandle::UiKit(handle),
+                RawDisplayHandle::UiKit(raw_window_handle::UiKitDisplayHandle::new()),
+                vec![BackendPreference::MetalOnly],
+            )
+        };
+
+        #[cfg(target_os = "android")]
+        let (raw_window_handle, raw_display_handle, preferences) = {
+            let handle = raw_window_handle::AndroidNdkWindowHandle::new(non_null);
+            (
+                RawWindowHandle::AndroidNdk(handle),
+                RawDisplayHandle::Android(raw_window_handle::AndroidDisplayHandle::new()),
+                vec![
+                    BackendPreference::VulkanOnly,
+                    BackendPreference::WebGl2Fallback,
+                ],
+            )
+        };
+
+        let mut last_error = String::from("no compatible graphics backend initialized");
+
+        for preference in preferences {
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let config = RenderConfig {
+                    width: width.max(1),
+                    height: height.max(1),
+                    preference,
+                    ..RenderConfig::default()
+                };
+
+                let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                    backends: preference.to_wgpu_backends(),
+                    ..Default::default()
+                });
+
+                // SAFETY: Caller guarantees `native_handle` points to a live UIView (iOS) or
+                // ANativeWindow (Android) that remains valid until `ogre_mobile_detach_surface`.
+                let surface = unsafe {
+                    instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                        raw_display_handle,
+                        raw_window_handle,
+                    })
+                }
+                .map_err(|err| err.to_string())?;
+
+                pollster::block_on(PbrRenderer::from_surface(instance, surface, &config))
+                    .map_err(|err| err.to_string())
+            }));
+
+            match attempt {
+                Ok(Ok(mut renderer)) => {
+                    #[cfg(target_os = "android")]
+                    android_jni::android_log(
+                        4,
+                        &format!(
+                            "PbrRenderer initialized on backend: {:?} ({width}x{height})",
+                            renderer.backend()
+                        ),
+                    );
+                    renderer.set_compositor(self.compositor);
+                    self.renderer = Some(renderer);
+                    return Ok(());
+                }
+                Ok(Err(err)) => {
+                    #[cfg(target_os = "android")]
+                    android_jni::android_log(
+                        4,
+                        &format!("Backend {:?} unavailable ({err}), trying next", preference),
+                    );
+                    last_error = err;
+                }
+                Err(_) => {
+                    #[cfg(target_os = "android")]
+                    android_jni::android_log(
+                        4,
+                        &format!("Backend {:?} panicked during init, trying next", preference),
+                    );
+                    last_error = format!("backend {:?} panicked during initialization", preference);
+                }
+            }
+        }
+
+        Err(last_error)
+    }
+
+    pub fn render_step(&mut self) -> u32 {
+        if self.lifecycle != SurfaceLifecycleState::Attached {
+            return 0;
+        }
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        let t = (self.frame_counter as f32) * 0.016;
+        if let Some(pivot) = self.demo_pivot {
+            let _ = self
+                .scene
+                .nodes_mut()
+                .set_rotation(pivot, Quat::from_euler(EulerRot::YXZ, t * 0.7, 0.2, 0.0));
+        }
+        if let Some(sat) = self.demo_satellite {
+            let _ = self
+                .scene
+                .nodes_mut()
+                .set_rotation(sat, Quat::from_euler(EulerRot::YXZ, t * 1.4, t * 1.1, 0.0));
+        }
+        self.scene.update_scene_graph();
+        self.queue.extract_visible_from_scene(&mut self.scene);
+
+        if let Some(renderer) = &mut self.renderer {
+            if let Ok(stats) = renderer.render_instanced(
+                &self.scene,
+                self.queue.instances(),
+                self.queue.batches(),
+                &self.meshes,
+                &self.materials,
+                &self.textures,
+            ) {
+                self.last_stats = stats;
+                return stats.draw_calls;
+            }
+            return 0;
+        }
+
+        self.last_stats = FrameRenderStats {
+            draw_calls: self.queue.batches().len() as u32,
+            instance_count: self.queue.instances().len() as u32,
+            culled_entities: self.scene.last_culling_stats().culled_entities as u32,
+        };
+        self.last_stats.draw_calls
+    }
+}
+
+/// Allocates a new mobile engine instance and returns an opaque pointer.
+#[no_mangle]
+pub extern "C" fn ogre_mobile_create(width: u32, height: u32) -> *mut MobileEngineHandle {
+    Box::into_raw(Box::new(MobileEngineHandle::new(width, height)))
+}
+
+/// Attaches a platform native surface (`UIView*` hosting `CAMetalLayer` on iOS or `ANativeWindow*` on Android).
+///
+/// # Safety
+/// - `engine` must be a valid non-null pointer created by [`ogre_mobile_create`].
+/// - `native_surface` must remain valid until [`ogre_mobile_detach_surface`] or [`ogre_mobile_destroy`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_attach_surface(
+    engine: *mut MobileEngineHandle,
+    native_surface: *mut c_void,
+    width: u32,
+    height: u32,
+) -> i32 {
+    if engine.is_null() || native_surface.is_null() {
+        return -1;
+    }
+    // SAFETY: Caller guarantees `engine` is a valid live pointer from `ogre_mobile_create`.
+    let handle = unsafe { &mut *engine };
+    let w = width.max(1);
+    let h = height.max(1);
+    handle.width = w;
+    handle.height = h;
+    handle
+        .scene
+        .update_active_camera_aspect((w as f32) / (h as f32));
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let attach_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Forwarded from FFI contract above.
+            unsafe { handle.attach_native_wgpu_surface(native_surface, w, h) }
+        }));
+        match attach_res {
+            Ok(Ok(())) => {}
+            Ok(Err(_msg)) => {
+                #[cfg(target_os = "android")]
+                android_jni::android_log(6, &format!("attach_native_wgpu_surface error: {_msg}"));
+                handle.lifecycle = SurfaceLifecycleState::Detached;
+                return -2;
+            }
+            Err(_) => {
+                #[cfg(target_os = "android")]
+                android_jni::android_log(6, "attach_native_wgpu_surface panicked inside Rust");
+                handle.lifecycle = SurfaceLifecycleState::Detached;
+                return -3;
+            }
+        }
+    }
+
+    handle.lifecycle = SurfaceLifecycleState::Attached;
+    0
+}
+
+/// Transitions the engine into `Paused` state (blocks all GPU submissions during backgrounding).
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_pause(engine: *mut MobileEngineHandle) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    if handle.lifecycle == SurfaceLifecycleState::Attached {
+        handle.lifecycle = SurfaceLifecycleState::Paused;
+    }
+}
+
+/// Resumes rendering after [`ogre_mobile_pause`] when the surface is still attached.
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_resume(engine: *mut MobileEngineHandle) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    if handle.lifecycle == SurfaceLifecycleState::Paused {
+        handle.lifecycle = SurfaceLifecycleState::Attached;
+    }
+}
+
+/// Detaches and drops the native GPU surface (required on Android `surfaceDestroyed`).
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_detach_surface(engine: *mut MobileEngineHandle) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    handle.renderer = None;
+    handle.lifecycle = SurfaceLifecycleState::Detached;
+}
+
+/// Queries the current [`SurfaceLifecycleState`] (`0 = Detached`, `1 = Attached`, `2 = Paused`).
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_lifecycle_state(engine: *const MobileEngineHandle) -> u32 {
+    if engine.is_null() {
+        return SurfaceLifecycleState::Detached as u32;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &*engine };
+    handle.lifecycle as u32
+}
+
+/// Updates logical viewport dimensions with DPR capping for thermal/battery protection.
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_resize(
+    engine: *mut MobileEngineHandle,
+    logical_width: u32,
+    logical_height: u32,
+    dpr: f32,
+) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    let (w, h) = handle.effective_dimensions(logical_width, logical_height, dpr);
+    handle.width = w;
+    handle.height = h;
+    handle
+        .scene
+        .update_active_camera_aspect((w as f32) / (h as f32));
+    if let Some(renderer) = &mut handle.renderer {
+        renderer.resize(w, h);
+    }
+}
+
+/// Sets the maximum DPR cap (default `2.0`) to prevent mobile GPU thermal throttling.
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_set_dpr_cap(engine: *mut MobileEngineHandle, dpr_cap: f32) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    handle.dpr_cap = dpr_cap.clamp(1.0, 3.0);
+}
+
+/// Applies touch gesture orbit deltas (`delta_yaw`, `delta_pitch`, `zoom_scale`).
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_orbit_camera(
+    engine: *mut MobileEngineHandle,
+    delta_yaw: f32,
+    delta_pitch: f32,
+    zoom_delta: f32,
+) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    handle.orbit_yaw += delta_yaw;
+    handle.orbit_pitch = (handle.orbit_pitch + delta_pitch).clamp(-1.45, 1.45);
+    handle.orbit_distance = (handle.orbit_distance + zoom_delta).clamp(1.2, 50.0);
+    handle.apply_orbit_camera();
+}
+
+/// Creates a child scene node and returns its 64-bit generational handle (`0` on error).
+///
+/// # Safety
+/// - `engine` must be a valid pointer from [`ogre_mobile_create`].
+/// - `name_utf8` must be a valid null-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_create_node(
+    engine: *mut MobileEngineHandle,
+    parent_raw: u64,
+    name_utf8: *const c_char,
+) -> u64 {
+    if engine.is_null() || name_utf8.is_null() {
+        return 0;
+    }
+    // SAFETY: Validated pointers per FFI contract.
+    let handle = unsafe { &mut *engine };
+    let Ok(name) = unsafe { CStr::from_ptr(name_utf8) }.to_str() else {
+        return 0;
+    };
+    let parent = NodeHandle::from_u64(parent_raw);
+    handle
+        .scene
+        .create_scene_node(parent, name)
+        .map(NodeHandle::to_u64)
+        .unwrap_or(0)
+}
+
+/// Sets rotation of a scene node using Euler angles (radians).
+///
+/// # Safety
+/// - `engine` must be a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_set_node_rotation(
+    engine: *mut MobileEngineHandle,
+    node_raw: u64,
+    pitch_rad: f32,
+    yaw_rad: f32,
+    roll_rad: f32,
+) -> i32 {
+    if engine.is_null() {
+        return -1;
+    }
+    // SAFETY: Validated non-null pointer.
+    let handle = unsafe { &mut *engine };
+    let quat = Quat::from_euler(EulerRot::YXZ, yaw_rad, pitch_rad, roll_rad);
+    if handle
+        .scene
+        .nodes_mut()
+        .set_rotation(NodeHandle::from_u64(node_raw), quat)
+        .is_ok()
+    {
+        0
+    } else {
+        -1
+    }
+}
+
+/// Parses an OGRE `.material` UTF-8 script and appends its PBR materials.
+///
+/// # Safety
+/// - `engine` must be a valid pointer and `script_utf8` a valid null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_load_ogre_material(
+    engine: *mut MobileEngineHandle,
+    script_utf8: *const c_char,
+) -> i32 {
+    if engine.is_null() || script_utf8.is_null() {
+        return -1;
+    }
+    // SAFETY: Validated pointers per FFI contract.
+    let handle = unsafe { &mut *engine };
+    let Ok(script) = unsafe { CStr::from_ptr(script_utf8) }.to_str() else {
+        return -1;
+    };
+    match parse_ogre_material_script(script) {
+        Ok(mats) => {
+            let count = mats.len() as i32;
+            handle.materials.extend(mats);
+            count
+        }
+        Err(_) => -2,
+    }
+}
+
+/// Decodes a binary `.glb` buffer and adds its meshes/materials into the mobile scene.
+///
+/// # Safety
+/// - `engine` must be valid, and `data` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_load_gltf(
+    engine: *mut MobileEngineHandle,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    if engine.is_null() || data.is_null() || len == 0 {
+        return -1;
+    }
+    // SAFETY: Caller guarantees `data` is valid for `len` bytes.
+    let handle = unsafe { &mut *engine };
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    match load_gltf_from_slice(bytes) {
+        Ok(asset) => {
+            let count = asset.meshes.len() as i32;
+            handle.meshes.extend(asset.meshes);
+            handle.materials.extend(asset.materials);
+            count
+        }
+        Err(_) => -2,
+    }
+}
+
+/// Updates Compositor post-processing parameters at runtime.
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_set_compositor(
+    engine: *mut MobileEngineHandle,
+    shadows_enabled: bool,
+    tone_mapping_enabled: bool,
+    exposure: f32,
+    bloom_intensity: f32,
+    fxaa_enabled: bool,
+) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    handle.compositor = CompositorConfig {
+        shadows_enabled,
+        tone_mapping_enabled,
+        exposure: exposure.clamp(0.1, 4.0),
+        bloom_intensity: bloom_intensity.clamp(0.0, 2.0),
+        fxaa_enabled,
+        ibl_intensity: handle.compositor.ibl_intensity,
+        environment: handle.compositor.environment,
+    };
+    if let Some(renderer) = &mut handle.renderer {
+        renderer.set_compositor(handle.compositor);
+    }
+}
+
+/// Advances scene graph transforms and submits a frame only when `Attached`.
+///
+/// # Safety
+/// - `engine` must be a valid non-null pointer created by [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_render_frame(engine: *mut MobileEngineHandle) -> u32 {
+    if engine.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees exclusive mutable access during the render callback.
+    let handle = unsafe { &mut *engine };
+    handle.render_step()
+}
+
+/// Releases the engine handle allocated by [`ogre_mobile_create`].
+///
+/// # Safety
+/// - `engine` must be null or a pointer previously returned by [`ogre_mobile_create`].
+/// - Must not be called more than once for the same pointer.
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_destroy(engine: *mut MobileEngineHandle) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: Reclaims ownership of the Box created via `Box::into_raw`.
+    unsafe {
+        drop(Box::from_raw(engine));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_fsm_handles_repeated_background_rotate_detach_cycles() {
+        let engine = ogre_mobile_create(1080, 1920);
+        assert!(!engine.is_null());
+
+        let mut dummy_surface: usize = 0xDEAD_BEEF;
+        let surface_ptr = (&mut dummy_surface as *mut usize).cast::<c_void>();
+
+        // SAFETY: Test owns `engine` and `dummy_surface` exclusively on this thread.
+        unsafe {
+            // Detached blocks rendering.
+            assert_eq!(
+                ogre_mobile_lifecycle_state(engine),
+                SurfaceLifecycleState::Detached as u32
+            );
+            assert_eq!(ogre_mobile_render_frame(engine), 0);
+
+            for cycle in 0..15 {
+                assert_eq!(
+                    ogre_mobile_attach_surface(engine, surface_ptr, 1080, 1920),
+                    0
+                );
+                assert_eq!(
+                    ogre_mobile_lifecycle_state(engine),
+                    SurfaceLifecycleState::Attached as u32
+                );
+                assert!(ogre_mobile_render_frame(engine) >= 2);
+
+                // Rotate viewport & apply touch orbit gesture.
+                ogre_mobile_resize(engine, 1920, 1080, 3.0);
+                ogre_mobile_orbit_camera(engine, 0.1 * (cycle as f32), 0.05, -0.1);
+                assert!(ogre_mobile_render_frame(engine) >= 2);
+
+                // Background pause blocks GPU submission.
+                ogre_mobile_pause(engine);
+                assert_eq!(
+                    ogre_mobile_lifecycle_state(engine),
+                    SurfaceLifecycleState::Paused as u32
+                );
+                assert_eq!(ogre_mobile_render_frame(engine), 0);
+
+                // Resume restores rendering.
+                ogre_mobile_resume(engine);
+                assert!(ogre_mobile_render_frame(engine) >= 2);
+
+                // Surface destroyed (Android surfaceDestroyed).
+                ogre_mobile_detach_surface(engine);
+                assert_eq!(
+                    ogre_mobile_lifecycle_state(engine),
+                    SurfaceLifecycleState::Detached as u32
+                );
+                assert_eq!(ogre_mobile_render_frame(engine), 0);
+            }
+
+            ogre_mobile_destroy(engine);
+        }
+    }
+}
