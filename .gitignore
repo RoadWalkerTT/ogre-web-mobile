@@ -22,6 +22,10 @@ apps/mobile-shell/android/.gradle/
 apps/mobile-shell/android/local.properties
 apps/mobile-shell/android/jniLibs/
 *.xcframework/
+*.xcframework.zip
+*.xcframework.zip.sha256
+.build/
+.swiftpm/
 
 # OS & Editors
 .DS_Store
