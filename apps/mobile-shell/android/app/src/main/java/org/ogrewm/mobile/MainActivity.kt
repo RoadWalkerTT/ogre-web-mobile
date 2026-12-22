@@ -51,7 +51,7 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
         }
 
         val title = TextView(this).apply {
-            text = "OgreWM Android Vulkan v1.0.1"
+            text = "OgreWM Android Vulkan v1.0.2"
             setTextColor(Color.WHITE)
             textSize = 15f
             setTypeface(null, Typeface.BOLD)

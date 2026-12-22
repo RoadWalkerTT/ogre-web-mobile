@@ -1,6 +1,6 @@
 {
   "name": "@ogre-wm/web-demo",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@ogre-wm/sdk": "1.0.1"
+    "@ogre-wm/sdk": "1.0.2"
   },
   "devDependencies": {
     "vite": "^6.2.0"

@@ -15,7 +15,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "OgreMobileFFI",
-            path: "apps/mobile-shell/ios/build/OgreMobile.xcframework"
+            url: "https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.2/OgreMobile.xcframework.zip",
+            checksum: "d1207fb70bdb3f7e91bf445d2ea445156617e94952ee079c81e5bb06b66c6b92"
         ),
         .target(
             name: "OgreMobile",

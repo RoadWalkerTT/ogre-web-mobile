@@ -62,12 +62,17 @@ for rel in ("package.json", "packages/sdk/package.json", "apps/web-demo/package.
         data["dependencies"]["@ogre-wm/sdk"] = version
     p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
-# 3. Android app/build.gradle.kts
+# 3. Android app/build.gradle.kts & ogre-sdk/build.gradle.kts
 gradle_path = root / "apps/mobile-shell/android/app/build.gradle.kts"
 gradle_text = gradle_path.read_text(encoding="utf-8")
 gradle_text = re.sub(r'versionCode = \d+', f'versionCode = {version_code}', gradle_text, count=1)
 gradle_text = re.sub(r'versionName = "[^"]+"', f'versionName = "{version}"', gradle_text, count=1)
 gradle_path.write_text(gradle_text, encoding="utf-8")
+
+sdk_gradle_path = root / "apps/mobile-shell/android/ogre-sdk/build.gradle.kts"
+sdk_gradle_text = sdk_gradle_path.read_text(encoding="utf-8")
+sdk_gradle_text = re.sub(r'(artifactId = "ogre-sdk"\n\s*version = ")([^"]+)(")', rf'\g<1>{version}\g<3>', sdk_gradle_text, count=1)
+sdk_gradle_path.write_text(sdk_gradle_text, encoding="utf-8")
 
 print(f"Synchronized OgreWM workspace version to {version} (Android versionCode={version_code}).")
 PY

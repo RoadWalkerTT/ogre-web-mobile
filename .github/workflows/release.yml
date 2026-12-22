@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   publish-web:
@@ -47,6 +48,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - name: Verify crate packaging dry-run
+        run: |
+          cargo publish -p ogre-core --dry-run
+          cargo publish -p ogre-assets --dry-run
       - name: Publish crates in dependency order
         if: env.CARGO_REGISTRY_TOKEN != ''
         env:
@@ -67,14 +72,17 @@ jobs:
         with:
           targets: aarch64-apple-ios, aarch64-apple-ios-sim
       - run: ./scripts/build-ios.sh
-      - run: zip -r OgreMobile.xcframework.zip apps/mobile-shell/ios/build/OgreMobile.xcframework
+      - name: Package root-aligned SwiftPM OgreMobile.xcframework.zip
+        run: ./scripts/package-ios-xcframework.sh "${GITHUB_WORKSPACE}/OgreMobile.xcframework.zip"
       - uses: actions/upload-artifact@v7
         with:
           name: OgreMobile-iOS-XCFramework
-          path: OgreMobile.xcframework.zip
+          path: |
+            OgreMobile.xcframework.zip
+            OgreMobile.xcframework.zip.sha256
 
   package-android:
-    name: Package Android Multi-ABI .so & .aar Artifacts
+    name: Package Android Multi-ABI .so, .aar & Maven Artifact
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -88,7 +96,13 @@ jobs:
       - env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: ./scripts/build-android.sh
-      - run: (cd apps/mobile-shell/android && ./gradlew :ogre-sdk:assembleRelease --no-daemon)
+      - name: Assemble AAR & verify Maven Local publication
+        run: (cd apps/mobile-shell/android && ./gradlew :ogre-sdk:assembleRelease :ogre-sdk:publishReleasePublicationToMavenLocal --no-daemon)
+      - name: Publish Android :ogre-sdk to GitHub Packages Maven Registry
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: (cd apps/mobile-shell/android && ./gradlew :ogre-sdk:publishReleasePublicationToGitHubPackagesRepository --no-daemon)
       - uses: actions/upload-artifact@v7
         with:
           name: OgreMobile-Android-AAR
@@ -113,8 +127,23 @@ jobs:
         run: |
           mkdir -p dist-release
           cp release-assets/OgreWM-Web-SDK-Tarball/*.tgz dist-release/
-          cp release-assets/OgreMobile-iOS-XCFramework/OgreMobile.xcframework.zip dist-release/
           cp release-assets/OgreMobile-Android-AAR/ogre-sdk-release.aar dist-release/
+
+          # Preserve checksum-pinned OgreMobile.xcframework.zip if already uploaded for SwiftPM.
+          PINNED_SHA=$(grep -oE 'checksum:[[:space:]]*"[0-9a-f]{64}"' Package.swift | grep -oE '[0-9a-f]{64}' || true)
+          KEEP_EXISTING_IOS=0
+          if [[ -n "${PINNED_SHA}" ]] && gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            EXISTING_SHA=$(gh release view "${GITHUB_REF_NAME}" --json assets --jq '.assets[] | select(.name == "OgreMobile.xcframework.zip") | .digest // ""' | sed 's/^sha256://')
+            if [[ "${EXISTING_SHA}" == "${PINNED_SHA}" ]]; then
+              echo "Preserving checksum-pinned OgreMobile.xcframework.zip (${PINNED_SHA}) matching Package.swift."
+              KEEP_EXISTING_IOS=1
+            fi
+          fi
+          if [[ "${KEEP_EXISTING_IOS}" -eq 0 ]]; then
+            cp release-assets/OgreMobile-iOS-XCFramework/OgreMobile.xcframework.zip dist-release/
+            cp release-assets/OgreMobile-iOS-XCFramework/OgreMobile.xcframework.zip.sha256 dist-release/
+          fi
+
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" dist-release/* --clobber
           else
