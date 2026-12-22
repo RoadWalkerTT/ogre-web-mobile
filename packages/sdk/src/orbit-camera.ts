@@ -23,6 +23,7 @@ export class OrbitCameraController {
   private readonly maxDistance: number;
 
   private dragging = false;
+  private activePointers = 0;
   private lastX = 0;
   private lastY = 0;
   private lastPinchDist = 0;
@@ -64,6 +65,11 @@ export class OrbitCameraController {
   }
 
   private readonly onPointerDown = (ev: PointerEvent) => {
+    this.activePointers += 1;
+    if (this.activePointers > 1) {
+      this.dragging = false;
+      return;
+    }
     this.dragging = true;
     this.lastX = ev.clientX;
     this.lastY = ev.clientY;
@@ -71,7 +77,7 @@ export class OrbitCameraController {
   };
 
   private readonly onPointerMove = (ev: PointerEvent) => {
-    if (!this.dragging) return;
+    if (!this.dragging || this.activePointers > 1) return;
     const dx = ev.clientX - this.lastX;
     const dy = ev.clientY - this.lastY;
     this.lastX = ev.clientX;
@@ -80,6 +86,7 @@ export class OrbitCameraController {
   };
 
   private readonly onPointerUp = (ev: PointerEvent) => {
+    this.activePointers = Math.max(0, this.activePointers - 1);
     this.dragging = false;
     if (this.element.hasPointerCapture?.(ev.pointerId)) {
       this.element.releasePointerCapture(ev.pointerId);
@@ -118,6 +125,7 @@ export class OrbitCameraController {
     this.element.addEventListener("wheel", this.onWheel, { passive: false });
     this.element.addEventListener("touchmove", this.onTouchMove, { passive: false });
     this.element.addEventListener("touchend", this.onTouchEnd);
+    this.element.addEventListener("touchcancel", this.onTouchEnd);
   }
 
   dispose(): void {
@@ -128,5 +136,6 @@ export class OrbitCameraController {
     this.element.removeEventListener("wheel", this.onWheel);
     this.element.removeEventListener("touchmove", this.onTouchMove);
     this.element.removeEventListener("touchend", this.onTouchEnd);
+    this.element.removeEventListener("touchcancel", this.onTouchEnd);
   }
 }

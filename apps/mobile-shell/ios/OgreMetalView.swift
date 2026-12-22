@@ -99,6 +99,21 @@ public final class OgreMobileEngine {
                 return true
             }
             if drawn {
+                // CoreGraphics renders with premultiplied alpha; un-premultiply RGB where 0 < a < 255
+                // so straight-alpha PBR blending and linear data maps stay exact.
+                rgba.withUnsafeMutableBytes { rawBuf in
+                    let bytes = rawBuf.bindMemory(to: UInt8.self)
+                    var i = 0
+                    while i + 3 < bytes.count {
+                        let a = Int(bytes[i + 3])
+                        if a > 0 && a < 255 {
+                            bytes[i] = UInt8(min(255, (Int(bytes[i]) * 255 + a / 2) / a))
+                            bytes[i + 1] = UInt8(min(255, (Int(bytes[i + 1]) * 255 + a / 2) / a))
+                            bytes[i + 2] = UInt8(min(255, (Int(bytes[i + 2]) * 255 + a / 2) / a))
+                        }
+                        i += 4
+                    }
+                }
                 replaceTextureRgba(
                     textureId: UInt32(texId),
                     width: UInt32(width),
@@ -217,11 +232,25 @@ public final class OgreMobileEngine {
     }
 }
 
+/// Weak trampoline preventing CADisplayLink from retaining OgreMetalView strongly.
+private final class DisplayLinkProxy: NSObject {
+    weak var target: OgreMetalView?
+
+    init(target: OgreMetalView) {
+        self.target = target
+    }
+
+    @objc func onTick(_ link: CADisplayLink) {
+        target?.handleDisplayLinkTick(link)
+    }
+}
+
 /// UIView hosting a CAMetalLayer with safe deferred initialization (waits for non-zero bounds),
 /// foreground/background lifecycle protection, and pan/pinch touch orbit gestures.
 public final class OgreMetalView: UIView {
     private var engine: OgreMobileEngine?
     private var displayLink: CADisplayLink?
+    private var displayLinkProxy: DisplayLinkProxy?
     private var lastPanPoint: CGPoint = .zero
     private var gesturesConfigured = false
     private var pendingEnvPreset: UInt32 = 0
@@ -275,8 +304,10 @@ public final class OgreMetalView: UIView {
         }
         registerLifecycleObservers()
 
-        let link = CADisplayLink(target: self, selector: #selector(onTick))
+        let proxy = DisplayLinkProxy(target: self)
+        let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.onTick(_:)))
         link.add(to: .main, forMode: .common)
+        displayLinkProxy = proxy
         displayLink = link
     }
 
@@ -290,16 +321,19 @@ public final class OgreMetalView: UIView {
     }
 
     public func setEnvironmentPreset(_ preset: UInt32) {
+        guard preset != pendingEnvPreset || engine == nil else { return }
         pendingEnvPreset = preset
         engine?.setEnvironmentPreset(preset)
     }
 
     public func playAnimation(clipIndex: UInt32, blendDurationSec: Float = 0.35) {
+        guard clipIndex != pendingAnimClip || engine == nil else { return }
         pendingAnimClip = clipIndex
         engine?.playAnimation(clipIndex: clipIndex, blendDurationSec: blendDurationSec)
     }
 
     public func setDebugDraw(enabled: Bool) {
+        guard enabled != pendingDebugDraw || engine == nil else { return }
         pendingDebugDraw = enabled
         engine?.setDebugDraw(wireframeAabb: enabled, lightGizmos: enabled)
     }
@@ -371,7 +405,7 @@ public final class OgreMetalView: UIView {
         engine?.resume()
     }
 
-    @objc private func onTick(_ link: CADisplayLink) {
+    fileprivate func handleDisplayLinkTick(_ link: CADisplayLink) {
         let drawCalls = engine?.renderOneFrame() ?? 0
         if lastTickTimestamp > 0 {
             let dt = link.timestamp - lastTickTimestamp
@@ -390,6 +424,7 @@ public final class OgreMetalView: UIView {
         NotificationCenter.default.removeObserver(self)
         displayLink?.invalidate()
         displayLink = nil
+        displayLinkProxy = nil
         engine?.detachSurface()
         engine = nil
     }

@@ -22,6 +22,8 @@ export class OgreRoot {
   private readonly sceneManager: SceneManager;
   private frameIndex = 0;
   private rafId: number | null = null;
+  private running = false;
+  private disposed = false;
 
   constructor(options: EngineOptions = {}) {
     const sceneName = options.sceneName ?? "DefaultScene";
@@ -43,7 +45,7 @@ export class OgreRoot {
    * Asynchronously initializes the Rust `wgpu` WASM renderer bound to an HTML `<canvas>`.
    *
    * Dual-bundle policy:
-   * - Loads the slim `wasm-webgpu` bundle (~202 KB gzip) when WebGPU is available.
+   * - Loads the slim `wasm-webgpu` bundle (~252 KB gzip) when WebGPU is available.
    * - Falls back to loading `wasm-webgl` only when WebGPU is absent or explicitly bypassed.
    */
   static async create(options: EngineOptions): Promise<OgreRoot> {
@@ -152,24 +154,47 @@ export class OgreRoot {
   }
 
   startRenderingLoop(onFrame?: (stats: FrameStats, deltaSec: number) => void): void {
-    if (this.rafId !== null || typeof requestAnimationFrame === "undefined") {
+    if (this.running || this.disposed || typeof requestAnimationFrame === "undefined") {
       return;
     }
+    this.running = true;
     let lastTime = performance.now();
     const tick = (now: number) => {
-      const deltaSec = Math.min((now - lastTime) / 1000, 0.1);
+      if (!this.running || this.disposed) {
+        this.rafId = null;
+        return;
+      }
+      const deltaSec = Math.max(0, Math.min((now - lastTime) / 1000, 0.1));
       lastTime = now;
       const stats = this.renderOneFrame();
       onFrame?.(stats, deltaSec);
-      this.rafId = requestAnimationFrame(tick);
+      if (this.running && !this.disposed) {
+        this.rafId = requestAnimationFrame(tick);
+      } else {
+        this.rafId = null;
+      }
     };
     this.rafId = requestAnimationFrame(tick);
   }
 
   stopRenderingLoop(): void {
+    this.running = false;
     if (this.rafId !== null && typeof cancelAnimationFrame !== "undefined") {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+  }
+
+  /**
+   * Stops the active rendering loop and releases the underlying WASM/GPU engine instance.
+   * Safe to call multiple times (idempotent).
+   */
+  dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    this.stopRenderingLoop();
+    this.bridge.free?.();
   }
 }

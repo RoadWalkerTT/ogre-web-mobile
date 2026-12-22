@@ -10,6 +10,7 @@ interface MinimalXrSystem {
 interface MinimalXrSession {
   requestReferenceSpace(type: string): Promise<unknown>;
   requestAnimationFrame(cb: (time: number, frame: MinimalXrFrame) => void): number;
+  addEventListener?(type: "end", listener: () => void): void;
   end(): Promise<void>;
 }
 
@@ -55,8 +56,18 @@ export class WebXrController {
     if (!supported) {
       return false;
     }
-    this.session = await nav.xr.requestSession(mode);
-    this.refSpace = await this.session.requestReferenceSpace("local");
+    if (this.session) {
+      await this.endSession();
+    }
+    const session = await nav.xr.requestSession(mode);
+    this.session = session;
+    session.addEventListener?.("end", () => {
+      if (this.session === session) {
+        this.session = null;
+        this.refSpace = null;
+      }
+    });
+    this.refSpace = await session.requestReferenceSpace("local");
     this.root.stopRenderingLoop();
 
     const onXrFrame = (_time: number, frame: MinimalXrFrame) => {

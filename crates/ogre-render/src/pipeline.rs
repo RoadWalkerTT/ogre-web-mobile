@@ -127,6 +127,7 @@ impl GpuTexture {
         queue: &wgpu::Queue,
         data: &TextureData,
     ) -> Self {
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let width = data.width.max(1);
         let height = data.height.max(1);
 
@@ -138,12 +139,18 @@ impl GpuTexture {
             if let Some((compressed_fmt, block_bytes)) =
                 Self::resolve_ktx2_format(vk_format, supercompression, device.features())
             {
-                let aligned_w = width.div_ceil(4) * 4;
-                let aligned_h = height.div_ceil(4) * 4;
+                let aligned_w = width.div_ceil(4).saturating_mul(4);
+                let aligned_h = height.div_ceil(4).saturating_mul(4);
                 let blocks_x = aligned_w / 4;
                 let blocks_y = aligned_h / 4;
-                let expected = (blocks_x * blocks_y * block_bytes) as usize;
-                if data.bytes.len() >= expected {
+                let expected = (blocks_x as usize)
+                    .checked_mul(blocks_y as usize)
+                    .and_then(|n| n.checked_mul(block_bytes as usize));
+                if aligned_w <= max_dim
+                    && aligned_h <= max_dim
+                    && matches!(expected, Some(exp) if data.bytes.len() >= exp)
+                {
+                    let exp = expected.unwrap_or(0);
                     let size = wgpu::Extent3d {
                         width: aligned_w,
                         height: aligned_h,
@@ -166,7 +173,7 @@ impl GpuTexture {
                             origin: wgpu::Origin3d::ZERO,
                             aspect: wgpu::TextureAspect::All,
                         },
-                        &data.bytes[..expected],
+                        &data.bytes[..exp],
                         wgpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(blocks_x * block_bytes),
@@ -181,6 +188,14 @@ impl GpuTexture {
                     };
                 }
             }
+            // Unsupported KTX2 hardware compression or malformed block count: upload a safe 1x1 fallback
+            // so GPU texture memory is never left uninitialized or populated with compressed noise.
+            return Self::create_fallback_1x1(
+                device,
+                queue,
+                &data.name,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
         }
 
         let format = match data.format {
@@ -189,6 +204,17 @@ impl GpuTexture {
                 wgpu::TextureFormat::Rgba8Unorm
             }
         };
+
+        let expected_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4));
+        if width > max_dim
+            || height > max_dim
+            || !matches!(expected_bytes, Some(exp) if data.bytes.len() >= exp)
+        {
+            return Self::create_fallback_1x1(device, queue, &data.name, format);
+        }
+        let expected = expected_bytes.unwrap_or(4);
 
         let size = wgpu::Extent3d {
             width,
@@ -207,25 +233,65 @@ impl GpuTexture {
             view_formats: &[],
         });
 
-        let expected_bytes = (width * height * 4) as usize;
-        if data.bytes.len() >= expected_bytes {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &data.bytes[..expected_bytes],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * width),
-                    rows_per_image: Some(height),
-                },
-                size,
-            );
-        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data.bytes[..expected],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * width),
+                rows_per_image: Some(height),
+            },
+            size,
+        );
 
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            _texture: texture,
+            view,
+        }
+    }
+
+    fn create_fallback_1x1(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        name: &str,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let size = wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(&format!("OgreWM Fallback Texture {name}")),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255u8, 255, 255, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            size,
+        );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
             _texture: texture,
@@ -1415,20 +1481,42 @@ impl PbrRenderer {
         }
     }
 
-    fn ensure_meshes_uploaded(&mut self, meshes: &[MeshData]) {
-        for (idx, mesh) in meshes.iter().enumerate() {
-            let id = idx as u32;
+    /// Lazily uploads only meshes referenced by the current frame's visible batches so
+    /// [`gc_unused_resources`] stays effective instead of re-uploading evicted meshes next frame.
+    fn ensure_active_meshes_uploaded(&mut self, batches: &[InstancedBatch], meshes: &[MeshData]) {
+        for batch in batches {
+            let id = batch.mesh_id.0;
             if !self.gpu_meshes.contains_key(&id) {
-                self.upload_mesh(id, mesh);
+                if let Some(mesh) = meshes.get(id as usize) {
+                    self.upload_mesh(id, mesh);
+                }
             }
         }
     }
 
-    fn ensure_textures_uploaded(&mut self, textures: &[TextureData]) {
-        for (idx, tex) in textures.iter().enumerate() {
-            let id = idx as u32;
-            if !self.gpu_textures.contains_key(&id) {
-                self.upload_texture(id, tex);
+    /// Lazily uploads only textures referenced by materials active in the current frame's batches.
+    fn ensure_active_textures_uploaded(
+        &mut self,
+        batches: &[InstancedBatch],
+        materials: &[PbrMaterial],
+        textures: &[TextureData],
+    ) {
+        for batch in batches {
+            let Some(mat) = materials.get(batch.material_id.0 as usize) else {
+                continue;
+            };
+            let tex_ids = [
+                mat.base_color_texture,
+                mat.normal_texture,
+                mat.metallic_roughness_texture.or(mat.occlusion_texture),
+                mat.emissive_texture,
+            ];
+            for tex_id in tex_ids.into_iter().flatten() {
+                if !self.gpu_textures.contains_key(&tex_id) {
+                    if let Some(tex) = textures.get(tex_id as usize) {
+                        self.upload_texture(tex_id, tex);
+                    }
+                }
             }
         }
     }
@@ -1529,8 +1617,8 @@ impl PbrRenderer {
         materials: &[PbrMaterial],
         textures: &[TextureData],
     ) -> Result<FrameRenderStats, RenderError> {
-        self.ensure_meshes_uploaded(meshes);
-        self.ensure_textures_uploaded(textures);
+        self.ensure_active_meshes_uploaded(batches, meshes);
+        self.ensure_active_textures_uploaded(batches, materials, textures);
         self.ensure_material_capacity(batches.len().max(1));
         self.ensure_instance_capacity(instances.len().max(1));
 
@@ -1539,8 +1627,12 @@ impl PbrRenderer {
             self.surface_config.width as f32 / self.surface_config.height as f32,
         );
         let active_camera = scene.active_camera().unwrap_or(&fallback_cam);
-        let (cascade_vps, cascade_splits) =
-            compute_csm_light_vps(active_camera, scene.lights().first());
+        let primary_dir_light = scene
+            .lights()
+            .iter()
+            .find(|l| matches!(l.light_type, ogre_core::LightType::Directional))
+            .or_else(|| scene.lights().first());
+        let (cascade_vps, cascade_splits) = compute_csm_light_vps(active_camera, primary_dir_light);
         let cam_uniform = CameraUniform::from_camera(active_camera, cascade_vps, cascade_splits);
         let light_uniform =
             LightArrayUniform::from_scene(scene.lights(), scene.ambient_light(), &self.compositor);
@@ -1707,12 +1799,15 @@ impl PbrRenderer {
                 let dyn_off = (cascade_idx as u32) * (self.shadow_cascade_stride as u32);
 
                 for batch in batches {
-                    if !batch.cast_shadows {
+                    if !batch.cast_shadows || batch.instance_count == 0 {
                         continue;
                     }
                     let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
                         continue;
                     };
+                    if gpu_mesh.index_count == 0 {
+                        continue;
+                    }
                     let skin_slot = (batch.skin_index as usize).min(self.skin_capacity - 1) as u32;
                     let skin_off = skin_slot * (self.skin_stride as u32);
                     shadow_pass.set_bind_group(0, &self.shadow_bind_group, &[dyn_off, skin_off]);
@@ -1760,9 +1855,15 @@ impl PbrRenderer {
 
             for &slot in &opaque_slots {
                 let batch = &batches[slot];
+                if batch.instance_count == 0 {
+                    continue;
+                }
                 let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
                     continue;
                 };
+                if gpu_mesh.index_count == 0 {
+                    continue;
+                }
                 let Some(mat_bg) = self.material_bind_group_cache.get(&batch_keys[slot]) else {
                     continue;
                 };
@@ -1784,9 +1885,15 @@ impl PbrRenderer {
                 scene_pass.set_pipeline(&self.pbr_double_sided_pipeline);
                 for &slot in &double_sided_slots {
                     let batch = &batches[slot];
+                    if batch.instance_count == 0 {
+                        continue;
+                    }
                     let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
                         continue;
                     };
+                    if gpu_mesh.index_count == 0 {
+                        continue;
+                    }
                     let Some(mat_bg) = self.material_bind_group_cache.get(&batch_keys[slot]) else {
                         continue;
                     };
@@ -1811,9 +1918,15 @@ impl PbrRenderer {
                 scene_pass.set_pipeline(&self.pbr_transparent_pipeline);
                 for &(slot, _) in &transparent_slots {
                     let batch = &batches[slot];
+                    if batch.instance_count == 0 {
+                        continue;
+                    }
                     let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
                         continue;
                     };
+                    if gpu_mesh.index_count == 0 {
+                        continue;
+                    }
                     let Some(mat_bg) = self.material_bind_group_cache.get(&batch_keys[slot]) else {
                         continue;
                     };
@@ -2132,6 +2245,42 @@ mod tests {
         assert!(
             validation_err.is_none(),
             "WGSL shader validation error on GPU: {validation_err:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_texture_handles_truncated_and_oversized_inputs_without_validation_error() {
+        let cfg = RenderConfig::default();
+        let Ok(ctx) = pollster::block_on(WgpuContext::initialize(&cfg, None)) else {
+            return;
+        };
+
+        ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // Oversized dimensions exceeding max_texture_dimension_2d + truncated payload
+        let bad_rgba = TextureData {
+            name: "OversizedBad".to_string(),
+            width: 100_000,
+            height: 100_000,
+            format: TextureFormat::Rgba8UnormSrgb,
+            bytes: vec![255, 0, 0, 255],
+        };
+        let _t1 = GpuTexture::from_texture_data(&ctx.device, &ctx.queue, &bad_rgba);
+        // Unsupported KTX2 supercompressed texture must cleanly upload 1x1 fallback
+        let bad_ktx2 = TextureData {
+            name: "UnsupportedKtx2".to_string(),
+            width: 64,
+            height: 64,
+            format: TextureFormat::Ktx2Compressed {
+                vk_format: 145,
+                supercompression: 1,
+            },
+            bytes: vec![0xAA; 16],
+        };
+        let _t2 = GpuTexture::from_texture_data(&ctx.device, &ctx.queue, &bad_ktx2);
+        let validation_err = pollster::block_on(ctx.device.pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "GpuTexture fallback produced GPU validation error: {validation_err:?}"
         );
     }
 }

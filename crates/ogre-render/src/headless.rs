@@ -13,7 +13,7 @@ use crate::uniforms::{
     SHADOW_CASCADE_COUNT, SHADOW_TILE_SIZE,
 };
 use ogre_assets::{MeshData, PbrMaterial, TextureData, Vertex};
-use ogre_core::{Camera, Mat4, SceneManager};
+use ogre_core::{Camera, LightType, Mat4, SceneManager};
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::num::NonZeroU64;
@@ -214,7 +214,12 @@ pub async fn render_offscreen_rgba_multi_skin(
 
     let fallback_cam = Camera::new_perspective("OffscreenFallback", w as f32 / h as f32);
     let active_cam = scene.active_camera().unwrap_or(&fallback_cam);
-    let (cascade_vps, cascade_splits) = compute_csm_light_vps(active_cam, scene.lights().first());
+    let primary_dir_light = scene
+        .lights()
+        .iter()
+        .find(|l| matches!(l.light_type, LightType::Directional))
+        .or_else(|| scene.lights().first());
+    let (cascade_vps, cascade_splits) = compute_csm_light_vps(active_cam, primary_dir_light);
     let cam_u = CameraUniform::from_camera(active_cam, cascade_vps, cascade_splits);
     let light_u = LightArrayUniform::from_scene(scene.lights(), scene.ambient_light(), &compositor);
     let post_u = CompositorUniform::from_config(&compositor, w, h, out_format.is_srgb());

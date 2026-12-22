@@ -114,13 +114,17 @@ impl TransformStorage {
             return Err(CoreError::RootNodeImmutable);
         }
 
-        // Re-parent direct children to root so no dangling parent indices exist.
+        // Re-parent direct children to root and mark their entire subtrees dirty.
         let target = idx as u32;
+        let mut reparented = Vec::new();
         for (child_idx, parent) in self.parents.iter_mut().enumerate() {
             if self.alive[child_idx] && *parent == Some(target) {
                 *parent = Some(0);
-                self.dirty[child_idx] = true;
+                reparented.push(child_idx as u32);
             }
+        }
+        for child_idx in reparented {
+            self.mark_subtree_dirty(child_idx);
         }
 
         self.alive[idx] = false;
@@ -358,5 +362,37 @@ mod tests {
 
         let err = storage.set_parent(a, b).unwrap_err();
         assert!(matches!(err, CoreError::CyclicHierarchy { .. }));
+    }
+
+    #[test]
+    fn destroy_node_marks_entire_reparented_subtree_dirty() {
+        let mut storage = TransformStorage::new();
+        let root = storage.root_handle();
+        let a = storage.create_child(root, "A").unwrap();
+        let b = storage.create_child(a, "B").unwrap();
+        let c = storage.create_child(b, "C").unwrap();
+
+        storage.set_position(a, Vec3::new(10.0, 0.0, 0.0)).unwrap();
+        storage.set_position(b, Vec3::new(0.0, 2.0, 0.0)).unwrap();
+        storage.set_position(c, Vec3::new(0.0, 0.0, 3.0)).unwrap();
+        storage.update_world_transforms();
+        assert!(
+            (storage
+                .world_matrix(c)
+                .unwrap()
+                .transform_point3(Vec3::ZERO)
+                - Vec3::new(10.0, 2.0, 3.0))
+            .length()
+                < 1e-5
+        );
+
+        // Destroying A reparents B under Root; grandchild C must also drop A's +10 X offset.
+        storage.destroy_node(a).unwrap();
+        storage.update_world_transforms();
+        let c_pos = storage
+            .world_matrix(c)
+            .unwrap()
+            .transform_point3(Vec3::ZERO);
+        assert!((c_pos - Vec3::new(0.0, 2.0, 3.0)).length() < 1e-5);
     }
 }

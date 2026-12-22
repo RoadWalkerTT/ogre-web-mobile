@@ -387,6 +387,8 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
     }
 
     // Extract raw embedded image slices (PNG/JPEG/KTX2) without decoding in Rust WASM.
+    // Preserve exact 1-to-1 `gltf.images()` indexing so `tex_base + img_idx` always aligns with
+    // `t.texture().source().index()` even if an earlier image uses an unsupported external URI.
     let mut images = Vec::new();
     for img in gltf.images() {
         let img_idx = img.index();
@@ -397,32 +399,26 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             .name()
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("Image_{img_idx}"));
-        match img.source() {
+        let (mime_type, bytes) = match img.source() {
             gltf::image::Source::View { view, mime_type } => {
-                if let Some(buf) = buffer_storage.get(view.buffer().index()) {
+                let slice = buffer_storage.get(view.buffer().index()).and_then(|buf| {
                     let start = view.offset();
-                    let end = start + view.length();
-                    if end <= buf.len() {
-                        images.push(EmbeddedImage {
-                            name,
-                            mime_type: mime_type.to_string(),
-                            srgb,
-                            bytes: buf[start..end].to_vec(),
-                        });
-                    }
-                }
+                    let end = start.checked_add(view.length())?;
+                    buf.get(start..end).map(|s| s.to_vec())
+                });
+                (mime_type.to_string(), slice.unwrap_or_default())
             }
-            gltf::image::Source::Uri { uri, mime_type } => {
-                if let Some(decoded) = decode_data_uri_base64(uri) {
-                    images.push(EmbeddedImage {
-                        name,
-                        mime_type: mime_type.unwrap_or("application/octet-stream").to_string(),
-                        srgb,
-                        bytes: decoded,
-                    });
-                }
-            }
-        }
+            gltf::image::Source::Uri { uri, mime_type } => (
+                mime_type.unwrap_or("application/octet-stream").to_string(),
+                decode_data_uri_base64(uri).unwrap_or_default(),
+            ),
+        };
+        images.push(EmbeddedImage {
+            name,
+            mime_type,
+            srgb,
+            bytes,
+        });
     }
 
     Ok(LoadedSceneAsset {
@@ -649,5 +645,58 @@ mod tests {
         assert!(!loaded.images[1].srgb, "Normal map image must be linear");
         assert_eq!(loaded.images[0].bytes, fake_albedo_png);
         assert_eq!(loaded.images[1].bytes, fake_normal_png);
+    }
+
+    #[test]
+    fn preserves_image_indices_when_earlier_image_is_external_uri() {
+        let positions: [f32; 9] = [0.0, 0.5, 0.0, -0.5, -0.5, 0.0, 0.5, -0.5, 0.0];
+        let embedded: [u8; 4] = [0x89, b'P', b'N', b'G'];
+        let mut bin = Vec::new();
+        for p in positions {
+            bin.extend_from_slice(&p.to_le_bytes());
+        }
+        bin.extend_from_slice(&embedded);
+        let json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "scene": 0, "scenes": [{{"nodes": [0]}}],
+                "nodes": [{{"name": "Tri", "mesh": 0}}],
+                "images": [
+                    {{"uri": "external_missing.png"}},
+                    {{"mimeType": "image/png", "bufferView": 1}}
+                ],
+                "textures": [{{"source": 1}}],
+                "materials": [{{"pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}}}}],
+                "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "material": 0}}]}}],
+                "buffers": [{{"byteLength": {}}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+                    {{"buffer": 0, "byteOffset": 36, "byteLength": 4}}
+                ],
+                "accessors": [{{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.5, -0.5, 0.0], "max": [0.5, 0.5, 0.0]}}]
+            }}"#,
+            bin.len()
+        );
+        let mut jp = json.into_bytes();
+        while jp.len() % 4 != 0 {
+            jp.push(b' ');
+        }
+        let total = 12 + 8 + jp.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(jp.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&jp);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let loaded = load_gltf_from_slice(&glb).unwrap();
+        assert_eq!(loaded.materials[0].base_color_texture, Some(1));
+        assert_eq!(loaded.images.len(), 2);
+        assert!(loaded.images[0].bytes.is_empty());
+        assert_eq!(loaded.images[1].bytes, embedded);
     }
 }

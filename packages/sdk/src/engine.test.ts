@@ -5,6 +5,7 @@ import {
   createOgreVueDirective,
   InMemoryEngineBridge,
   mountOgreForReact,
+  OgreOffscreenWorkerClient,
   supportsOffscreenCanvas,
   WebXrController,
 } from "./index.js";
@@ -194,5 +195,103 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
 
     dispatch({ type: "dispose" });
     assert.equal(cancelled, true);
+  });
+
+  it("stops loop immediately when stopRenderingLoop() is called inside onFrame and disposes idempotently", () => {
+    let freeCalls = 0;
+    const bridge = new InMemoryEngineBridge("LifecycleTest", 640, 360);
+    const wrapped = Object.assign(
+      Object.create(Object.getPrototypeOf(bridge)),
+      bridge,
+      {
+        free() {
+          freeCalls += 1;
+        },
+      }
+    );
+    const root = new OgreRoot({ wasmEngine: wrapped });
+
+    let scheduledCount = 0;
+    let nextTick: ((time: number) => void) | null = null;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancel = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = (cb) => {
+      scheduledCount += 1;
+      nextTick = cb;
+      return scheduledCount;
+    };
+    globalThis.cancelAnimationFrame = () => {};
+    try {
+      let frameCalls = 0;
+      root.startRenderingLoop(() => {
+        frameCalls += 1;
+        root.stopRenderingLoop();
+      });
+      assert.equal(scheduledCount, 1);
+      assert.ok(nextTick !== null);
+      (nextTick as (t: number) => void)(16.6);
+      assert.equal(frameCalls, 1);
+      // Stopping inside onFrame must NOT schedule another requestAnimationFrame.
+      assert.equal(scheduledCount, 1);
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancel;
+    }
+
+    root.dispose();
+    root.dispose();
+    assert.equal(freeCalls, 1);
+  });
+
+  it("forwards orbit and outbound messages through OgreOffscreenWorkerClient", () => {
+    const sent: OgreWorkerInboundMessage[] = [];
+    let workerListener: ((ev: MessageEvent<OgreWorkerOutboundMessage>) => void) | null = null;
+    let terminated = false;
+
+    const fakeWorker = {
+      postMessage: (msg: OgreWorkerInboundMessage) => sent.push(msg),
+      addEventListener: (
+        _type: string,
+        cb: (ev: MessageEvent<OgreWorkerOutboundMessage>) => void
+      ) => {
+        workerListener = cb;
+      },
+      removeEventListener: () => {
+        workerListener = null;
+      },
+      terminate: () => {
+        terminated = true;
+      },
+    } as unknown as Worker;
+
+    const fakeCanvas = {
+      width: 640,
+      height: 360,
+      transferControlToOffscreen: () => ({ width: 640, height: 360 }),
+    } as unknown as HTMLCanvasElement;
+
+    const client = new OgreOffscreenWorkerClient(fakeWorker, fakeCanvas);
+    const received: OgreWorkerOutboundMessage[] = [];
+    const unsubscribe = client.onMessage((m) => received.push(m));
+
+    client.orbit(0.25, -0.15, -1.0);
+    assert.equal(sent[0]?.type, "init");
+    assert.deepEqual(sent[1], {
+      type: "orbit",
+      deltaYaw: 0.25,
+      deltaPitch: -0.15,
+      zoomDelta: -1.0,
+    });
+
+    assert.ok(workerListener !== null);
+    (workerListener as (ev: MessageEvent<OgreWorkerOutboundMessage>) => void)({
+      data: { type: "ready", backend: "webgpu" },
+    } as MessageEvent<OgreWorkerOutboundMessage>);
+    assert.equal(received.length, 1);
+    assert.equal(received[0]?.type, "ready");
+
+    unsubscribe();
+    client.dispose();
+    assert.equal(terminated, true);
   });
 });

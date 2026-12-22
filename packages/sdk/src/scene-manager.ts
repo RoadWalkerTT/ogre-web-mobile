@@ -41,27 +41,38 @@ export class SceneManager {
     return this.bridge.upload_texture_rgba(name, width, height, rgbaBytes, srgb);
   }
 
+  private readImageBitmapRgba(bitmap: ImageBitmap): Uint8Array | null {
+    if (typeof document !== "undefined") {
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(bitmap, 0, 0);
+      const imgData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+      return new Uint8Array(imgData.data.buffer);
+    }
+    if (typeof OffscreenCanvas !== "undefined") {
+      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(bitmap, 0, 0);
+      const imgData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+      return new Uint8Array(imgData.data.buffer);
+    }
+    return null;
+  }
+
   /**
    * Decodes a browser ImageBitmap via OffscreenCanvas / 2D Canvas and uploads RGBA8 pixels to GPU
    * without shipping software PNG/JPEG decoders inside WASM.
    */
   uploadImageBitmap(name: string, bitmap: ImageBitmap, srgb = true): number {
-    const canvas = document.createElement("canvas");
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
+    const rgba = this.readImageBitmapRgba(bitmap);
+    if (!rgba) {
       throw new Error("2D canvas context unavailable for ImageBitmap readback");
     }
-    ctx.drawImage(bitmap, 0, 0);
-    const imgData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
-    return this.uploadTextureRgba(
-      name,
-      bitmap.width,
-      bitmap.height,
-      new Uint8Array(imgData.data.buffer),
-      srgb
-    );
+    return this.uploadTextureRgba(name, bitmap.width, bitmap.height, rgba, srgb);
   }
 
   async loadTextureFromUrl(url: string, srgb = true): Promise<number> {
@@ -109,7 +120,11 @@ export class SceneManager {
   ): Promise<number> {
     const meshCount = this.bridge.instantiate_gltf_bytes(parent.handle, bytes);
     const pending = this.bridge.pending_embedded_image_count();
-    if (pending > 0 && typeof createImageBitmap === "function" && typeof document !== "undefined") {
+    const canDecode =
+      pending > 0 &&
+      typeof createImageBitmap === "function" &&
+      (typeof document !== "undefined" || typeof OffscreenCanvas !== "undefined");
+    if (canDecode) {
       try {
         for (let i = 0; i < pending; i++) {
           const meta = this.bridge.pending_embedded_image_meta(i);
@@ -118,27 +133,20 @@ export class SceneManager {
           const srgb = srgbFlag !== "0";
           const encoded = this.bridge.pending_embedded_image_bytes(i);
           if (!Number.isFinite(texId) || encoded.byteLength === 0) continue;
-          const safeCopy = new Uint8Array(encoded);
-          const blob = new Blob([safeCopy], { type: mime || "image/png" });
-          const bitmap = await createImageBitmap(blob);
           try {
-            const canvas = document.createElement("canvas");
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
-            const ctx = canvas.getContext("2d");
-            if (ctx) {
-              ctx.drawImage(bitmap, 0, 0);
-              const imgData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
-              this.bridge.replace_texture_rgba(
-                texId,
-                bitmap.width,
-                bitmap.height,
-                new Uint8Array(imgData.data.buffer),
-                srgb
-              );
+            const safeCopy = new Uint8Array(encoded);
+            const blob = new Blob([safeCopy], { type: mime || "image/png" });
+            const bitmap = await createImageBitmap(blob);
+            try {
+              const rgba = this.readImageBitmapRgba(bitmap);
+              if (rgba) {
+                this.bridge.replace_texture_rgba(texId, bitmap.width, bitmap.height, rgba, srgb);
+              }
+            } finally {
+              bitmap.close();
             }
-          } finally {
-            bitmap.close();
+          } catch {
+            // Skip individual corrupt embedded images while keeping remaining textures intact.
           }
         }
       } finally {

@@ -1,6 +1,6 @@
 # OgreWM（OGRE for Web & Mobile）
 
-OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotlin 高階封裝的開源跨平台 3D 渲染引擎（目前正式版本：`v1.0.0`）。
+OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotlin 高階封裝的開源跨平台 3D 渲染引擎（目前正式版本：`v1.0.1`）。
 
 專案採取混合架構定位：
 1. **對外開發介面**：沿用經典 OGRE 場景圖概念（`OgreRoot`、`SceneManager`、`SceneNode`、`Entity`、`Camera`、`Light`），面向 Web 開發者提供型別安全的 TypeScript SDK（`@ogre-wm/sdk`，內含 React / Vue 元件封裝、`OffscreenCanvas` Web Worker 與 WebXR 控制器），並向行動端提供原生 Swift（SPM `XCFramework`）與 Kotlin（多 ABI Android `.aar`）。
@@ -52,8 +52,9 @@ ogre-web-mobile/
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+cargo test --workspace --all-features
 cargo run --release -p ogre-render --example bench_v08_stress
 ```
 
@@ -72,7 +73,7 @@ npm run dev:web
 ```bash
 ./scripts/build-ios.sh
 ./scripts/build-android.sh
-./scripts/sync-version.sh 1.0.0
+./scripts/sync-version.sh 1.0.1
 ```
 
 ---

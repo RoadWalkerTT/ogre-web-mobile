@@ -168,6 +168,8 @@ export interface WasmEngineBridge {
   last_draw_calls(): number;
   last_instance_count(): number;
   last_culled_count(): number;
+  /** Optional wasm-bindgen destructor freeing Rust heap and GPU handles. */
+  free?(): void;
 }
 
 export interface RayPickHit {

@@ -294,6 +294,9 @@ impl SceneManager {
     }
 
     pub fn update_active_camera_aspect(&mut self, aspect_ratio: f32) {
+        if !aspect_ratio.is_finite() {
+            return;
+        }
         if let Some(handle) = self.active_camera {
             if let Ok(cam) = self.camera_mut(handle) {
                 if let ProjectionType::Perspective {
@@ -301,7 +304,7 @@ impl SceneManager {
                     ..
                 } = cam.projection
                 {
-                    *ratio = aspect_ratio.max(0.001);
+                    *ratio = aspect_ratio.clamp(0.001, 100.0);
                 }
             }
         }

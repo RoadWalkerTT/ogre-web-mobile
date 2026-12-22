@@ -80,6 +80,15 @@ pub fn parse_radiance_hdr(bytes: &[u8]) -> Result<HdrImage, RenderError> {
             "invalid HDR resolution line: {res_line}"
         )));
     }
+    let flip_y = match (parts[0], parts[2]) {
+        ("-Y", "+X") => false,
+        ("+Y", "+X") => true,
+        _ => {
+            return Err(RenderError::SurfaceError(format!(
+                "unsupported HDR resolution orientation: {res_line}"
+            )));
+        }
+    };
     let height: u32 = parts[1]
         .parse()
         .map_err(|_| RenderError::SurfaceError("invalid HDR height".to_string()))?;
@@ -92,7 +101,10 @@ pub fn parse_radiance_hdr(bytes: &[u8]) -> Result<HdrImage, RenderError> {
         ));
     }
 
-    let mut pixels = vec![[0.0f32; 3]; (width * height) as usize];
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| RenderError::SurfaceError("HDR pixel count overflow".to_string()))?;
+    let mut pixels = vec![[0.0f32; 3]; pixel_count];
     let mut scanline = vec![0u8; (width as usize) * 4];
 
     for y in 0..height as usize {
@@ -157,12 +169,13 @@ pub fn parse_radiance_hdr(bytes: &[u8]) -> Result<HdrImage, RenderError> {
             pos += needed;
         }
 
+        let dst_y = if flip_y { (height as usize - 1) - y } else { y };
         for x in 0..width as usize {
             let r = scanline[x * 4];
             let g = scanline[x * 4 + 1];
             let b = scanline[x * 4 + 2];
             let e = scanline[x * 4 + 3];
-            pixels[y * (width as usize) + x] = rgbe_to_linear(r, g, b, e);
+            pixels[dst_y * (width as usize) + x] = rgbe_to_linear(r, g, b, e);
         }
     }
 
@@ -413,13 +426,18 @@ pub fn build_prefiltered_mips(
     let mut cur_h = base_h.max(1);
     let mut cur_linear = vec![[0.0f32; 3]; (cur_w * cur_h) as usize];
 
-    for y in 0..cur_h {
-        let sy = ((y as f32 + 0.5) / (cur_h as f32) * (hdr.height as f32))
-            .clamp(0.0, (hdr.height - 1) as f32) as u32;
-        for x in 0..cur_w {
-            let sx = ((x as f32 + 0.5) / (cur_w as f32) * (hdr.width as f32))
-                .clamp(0.0, (hdr.width - 1) as f32) as u32;
-            cur_linear[(y * cur_w + x) as usize] = hdr.pixels[(sy * hdr.width + sx) as usize];
+    let src_valid = hdr.width > 0
+        && hdr.height > 0
+        && hdr.pixels.len() >= (hdr.width as usize).saturating_mul(hdr.height as usize);
+    if src_valid {
+        for y in 0..cur_h {
+            let sy = ((y as f32 + 0.5) / (cur_h as f32) * (hdr.height as f32))
+                .clamp(0.0, (hdr.height - 1) as f32) as u32;
+            for x in 0..cur_w {
+                let sx = ((x as f32 + 0.5) / (cur_w as f32) * (hdr.width as f32))
+                    .clamp(0.0, (hdr.width - 1) as f32) as u32;
+                cur_linear[(y * cur_w + x) as usize] = hdr.pixels[(sy * hdr.width + sx) as usize];
+            }
         }
     }
 
@@ -585,5 +603,20 @@ mod tests {
         let idx = (15 * 4) as usize;
         assert!(lut[idx] > 210, "expected high scale, got {}", lut[idx]);
         assert!(lut[idx + 1] < 35, "expected low bias, got {}", lut[idx + 1]);
+    }
+
+    #[test]
+    fn rejects_unsupported_hdr_orientation_and_handles_empty_hdr_mips() {
+        let bad = b"#?RADIANCE\n\n+X 2 -Y 2\n0000000000000000";
+        assert!(parse_radiance_hdr(bad).is_err());
+
+        let empty = HdrImage {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        };
+        let mips = build_prefiltered_mips(&empty, 8, 4, 3);
+        assert_eq!(mips.len(), 3);
+        assert_eq!(mips[0].2.len(), 8 * 4 * 4);
     }
 }

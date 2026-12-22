@@ -86,6 +86,11 @@ fn cofactor_mat3(m: mat3x3<f32>) -> mat3x3<f32> {
     return mat3x3<f32>(c0, c1, c2);
 }
 
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let len_sq = dot(v, v);
+    return select(fallback, v * inverseSqrt(len_sq), len_sq > 1e-8);
+}
+
 @vertex
 fn vs_main(in: VertexInput, inst: InstanceInput) -> VertexOutput {
     var out: VertexOutput;
@@ -107,7 +112,7 @@ fn vs_main(in: VertexInput, inst: InstanceInput) -> VertexOutput {
             + u_skin.joints[min(in.joints.w, 63u)] * w.w;
         local_pos = skin_mat * local_pos;
         let skin_m3 = mat3x3<f32>(skin_mat[0].xyz, skin_mat[1].xyz, skin_mat[2].xyz);
-        local_normal = normalize(cofactor_mat3(skin_m3) * local_normal);
+        local_normal = safe_normalize(cofactor_mat3(skin_m3) * local_normal, vec3<f32>(0.0, 1.0, 0.0));
     }
 
     let model_m3 = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz);
@@ -115,7 +120,7 @@ fn vs_main(in: VertexInput, inst: InstanceInput) -> VertexOutput {
 
     let world_position = model * local_pos;
     out.world_pos = world_position.xyz;
-    out.world_normal = normalize(normal_mat * local_normal);
+    out.world_normal = safe_normalize(normal_mat * local_normal, vec3<f32>(0.0, 1.0, 0.0));
     out.uv = in.uv;
     out.clip_position = u_camera.view_proj * world_position;
     return out;
@@ -147,7 +152,7 @@ fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> v
 }
 
 fn dir_to_equirect_uv(d: vec3<f32>) -> vec2<f32> {
-    let dir = normalize(d);
+    let dir = safe_normalize(d, vec3<f32>(0.0, 1.0, 0.0));
     let phi = atan2(dir.x, dir.z);
     let theta = acos(clamp(dir.y, -1.0, 1.0));
     return vec2<f32>(phi / (2.0 * PI) + 0.5, theta / PI);
@@ -166,7 +171,7 @@ fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, normal_samp
     let b = dp2perp * duv1.y + dp1perp * duv2.y;
     let inv_max = inverseSqrt(max(dot(t, t), dot(b, b)) + 1e-6);
     let tbn = mat3x3<f32>(t * inv_max, b * inv_max, n);
-    return normalize(tbn * map_n);
+    return safe_normalize(tbn * map_n, n);
 }
 
 fn sample_cascade_tile(world_pos: vec3<f32>, cascade_idx: u32, bias: f32) -> f32 {
@@ -231,6 +236,12 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
     let tex_orm = textureSample(t_orm, s_material, in.uv).rgb;
     let tex_emissive = textureSample(t_emissive, s_material, in.uv).rgb;
 
+    // Compute screen-space normal derivatives BEFORE alpha-mask discard to uphold WGSL uniformity.
+    let normal_scale = u_material.pbr_params.y;
+    let raw_n = safe_normalize(in.world_normal, vec3<f32>(0.0, 1.0, 0.0));
+    let geom_n = select(-raw_n, raw_n, is_front);
+    let n = perturb_normal(geom_n, in.world_pos, in.uv, tex_normal, normal_scale);
+
     let base_rgba = u_material.base_color * tex_albedo;
     let alpha_cutoff = u_material.pbr_params.w;
     if (alpha_cutoff >= 0.0 && base_rgba.a < alpha_cutoff) {
@@ -240,19 +251,18 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
     let albedo = base_rgba.rgb;
     let metallic = clamp(u_material.emissive_metallic.w * tex_orm.b, 0.0, 1.0);
     let roughness = clamp(u_material.pbr_params.x * tex_orm.g, 0.04, 1.0);
-    let normal_scale = u_material.pbr_params.y;
     let ao = mix(1.0, tex_orm.r, clamp(u_material.pbr_params.z, 0.0, 1.0));
     let clearcoat = clamp(u_material.clearcoat_params.x, 0.0, 1.0);
     let clearcoat_roughness = clamp(u_material.clearcoat_params.y, 0.04, 1.0);
 
-    let raw_n = normalize(in.world_normal);
-    let geom_n = select(-raw_n, raw_n, is_front);
-    let n = perturb_normal(geom_n, in.world_pos, in.uv, tex_normal, normal_scale);
-    let v = normalize(u_camera.camera_pos.xyz - in.world_pos);
+    let v = safe_normalize(u_camera.camera_pos.xyz - in.world_pos, vec3<f32>(0.0, 0.0, 1.0));
     let ndotv = max(dot(n, v), 0.001);
 
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-    let shadow_factor = select(1.0, sample_csm_shadow_pcf(in.world_pos, u_lights.shadow_params.y), u_lights.shadow_params.x > 0.5);
+    var shadow_factor = 1.0;
+    if (u_lights.shadow_params.x > 0.5) {
+        shadow_factor = sample_csm_shadow_pcf(in.world_pos, u_lights.shadow_params.y);
+    }
 
     var lo = vec3<f32>(0.0);
     let light_count = u32(clamp(u_lights.ambient_count.w, 0.0, 4.0));
@@ -264,7 +274,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
         let light = u_lights.lights[i];
         let is_directional = light.pos_type.w < 0.5;
         let is_spot = light.pos_type.w > 1.5;
-        var l = normalize(-light.dir_range.xyz);
+        var l = safe_normalize(-light.dir_range.xyz, vec3<f32>(0.0, 1.0, 0.0));
         var attenuation = 1.0;
 
         if (!is_directional) {
@@ -276,14 +286,14 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
             attenuation = (norm_d * norm_d) / (1.0 + 0.15 * dist * dist);
 
             if (is_spot) {
-                let spot_dir = normalize(light.dir_range.xyz);
+                let spot_dir = safe_normalize(light.dir_range.xyz, vec3<f32>(0.0, -1.0, 0.0));
                 let cos_theta = dot(-l, spot_dir);
                 let cone = smoothstep(light.spot_params.y, light.spot_params.x, cos_theta);
                 attenuation = attenuation * cone;
             }
         }
 
-        let h = normalize(v + l);
+        let h = safe_normalize(v + l, n);
         let ndotl = max(dot(n, l), 0.0);
         let ndoth = max(dot(n, h), 0.0);
         let hdotv = max(dot(h, v), 0.0);
@@ -319,12 +329,14 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
     let irradiance = textureSampleLevel(t_env_prefilter, s_ibl, dir_to_equirect_uv(n), 4.0).rgb * IBL_HDR_SCALE;
     let brdf = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(ndotv, roughness), 0.0).rg;
     var ibl_spec = prefiltered * (f_ibl * brdf.x + brdf.y);
+    var ibl_coat_atten = vec3<f32>(1.0);
     if (clearcoat > 0.001) {
         let coat_prefiltered = textureSampleLevel(t_env_prefilter, s_ibl, dir_to_equirect_uv(reflect_dir), clearcoat_roughness * 4.0).rgb * IBL_HDR_SCALE;
         let coat_f = fresnel_schlick_roughness(ndotv, vec3<f32>(0.04), clearcoat_roughness) * clearcoat;
-        ibl_spec = ibl_spec * (vec3<f32>(1.0) - coat_f) + coat_prefiltered * coat_f;
+        ibl_coat_atten = vec3<f32>(1.0) - coat_f;
+        ibl_spec = ibl_spec * ibl_coat_atten + coat_prefiltered * coat_f;
     }
-    let env_diff = irradiance * albedo * kd_ibl * 0.65;
+    let env_diff = irradiance * albedo * kd_ibl * ibl_coat_atten * 0.65;
     let ibl = (env_diff + ibl_spec) * u_lights.shadow_params.z * ao;
 
     let ambient = albedo * u_lights.ambient_count.rgb * ao;

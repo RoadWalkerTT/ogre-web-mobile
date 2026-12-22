@@ -18,8 +18,8 @@ webgl = ["wgpu/webgl"]
 bytemuck.workspace = true
 glam.workspace = true
 log.workspace = true
-ogre-assets = { version = "1.0.0", path = "../ogre-assets" }
-ogre-core = { version = "1.0.0", path = "../ogre-core" }
+ogre-assets = { version = "1.0.1", path = "../ogre-assets" }
+ogre-core = { version = "1.0.1", path = "../ogre-core" }
 thiserror.workspace = true
 wgpu.workspace = true
 

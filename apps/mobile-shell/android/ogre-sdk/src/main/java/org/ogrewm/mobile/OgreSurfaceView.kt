@@ -18,6 +18,7 @@ import android.view.SurfaceView
  */
 class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     private var enginePtr: Long = 0L
+    private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var lastTouchX: Float = 0f
     private var lastTouchY: Float = 0f
 
@@ -130,7 +131,11 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                     val srgb = nativePendingImageIsSrgb(enginePtr, i) != 0
                     val encoded = nativePendingImageBytes(enginePtr, i)
                     if (texId < 0 || encoded.isEmpty()) continue
-                    val decoded = BitmapFactory.decodeByteArray(encoded, 0, encoded.size) ?: continue
+                    val opts = BitmapFactory.Options().apply {
+                        inPremultiplied = false
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    val decoded = BitmapFactory.decodeByteArray(encoded, 0, encoded.size, opts) ?: continue
                     val rgbaBitmap = if (decoded.config == Bitmap.Config.ARGB_8888) {
                         decoded
                     } else {
@@ -222,19 +227,44 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     override fun onTouchEvent(event: MotionEvent): Boolean {
         tapDetector.onTouchEvent(event)
         scaleDetector.onTouchEvent(event)
-        if (!scaleDetector.isInProgress && enginePtr != 0L) {
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    lastTouchX = event.x
-                    lastTouchY = event.y
+        if (enginePtr == 0L) return true
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                activePointerId = event.getPointerId(0)
+                lastTouchX = event.x
+                lastTouchY = event.y
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                // Pause single-finger orbit during multi-touch pinch.
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!scaleDetector.isInProgress && event.pointerCount == 1 && activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    val idx = event.findPointerIndex(activePointerId)
+                    if (idx >= 0) {
+                        val x = event.getX(idx)
+                        val y = event.getY(idx)
+                        val dx = (x - lastTouchX) * 0.008f
+                        val dy = (y - lastTouchY) * 0.008f
+                        lastTouchX = x
+                        lastTouchY = y
+                        nativeOrbitCamera(enginePtr, -dx, dy, 0f)
+                    }
                 }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.x - lastTouchX) * 0.008f
-                    val dy = (event.y - lastTouchY) * 0.008f
-                    lastTouchX = event.x
-                    lastTouchY = event.y
-                    nativeOrbitCamera(enginePtr, -dx, dy, 0f)
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val upIndex = event.actionIndex
+                val remainingIdx = if (upIndex == 0) 1 else 0
+                if (event.pointerCount == 2 && remainingIdx < event.pointerCount) {
+                    activePointerId = event.getPointerId(remainingIdx)
+                    lastTouchX = event.getX(remainingIdx)
+                    lastTouchY = event.getY(remainingIdx)
+                } else {
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
                 }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
             }
         }
         return true

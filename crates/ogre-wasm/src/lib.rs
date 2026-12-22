@@ -306,13 +306,20 @@ impl WasmOgreEngine {
         ibl_intensity: f32,
         environment_preset: u32,
     ) {
+        let safe_clamp = |v: f32, lo: f32, hi: f32, default: f32| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                default
+            }
+        };
         self.compositor = CompositorConfig {
             shadows_enabled,
             tone_mapping_enabled,
-            exposure: exposure.clamp(0.1, 4.0),
-            bloom_intensity: bloom_intensity.clamp(0.0, 2.0),
+            exposure: safe_clamp(exposure, 0.1, 4.0, 1.15),
+            bloom_intensity: safe_clamp(bloom_intensity, 0.0, 2.0, 0.22),
             fxaa_enabled,
-            ibl_intensity: ibl_intensity.clamp(0.0, 2.0),
+            ibl_intensity: safe_clamp(ibl_intensity, 0.0, 2.0, 0.35),
             environment: EnvironmentPreset::from_u32(environment_preset),
         };
         if let Some(renderer) = &mut self.renderer {
@@ -330,8 +337,9 @@ impl WasmOgreEngine {
         srgb: bool,
     ) -> Result<u32, JsValue> {
         let expected = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| JsValue::from_str("RGBA texture dimensions overflow"))?;
         if width == 0 || height == 0 || rgba_bytes.len() < expected {
             return Err(JsValue::from_str(
                 "invalid RGBA texture dimensions or byte length",
@@ -513,8 +521,10 @@ impl WasmOgreEngine {
                 },
                 bytes: vec![255, 255, 255, 255],
             });
-            self.pending_embedded_images
-                .push((tex_id, img.mime_type, img.srgb, img.bytes));
+            if !img.bytes.is_empty() {
+                self.pending_embedded_images
+                    .push((tex_id, img.mime_type, img.srgb, img.bytes));
+            }
         }
 
         if tex_base > 0 {
@@ -631,8 +641,9 @@ impl WasmOgreEngine {
         srgb: bool,
     ) -> Result<(), JsValue> {
         let expected = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| JsValue::from_str("RGBA texture dimensions overflow"))?;
         if width == 0 || height == 0 || rgba_bytes.len() < expected {
             return Err(JsValue::from_str(
                 "invalid RGBA texture dimensions or byte length",
@@ -786,28 +797,35 @@ impl WasmOgreEngine {
         let Some(renderer) = &mut self.renderer else {
             return 0;
         };
-        let active_meshes: std::collections::HashSet<u32> = self
-            .scene
-            .collect_renderables()
-            .into_iter()
-            .map(|r| r.mesh_id.0)
-            .collect();
+        let renderables = self.scene.collect_renderables();
+        let mut active_meshes: std::collections::HashSet<u32> =
+            renderables.iter().map(|r| r.mesh_id.0).collect();
+        let mut active_materials: std::collections::HashSet<u32> =
+            renderables.iter().map(|r| r.material_id.0).collect();
+        if !self.particles.is_empty() {
+            active_meshes.insert(0);
+            for (_, mat_id) in &self.particles {
+                active_materials.insert(*mat_id);
+            }
+        }
         let mut active_textures = std::collections::HashSet::new();
-        for mat in &self.materials {
-            if let Some(t) = mat.base_color_texture {
-                active_textures.insert(t);
-            }
-            if let Some(t) = mat.normal_texture {
-                active_textures.insert(t);
-            }
-            if let Some(t) = mat.metallic_roughness_texture {
-                active_textures.insert(t);
-            }
-            if let Some(t) = mat.occlusion_texture {
-                active_textures.insert(t);
-            }
-            if let Some(t) = mat.emissive_texture {
-                active_textures.insert(t);
+        for mat_id in active_materials {
+            if let Some(mat) = self.materials.get(mat_id as usize) {
+                if let Some(t) = mat.base_color_texture {
+                    active_textures.insert(t);
+                }
+                if let Some(t) = mat.normal_texture {
+                    active_textures.insert(t);
+                }
+                if let Some(t) = mat.metallic_roughness_texture {
+                    active_textures.insert(t);
+                }
+                if let Some(t) = mat.occlusion_texture {
+                    active_textures.insert(t);
+                }
+                if let Some(t) = mat.emissive_texture {
+                    active_textures.insert(t);
+                }
             }
         }
         let (freed_m, freed_t) = renderer.gc_unused_resources(&active_meshes, &active_textures);
@@ -818,7 +836,9 @@ impl WasmOgreEngine {
     pub fn load_ogre_compositor_script(&mut self, script: String) -> Result<String, JsValue> {
         let defs = parse_ogre_compositor_script(&script)
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
-        let first = &defs[0];
+        let first = defs
+            .first()
+            .ok_or_else(|| JsValue::from_str("no compositor block parsed"))?;
         let cfg = CompositorConfig::from_ogre_def(first);
         self.compositor = cfg;
         if let Some(renderer) = &mut self.renderer {
