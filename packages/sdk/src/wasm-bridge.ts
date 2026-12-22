@@ -243,6 +243,38 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
     return 1;
   }
 
+  pending_embedded_image_count(): number {
+    return 0;
+  }
+
+  pending_embedded_image_meta(_index: number): string {
+    return "";
+  }
+
+  pending_embedded_image_bytes(_index: number): Uint8Array {
+    return new Uint8Array(0);
+  }
+
+  clear_pending_embedded_images(): void {
+    // No-op in headless fallback mode.
+  }
+
+  replace_texture_rgba(
+    _textureId: number,
+    width: number,
+    height: number,
+    rgba: Uint8Array,
+    _srgb: boolean
+  ): void {
+    if (width <= 0 || height <= 0 || rgba.byteLength < width * height * 4) {
+      throw new Error("Invalid RGBA replacement buffer");
+    }
+  }
+
+  set_entity_cast_shadows(entityRaw: bigint, _castShadows: boolean): boolean {
+    return this.entities.has(entityRaw);
+  }
+
   spawn_instanced_grid(
     parentRaw: bigint,
     side: number,

@@ -77,15 +77,17 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
     assert.equal(stats.queuedDrawCalls, 1);
     assert.ok(stats.instanceCount > 0 && stats.instanceCount <= 101);
 
-    // Phase 2: GPU skinning rig, animation cross-fade, and screen-space raycast picking
-    const beamNode = sm.spawnSkinnedBeam(-1.5, -1.0, 0, 1);
-    assert.ok(beamNode.handle > 0n);
+    // Phase 2 + v0.6.0: Multi-skeleton GPU skinning (independent slots), animation cross-fade, raycast
+    const beamNode1 = sm.spawnSkinnedBeam(-1.5, -1.0, 0, 1);
+    const beamNode2 = sm.spawnSkinnedBeam(1.5, -1.0, 0, 1);
+    assert.ok(beamNode1.handle > 0n && beamNode2.handle > 0n);
     assert.equal(sm.playAnimation(1, 0.25), true);
-    assert.equal(sm.stepAnimation(0.016), 3);
+    assert.equal(sm.stepAnimation(0.016), 6); // 2 independent 3-joint skeletons
 
     const hit = sm.pickEntityAtScreen(0.5, 0.5);
     assert.ok(hit !== null, "expected screen-center raycast to hit an entity in WASM");
     assert.ok(hit.distance > 0);
+    assert.equal(sm.setEntityCastShadows(hit.entityHandle, false), true);
 
     // Phase 3 (v0.5.0): OGRE .compositor, .particle, .skeleton.xml, physics, and debug draw
     const compName = sm.loadOgreCompositorScript(`

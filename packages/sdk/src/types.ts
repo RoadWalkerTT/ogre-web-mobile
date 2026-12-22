@@ -110,6 +110,18 @@ export interface WasmEngineBridge {
   load_ogre_dotscene_xml(parentRaw: bigint, xml: string): number;
   load_gltf_bytes(bytes: Uint8Array): number;
   instantiate_gltf_bytes(parentRaw: bigint, bytes: Uint8Array): number;
+  pending_embedded_image_count(): number;
+  pending_embedded_image_meta(index: number): string;
+  pending_embedded_image_bytes(index: number): Uint8Array;
+  clear_pending_embedded_images(): void;
+  replace_texture_rgba(
+    textureId: number,
+    width: number,
+    height: number,
+    rgba: Uint8Array,
+    srgb: boolean
+  ): void;
+  set_entity_cast_shadows(entityRaw: bigint, castShadows: boolean): boolean;
   spawn_instanced_grid(
     parentRaw: bigint,
     side: number,

@@ -23,6 +23,8 @@ pub struct RenderableInstance {
     pub mesh_id: MeshId,
     pub material_id: MaterialId,
     pub world_matrix: Mat4,
+    /// `0` = identity (unskinned); `1..N` = per-skeleton dynamic skinning palette slot.
+    pub skin_index: u32,
     pub cast_shadows: bool,
 }
 
@@ -126,6 +128,7 @@ impl SceneManager {
             local_bounds,
             lod_levels: Vec::new(),
             attached_node: None,
+            skin_index: None,
             visible: true,
             cast_shadows: true,
         }));
@@ -142,6 +145,44 @@ impl SceneManager {
         if idx < self.entities.len() && self.entity_generations[idx] == entity.generation() {
             if let Some(ent) = &mut self.entities[idx] {
                 ent.material_id = material_id;
+                return Ok(());
+            }
+        }
+        Err(CoreError::InvalidEntityHandle {
+            index: entity.index(),
+            generation: entity.generation(),
+        })
+    }
+
+    /// Assigns an independent 1-based skeleton skin palette slot (`None` resets to unskinned slot `0`).
+    pub fn set_entity_skin(
+        &mut self,
+        entity: EntityHandle,
+        skin_index: Option<u32>,
+    ) -> Result<(), CoreError> {
+        let idx = entity.index() as usize;
+        if idx < self.entities.len() && self.entity_generations[idx] == entity.generation() {
+            if let Some(ent) = &mut self.entities[idx] {
+                ent.skin_index = skin_index;
+                return Ok(());
+            }
+        }
+        Err(CoreError::InvalidEntityHandle {
+            index: entity.index(),
+            generation: entity.generation(),
+        })
+    }
+
+    /// Controls whether an entity writes depth into the Cascaded Shadow Map pass.
+    pub fn set_entity_cast_shadows(
+        &mut self,
+        entity: EntityHandle,
+        cast_shadows: bool,
+    ) -> Result<(), CoreError> {
+        let idx = entity.index() as usize;
+        if idx < self.entities.len() && self.entity_generations[idx] == entity.generation() {
+            if let Some(ent) = &mut self.entities[idx] {
+                ent.cast_shadows = cast_shadows;
                 return Ok(());
             }
         }
@@ -308,6 +349,7 @@ impl SceneManager {
                     mesh_id: entity.mesh_id,
                     material_id: entity.material_id,
                     world_matrix,
+                    skin_index: entity.skin_index.unwrap_or(0),
                     cast_shadows: entity.cast_shadows,
                 });
             }
@@ -392,6 +434,7 @@ impl SceneManager {
                 mesh_id: resolved_mesh,
                 material_id: entity.material_id,
                 world_matrix,
+                skin_index: entity.skin_index.unwrap_or(0),
                 cast_shadows: entity.cast_shadows,
             });
         }

@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.6.0 (2026-12-23)
+
+### 多骨架獨立動態偏移 GPU 蒙皮
+* 升級 [pipeline.rs](crates/ogre-render/src/pipeline.rs) 的 `u_skin` 綁定為動態偏移多骨架調色盤緩衝（`INITIAL_SKIN_CAPACITY = 8`，支援自動倍增擴容），槽位 `0` 保留給未蒙皮物件之單位矩陣，槽位 `1..N` 透過 `update_skin_palette(slot, matrices)` 驅動多角色獨立骨骼變形。
+* 擴充 `ogre-core`（`Entity::skin_index`、`SceneManager::set_entity_skin`）與 `ogre-render`（`InstancedBatch` 依 `(material_id, mesh_id, skin_index, cast_shadows)` 分群批次），並新增 Metal 離屏雙骨架獨立變形 GPU 像素回歸測試（`gpu_v06_multi_skeleton_independent_deformation`）。
+
+### glTF 內嵌紋理自動解碼橋接與 PBR Clearcoat 擴充
+* [gltf_loader.rs](crates/ogre-assets/src/gltf_loader.rs) 啟用 `gltf` `extensions` 讀取 `KHR_materials_clearcoat`（`clearcoatFactor` / `clearcoatRoughnessFactor`），並保留節點 `skin_index`。
+* `ogre-wasm`、`@ogre-wm/sdk`（`SceneManager::loadGltfWithTextures`）與 `ogre-mobile`（C-ABI / JNI / Swift / Kotlin）實作 glTF 內嵌影像佔位與零 WASM 解碼膨脹之平台原生解碼替換（`replace_texture_rgba`）。
+
+### 陰影渲染品質與控制優化
+* 新增 `SceneManager::set_entity_cast_shadows` 與 `InstancedBatch::cast_shadows`，於 Pass 1 CSM 陰影通道略過不投射陰影之幾何體（如接收地面）。
+* [pbr.wgsl](crates/ogre-render/src/shaders/pbr.wgsl) 升級 `sample_csm_shadow_pcf` 加入級聯邊界 15% 平滑混合（Cascade Boundary Blending），消除級聯接縫跳變。
+
 ## v0.5.0 (2026-12-22)
 
 ### OGRE 經典生態深度相容

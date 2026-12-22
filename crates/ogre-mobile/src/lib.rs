@@ -3,7 +3,7 @@ mod android_jni;
 
 use ogre_assets::{
     load_gltf_from_slice, parse_ogre_material_script, AnimationClip, AnimationPlayer, MeshData,
-    PbrMaterial, Skeleton, TextureData,
+    PbrMaterial, Skeleton, TextureData, TextureFormat,
 };
 use ogre_core::{Aabb, EulerRot, Light, MaterialId, MeshId, NodeHandle, Quat, SceneManager, Vec3};
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -29,6 +29,7 @@ pub struct MobileEngineHandle {
     meshes: Vec<MeshData>,
     materials: Vec<PbrMaterial>,
     textures: Vec<TextureData>,
+    pending_embedded_images: Vec<(u32, String, Vec<u8>)>,
     queue: RenderQueue,
     renderer: Option<PbrRenderer>,
     lifecycle: SurfaceLifecycleState,
@@ -72,6 +73,7 @@ impl MobileEngineHandle {
                 .nodes_mut()
                 .set_scale(floor, Vec3::new(10.0, 0.2, 10.0));
             let e = scene.create_entity("FloorEntity", MeshId(0), MaterialId(2));
+            let _ = scene.set_entity_cast_shadows(e, false);
             let _ = scene.attach_entity_to_node(e, floor);
         }
 
@@ -108,6 +110,7 @@ impl MobileEngineHandle {
                 MaterialId(3),
                 beam_bounds,
             );
+            let _ = scene.set_entity_skin(e, Some(1));
             let _ = scene.attach_entity_to_node(e, beam_node);
         }
 
@@ -166,6 +169,7 @@ impl MobileEngineHandle {
             meshes,
             materials,
             textures,
+            pending_embedded_images: Vec::new(),
             queue: RenderQueue::new(),
             renderer: None,
             lifecycle: SurfaceLifecycleState::Detached,
@@ -364,7 +368,7 @@ impl MobileEngineHandle {
         self.queue.extract_visible_from_scene(&mut self.scene);
 
         if let Some(renderer) = &mut self.renderer {
-            renderer.update_skin_matrices(&skin_mats);
+            renderer.update_skin_palette(1, &skin_mats);
             if let Ok(stats) = renderer.render_instanced(
                 &self.scene,
                 self.queue.instances(),
@@ -672,12 +676,51 @@ pub unsafe extern "C" fn ogre_mobile_load_gltf(
     let handle = unsafe { &mut *engine };
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
     match load_gltf_from_slice(bytes) {
-        Ok(asset) => {
+        Ok(mut asset) => {
             let mesh_base = handle.meshes.len() as u32;
             let mat_base = handle.materials.len() as u32;
+            let tex_base = handle.textures.len() as u32;
             let count = asset.meshes.len() as i32;
+
+            // Reserve 1x1 white placeholder texture slots for embedded glTF images so platform
+            // decoders (UIImage / BitmapFactory) can hydrate them via `ogre_mobile_replace_texture_rgba`.
+            for (img_idx, img) in asset.images.into_iter().enumerate() {
+                let tex_id = tex_base + img_idx as u32;
+                handle.textures.push(TextureData {
+                    name: img.name,
+                    width: 1,
+                    height: 1,
+                    format: TextureFormat::Rgba8UnormSrgb,
+                    bytes: vec![255, 255, 255, 255],
+                });
+                handle
+                    .pending_embedded_images
+                    .push((tex_id, img.mime_type, img.bytes));
+            }
+
+            if tex_base > 0 {
+                for mat in &mut asset.materials {
+                    if let Some(t) = mat.base_color_texture.as_mut() {
+                        *t += tex_base;
+                    }
+                    if let Some(t) = mat.normal_texture.as_mut() {
+                        *t += tex_base;
+                    }
+                    if let Some(t) = mat.metallic_roughness_texture.as_mut() {
+                        *t += tex_base;
+                    }
+                    if let Some(t) = mat.occlusion_texture.as_mut() {
+                        *t += tex_base;
+                    }
+                    if let Some(t) = mat.emissive_texture.as_mut() {
+                        *t += tex_base;
+                    }
+                }
+            }
+
             handle.meshes.extend(asset.meshes);
             handle.materials.extend(asset.materials);
+            let has_skin = !asset.skeletons.is_empty();
             if let Some(skel) = asset.skeletons.into_iter().next() {
                 handle.skeleton = skel;
                 if !asset.animations.is_empty() {
@@ -719,6 +762,9 @@ pub unsafe extern "C" fn ogre_mobile_load_gltf(
                         MeshId(mesh_base + *m_idx as u32),
                         MaterialId(mat_base + *mat_idx as u32),
                     );
+                    if has_skin && node_def.skin_index.is_some() {
+                        let _ = handle.scene.set_entity_skin(e, Some(1));
+                    }
                     let _ = handle.scene.attach_entity_to_node(e, h);
                 }
                 node_handles.push(h);
@@ -885,6 +931,63 @@ pub unsafe extern "C" fn ogre_mobile_set_compositor(
     if let Some(renderer) = &mut handle.renderer {
         renderer.set_compositor(handle.compositor);
     }
+}
+
+/// Returns the number of queued embedded glTF images awaiting native decode.
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_pending_image_count(engine: *const MobileEngineHandle) -> u32 {
+    if engine.is_null() {
+        return 0;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &*engine };
+    handle.pending_embedded_images.len() as u32
+}
+
+/// Replaces a reserved texture slot with native-decoded RGBA8 pixels and uploads it to the GPU.
+///
+/// # Safety
+/// - `engine` must be valid, and `rgba_data` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_replace_texture_rgba(
+    engine: *mut MobileEngineHandle,
+    texture_id: u32,
+    width: u32,
+    height: u32,
+    rgba_data: *const u8,
+    len: usize,
+    srgb: bool,
+) -> i32 {
+    if engine.is_null() || rgba_data.is_null() || width == 0 || height == 0 {
+        return -1;
+    }
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if len < expected {
+        return -2;
+    }
+    // SAFETY: Caller guarantees `rgba_data` is valid for `len` bytes.
+    let handle = unsafe { &mut *engine };
+    let bytes = unsafe { std::slice::from_raw_parts(rgba_data, expected) };
+    let Some(slot) = handle.textures.get_mut(texture_id as usize) else {
+        return -3;
+    };
+    slot.width = width;
+    slot.height = height;
+    slot.format = if srgb {
+        TextureFormat::Rgba8UnormSrgb
+    } else {
+        TextureFormat::Rgba8Unorm
+    };
+    slot.bytes = bytes.to_vec();
+    if let Some(renderer) = &mut handle.renderer {
+        renderer.upload_texture(texture_id, slot);
+    }
+    0
 }
 
 /// Advances scene graph transforms and submits a frame only when `Attached`.

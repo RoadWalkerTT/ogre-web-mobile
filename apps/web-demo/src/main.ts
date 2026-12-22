@@ -111,7 +111,8 @@ async function bootstrap() {
     .createChildSceneNode("ShadowReceiverFloor")
     .setPosition(0, -1.65, 0)
     .setScale(14, 0.2, 14);
-  floorNode.attachNewEntity("FloorEntity", 0, parsedCount >= 3 ? 3 : 0);
+  const floorEnt = floorNode.attachNewEntity("FloorEntity", 0, parsedCount >= 3 ? 3 : 0);
+  sceneManager.setEntityCastShadows(floorEnt.handle, false);
 
   // Rotating hero hierarchy
   const pivotNode = rootNode.createChildSceneNode("PivotNode").setPosition(0, 0.1, 0);
@@ -293,9 +294,9 @@ async function bootstrap() {
         root.loadHdrEnvironment(bytes);
         if (statusMsg) statusMsg.textContent = `Uploaded custom HDRI (${file.name}).`;
       } else {
-        const meshCount = sceneManager.loadGltf(bytes);
+        const meshCount = await sceneManager.loadGltfWithTextures(bytes);
         updateInspectorTree();
-        if (statusMsg) statusMsg.textContent = `Loaded ${file.name} (${meshCount} meshes).`;
+        if (statusMsg) statusMsg.textContent = `Loaded ${file.name} (${meshCount} meshes + textures).`;
       }
     } catch (e) {
       if (statusMsg) statusMsg.textContent = `Asset load error: ${String(e)}`;
