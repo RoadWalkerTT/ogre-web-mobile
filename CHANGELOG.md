@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.5.0 (2026-12-22)
+
+### OGRE 經典生態深度相容
+* 新增 [ogre_skeleton.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/ogre_skeleton.rs)：支援 OGRE `.skeleton.xml` 與二進位 `.skeleton` 解析與逆綁定矩陣重建。
+* 新增 [ogre_particle.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/ogre_particle.rs)：支援 `.particle` 腳本解析與 DOD SoA 粒子模擬器，並透過 `RenderQueue::push_extra_instances` 以單一 GPU Instanced Draw Call 繪製。
+* 新增 [ogre_compositor.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/ogre_compositor.rs)：支援經典 `.compositor` 腳本直譯並套用至 `CompositorConfig`。
+
+### 視覺化除錯繪製層、解耦物理介面與 Web Worker / WebXR
+* 新增 [debug.wgsl](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-render/src/shaders/debug.wgsl) 與 [debug_draw.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-render/src/debug_draw.rs)：世界空間深度測試 `LineList` 管線，支援實體 AABB 線框與光源方向 Gizmo 除錯疊層。
+* 新增 [physics.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-core/src/physics.rs)：解耦 `PhysicsWorld` Trait（含 `physics` Feature Gate）與零依賴內建 `SimplePhysicsWorld` 剛體解算器。
+* `@ogre-wm/sdk`（`0.5.0`）新增 `OffscreenCanvas` Web Worker 用戶端（[ogre-worker.ts](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/packages/sdk/src/worker/ogre-worker.ts)）與 WebXR 視口控制（[webxr-session.ts](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/packages/sdk/src/xr/webxr-session.ts)）。
+
 ## v0.4.0 (2026-12-22)
 
 ### Cascaded Shadow Maps（CSM）與進階 PBR 渲染

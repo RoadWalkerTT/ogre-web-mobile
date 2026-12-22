@@ -128,6 +128,21 @@ export interface WasmEngineBridge {
   load_hdr_environment(bytes: Uint8Array): void;
   load_ktx2_texture(name: string, bytes: Uint8Array): number;
   pick_entity_at_screen(normX: number, normY: number): string;
+  set_mesh_morph_weight(meshId: number, weight: number): boolean;
+  gc_unused_gpu_resources(): number;
+  load_ogre_compositor_script(script: string): string;
+  load_ogre_skeleton_xml(xml: string): number;
+  load_ogre_particle_script(
+    script: string,
+    x: number,
+    y: number,
+    z: number,
+    materialId: number
+  ): number;
+  step_particles(dtSec: number): number;
+  add_physics_body(nodeRaw: bigint, y: number, halfHeight: number): number;
+  step_physics(dtSec: number): void;
+  set_debug_draw_flags(wireframeAabb: boolean, lightGizmos: boolean): void;
   material_count(): number;
   resize(width: number, height: number): void;
   step_frame(): number;

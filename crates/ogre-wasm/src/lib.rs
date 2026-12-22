@@ -1,15 +1,16 @@
 use ogre_assets::{
-    load_gltf_from_slice, parse_ogre_binary_mesh, parse_ogre_dotscene, parse_ogre_material_script,
-    parse_ogre_mesh_xml, AnimationClip, AnimationPlayer, MeshData, PbrMaterial, Skeleton,
-    TextureData, TextureFormat,
+    load_gltf_from_slice, parse_ogre_binary_mesh, parse_ogre_compositor_script,
+    parse_ogre_dotscene, parse_ogre_material_script, parse_ogre_mesh_xml,
+    parse_ogre_particle_script, parse_ogre_skeleton_xml, AnimationClip, AnimationPlayer, MeshData,
+    ParticleSystem, PbrMaterial, Skeleton, TextureData, TextureFormat,
 };
 use ogre_core::{
-    Aabb, EntityHandle, EulerRot, Light, LightType, MaterialId, MeshId, NodeHandle, Quat,
-    SceneManager, Vec3,
+    Aabb, EntityHandle, EulerRot, Light, LightType, MaterialId, MeshId, NodeHandle, PhysicsWorld,
+    Quat, RigidBodyDesc, SceneManager, SimplePhysicsWorld, Vec3,
 };
 use ogre_render::{
-    BackendKind, BackendPreference, CompositorConfig, EnvironmentPreset, FrameRenderStats,
-    PbrRenderer, RenderConfig, RenderQueue,
+    BackendKind, BackendPreference, CompositorConfig, DebugDrawFlags, EnvironmentPreset,
+    FrameRenderStats, PbrRenderer, RenderConfig, RenderQueue,
 };
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
@@ -24,6 +25,8 @@ pub struct WasmOgreEngine {
     skeleton: Option<Skeleton>,
     animations: Vec<AnimationClip>,
     anim_player: AnimationPlayer,
+    particles: Vec<(ParticleSystem, u32)>,
+    physics: SimplePhysicsWorld,
     render_queue: RenderQueue,
     renderer: Option<PbrRenderer>,
     compositor: CompositorConfig,
@@ -137,6 +140,8 @@ impl WasmOgreEngine {
             skeleton: None,
             animations: Vec::new(),
             anim_player: AnimationPlayer::default(),
+            particles: Vec::new(),
+            physics: SimplePhysicsWorld::default(),
             render_queue: RenderQueue::new(),
             renderer,
             compositor: CompositorConfig::default(),
@@ -650,6 +655,90 @@ impl WasmOgreEngine {
         (freed_m + freed_t) as u32
     }
 
+    /// Parses and applies a classic OGRE `.compositor` script directly to the active Compositor.
+    pub fn load_ogre_compositor_script(&mut self, script: String) -> Result<String, JsValue> {
+        let defs = parse_ogre_compositor_script(&script)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let first = &defs[0];
+        let cfg = CompositorConfig::from_ogre_def(first);
+        self.compositor = cfg;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_compositor(cfg);
+        }
+        Ok(first.name.clone())
+    }
+
+    /// Parses a classic OGRE `.skeleton.xml` document and binds it to the active animation player.
+    pub fn load_ogre_skeleton_xml(&mut self, xml: String) -> Result<u32, JsValue> {
+        let (skel, anims) =
+            parse_ogre_skeleton_xml(&xml).map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let count = skel.joints.len() as u32;
+        self.skeleton = Some(skel);
+        self.animations = anims;
+        self.anim_player.play(0, true);
+        Ok(count)
+    }
+
+    /// Parses a classic OGRE `.particle` script and spawns an instanced GPU particle emitter.
+    pub fn load_ogre_particle_script(
+        &mut self,
+        script: String,
+        x: f32,
+        y: f32,
+        z: f32,
+        material_id: u32,
+    ) -> Result<u32, JsValue> {
+        let defs = parse_ogre_particle_script(&script)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let count = defs.len() as u32;
+        for def in defs {
+            self.particles
+                .push((ParticleSystem::new(def, Vec3::new(x, y, z)), material_id));
+        }
+        Ok(count)
+    }
+
+    /// Advances all active DOD particle systems by `dt_sec` and returns active particle count.
+    pub fn step_particles(&mut self, dt_sec: f32) -> u32 {
+        let mut total = 0u32;
+        for (ps, _) in &mut self.particles {
+            ps.step(dt_sec);
+            total += ps.active_count() as u32;
+        }
+        total
+    }
+
+    /// Registers a dynamic rigid body on `node_raw` in the decoupled physics world.
+    pub fn add_physics_body(&mut self, node_raw: u64, y: f32, half_height: f32) -> u32 {
+        let handle = NodeHandle::from_u64(node_raw);
+        let id = self.physics.add_body(RigidBodyDesc {
+            node: handle,
+            position: Vec3::new(0.0, y, 0.0),
+            velocity: Vec3::ZERO,
+            half_height,
+            mass: 1.0,
+            restitution: 0.65,
+            is_static: false,
+        });
+        id as u32
+    }
+
+    /// Steps the physics world and synchronizes simulated transforms back into `SceneManager`.
+    pub fn step_physics(&mut self, dt_sec: f32) {
+        self.physics.step(dt_sec);
+        self.physics.sync_to_scene(&mut self.scene);
+    }
+
+    /// Toggles world-space visual debug overlays (entity AABB wireframes and light gizmos).
+    pub fn set_debug_draw_flags(&mut self, wireframe_aabb: bool, light_gizmos: bool) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_debug_flags(DebugDrawFlags {
+                wireframe_aabb,
+                light_gizmos,
+            });
+        }
+    }
+
     /// Spawns a 3D grid of instanced cubes under `parent_raw` to demonstrate GPU Instancing batching.
     pub fn spawn_instanced_grid(
         &mut self,
@@ -710,6 +799,13 @@ impl WasmOgreEngine {
         self.render_queue
             .extract_visible_from_scene(&mut self.scene);
 
+        // Append active DOD OGRE particle systems as single instanced GPU batches.
+        for (ps, mat_id) in &self.particles {
+            let mats = ps.collect_instance_matrices();
+            self.render_queue
+                .push_extra_instances(MeshId(0), MaterialId(*mat_id), &mats);
+        }
+
         if let Some(renderer) = &mut self.renderer {
             let stats = renderer
                 .render_instanced(
@@ -728,6 +824,7 @@ impl WasmOgreEngine {
                 draw_calls: self.render_queue.batches().len() as u32,
                 instance_count: self.render_queue.instances().len() as u32,
                 culled_entities: self.scene.last_culling_stats().culled_entities as u32,
+                debug_line_count: 0,
             };
             Ok(self.last_stats.draw_calls)
         }

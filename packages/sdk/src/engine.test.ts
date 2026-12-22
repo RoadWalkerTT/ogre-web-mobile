@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createOgreVueDirective, mountOgreForReact } from "./index.js";
+import {
+  createOgreVueDirective,
+  mountOgreForReact,
+  supportsOffscreenCanvas,
+  WebXrController,
+} from "./index.js";
 import { OgreRoot } from "./engine.js";
 
 describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
@@ -101,5 +106,8 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
     const vueDir = createOgreVueDirective();
     vueDir.mounted(fakeCanvas, { value: { sceneName: "VueAdapterTest", orbit: false } });
     vueDir.beforeUnmount(fakeCanvas);
+
+    assert.equal(supportsOffscreenCanvas(), false);
+    assert.equal(await WebXrController.isSupported("immersive-vr"), false);
   });
 });

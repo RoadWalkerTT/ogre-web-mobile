@@ -16,7 +16,7 @@
 | **Phase 2 (v0.2.0)** | GPU 硬體骨骼蒙皮動畫、Split-Sum HDRI IBL + BRDF LUT、KTX2 硬體壓縮紋理、3D 射線拾取與行動端 API 對齊 | 已完成（v0.2.0 本機提交） |
 | **v0.3.0** | 行動端互動 HUD 對齊、多 ABI Android `.aar` 打包、React / Vue 元件封裝與本機套件發佈預演 | 已完成（v0.3.0 本機提交） |
 | **v0.4.0** | Cascaded Shadow Maps（CSM）、進階 PBR（Clearcoat / Double-Sided / Morph Targets / Inverse-Transpose Normal）、GPU 資源生命週期 GC 與 LOD | 已完成（v0.4.0 本機提交） |
-| **v0.5.0** | OGRE `.skeleton`/`.particle`/`.compositor` 擴充、`OffscreenCanvas` Worker、可選物理介面與視覺化除錯層 | 規劃中（本機驗證） |
+| **v0.5.0** | OGRE `.skeleton`/`.particle`/`.compositor` 擴充、`OffscreenCanvas` Worker、可選物理介面與視覺化除錯層 | 已完成（v0.5.0 本機提交） |
 | **v1.0.0** | SemVer API 凍結、大型複雜 glTF 場景壓力基準、GitHub 公開倉庫首推、CI / Pages / Release 上線與三端套件庫上架 | 規劃中（唯一對外推送節點） |
 
 > 專案策略約束：所有 `v0.1.0` 至 `v0.5.0` 開發與三端驗證均在本機 Git 倉庫完成並以本機 Tag 封版，待 `v1.0.0` 全部驗收通過後再統一推送至 GitHub 與公開發佈。

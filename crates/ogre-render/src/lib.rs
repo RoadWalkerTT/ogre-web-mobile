@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod compositor;
+pub mod debug_draw;
 pub mod error;
 pub mod headless;
 pub mod ibl;
@@ -9,6 +10,7 @@ pub mod uniforms;
 
 pub use backend::{BackendKind, BackendPreference, RenderConfig};
 pub use compositor::{CompositorConfig, CompositorPassKind, EnvironmentPreset};
+pub use debug_draw::{DebugDrawFlags, DebugLineBatch, DebugVertex};
 pub use error::RenderError;
 pub use headless::{render_offscreen_rgba, render_offscreen_rgba_skinned, OffscreenFrame};
 pub use ibl::{
@@ -18,7 +20,7 @@ pub use ibl::{
 pub use pipeline::{align_up, GpuMesh, GpuResourceStats, GpuTexture, PbrRenderer};
 pub use renderer::{
     DrawCommand, FrameRenderStats, InstanceData, InstancedBatch, RenderQueue, WgpuContext,
-    PBR_WGSL_SOURCE, POSTPROCESS_WGSL_SOURCE, SHADOW_WGSL_SOURCE,
+    DEBUG_WGSL_SOURCE, PBR_WGSL_SOURCE, POSTPROCESS_WGSL_SOURCE, SHADOW_WGSL_SOURCE,
 };
 pub use uniforms::{
     compute_csm_light_vps, compute_directional_light_vp, CameraUniform, CompositorUniform,

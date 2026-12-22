@@ -298,6 +298,51 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
     return `${first[1].name}|${first[0].toString()}|5.000`;
   }
 
+  set_mesh_morph_weight(_meshId: number, _weight: number): boolean {
+    return true;
+  }
+
+  gc_unused_gpu_resources(): number {
+    return 0;
+  }
+
+  load_ogre_compositor_script(script: string): string {
+    const m = script.match(/compositor\s+(\S+)/);
+    return m?.[1] ?? "DefaultCompositor";
+  }
+
+  load_ogre_skeleton_xml(xml: string): number {
+    const matches = xml.match(/<bone\b/g);
+    return matches ? matches.length : 0;
+  }
+
+  load_ogre_particle_script(
+    script: string,
+    _x: number,
+    _y: number,
+    _z: number,
+    _materialId: number
+  ): number {
+    const matches = script.match(/particle_system\s+\S+/g);
+    return matches ? matches.length : 0;
+  }
+
+  step_particles(_dtSec: number): number {
+    return 0;
+  }
+
+  add_physics_body(_nodeRaw: bigint, _y: number, _halfHeight: number): number {
+    return 0;
+  }
+
+  step_physics(_dtSec: number): void {
+    // No-op in headless fallback mode.
+  }
+
+  set_debug_draw_flags(_wireframeAabb: boolean, _lightGizmos: boolean): void {
+    // No-op in headless fallback mode.
+  }
+
   material_count(): number {
     return this.materialCount;
   }

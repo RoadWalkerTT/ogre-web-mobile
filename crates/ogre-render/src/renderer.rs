@@ -12,6 +12,9 @@ pub const SHADOW_WGSL_SOURCE: &str = include_str!("shaders/shadow.wgsl");
 /// Built-in WGSL Compositor post-process shader (Bloom + FXAA + ACES Tone Mapping).
 pub const POSTPROCESS_WGSL_SOURCE: &str = include_str!("shaders/postprocess.wgsl");
 
+/// Built-in WGSL world-space debug line draw shader (AABBs and light gizmos).
+pub const DEBUG_WGSL_SOURCE: &str = include_str!("shaders/debug.wgsl");
+
 /// Per-instance GPU vertex buffer element (`VertexStepMode::Instance`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -57,6 +60,7 @@ pub struct FrameRenderStats {
     pub draw_calls: u32,
     pub instance_count: u32,
     pub culled_entities: u32,
+    pub debug_line_count: u32,
 }
 
 /// Frame-local DOD render queue supporting material sorting and GPU instancing batching.
@@ -86,6 +90,29 @@ impl RenderQueue {
     pub fn extract_visible_from_scene(&mut self, scene: &mut SceneManager) {
         let raw = scene.collect_visible_renderables();
         self.build_from_renderables(raw);
+    }
+
+    /// Appends extra instanced matrices (such as DOD particle billboards) as a single GPU batch.
+    pub fn push_extra_instances(
+        &mut self,
+        mesh_id: MeshId,
+        material_id: MaterialId,
+        matrices: &[ogre_core::Mat4],
+    ) {
+        if matrices.is_empty() {
+            return;
+        }
+        let first = self.instances.len() as u32;
+        for mat in matrices {
+            let cols = mat.to_cols_array_2d();
+            self.instances.push(InstanceData::from_cols_array_2d(cols));
+        }
+        self.batches.push(InstancedBatch {
+            mesh_id,
+            material_id,
+            first_instance: first,
+            instance_count: matrices.len() as u32,
+        });
     }
 
     fn build_from_renderables(&mut self, mut raw: Vec<RenderableInstance>) {

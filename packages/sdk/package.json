@@ -1,6 +1,6 @@
 {
   "name": "@ogre-wm/sdk",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "files": [
     "dist",
@@ -21,6 +21,14 @@
     "./adapters/vue": {
       "types": "./dist/adapters/vue.d.ts",
       "import": "./dist/adapters/vue.js"
+    },
+    "./worker": {
+      "types": "./dist/worker/ogre-worker.d.ts",
+      "import": "./dist/worker/ogre-worker.js"
+    },
+    "./xr": {
+      "types": "./dist/xr/webxr-session.d.ts",
+      "import": "./dist/xr/webxr-session.js"
     },
     "./wasm-webgpu": {
       "types": "./wasm-webgpu/ogre_wasm.d.ts",

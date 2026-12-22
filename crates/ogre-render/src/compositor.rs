@@ -54,6 +54,19 @@ impl Default for CompositorConfig {
 }
 
 impl CompositorConfig {
+    /// Converts a parsed classic OGRE `.compositor` script definition into [`CompositorConfig`].
+    pub fn from_ogre_def(def: &ogre_assets::OgreCompositorDef) -> Self {
+        Self {
+            shadows_enabled: def.shadows_enabled,
+            tone_mapping_enabled: def.tone_mapping_enabled,
+            exposure: def.exposure,
+            bloom_intensity: def.bloom_intensity,
+            fxaa_enabled: def.fxaa_enabled,
+            ibl_intensity: def.ibl_intensity,
+            environment: EnvironmentPreset::from_u32(def.environment_preset),
+        }
+    }
+
     /// Returns the ordered active compositor passes for the current configuration.
     pub fn active_passes(&self) -> Vec<CompositorPassKind> {
         let mut passes = Vec::with_capacity(4);

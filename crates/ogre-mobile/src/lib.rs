@@ -383,6 +383,7 @@ impl MobileEngineHandle {
             draw_calls: self.queue.batches().len() as u32,
             instance_count: self.queue.instances().len() as u32,
             culled_entities: self.scene.last_culling_stats().culled_entities as u32,
+            debug_line_count: 0,
         };
         self.last_stats.draw_calls
     }

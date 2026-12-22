@@ -1,10 +1,11 @@
 use crate::backend::{BackendKind, RenderConfig};
 use crate::compositor::CompositorConfig;
+use crate::debug_draw::{DebugDrawFlags, DebugLineBatch, DebugVertex};
 use crate::error::RenderError;
 use crate::ibl::{parse_radiance_hdr, GpuIblResources};
 use crate::renderer::{
-    FrameRenderStats, InstanceData, InstancedBatch, PBR_WGSL_SOURCE, POSTPROCESS_WGSL_SOURCE,
-    SHADOW_WGSL_SOURCE,
+    FrameRenderStats, InstanceData, InstancedBatch, DEBUG_WGSL_SOURCE, PBR_WGSL_SOURCE,
+    POSTPROCESS_WGSL_SOURCE, SHADOW_WGSL_SOURCE,
 };
 use crate::uniforms::{
     compute_csm_light_vps, CameraUniform, CompositorUniform, LightArrayUniform, MaterialUniform,
@@ -259,7 +260,14 @@ pub struct PbrRenderer {
     pbr_pipeline: wgpu::RenderPipeline,
     pbr_double_sided_pipeline: wgpu::RenderPipeline,
     pbr_transparent_pipeline: wgpu::RenderPipeline,
+    debug_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
+
+    // Debug line draw overlay
+    debug_flags: DebugDrawFlags,
+    debug_batch: DebugLineBatch,
+    debug_vertex_buffer: wgpu::Buffer,
+    debug_vertex_capacity: usize,
 
     // Frame uniforms & IBL (Group 0)
     camera_buffer: wgpu::Buffer,
@@ -992,6 +1000,70 @@ impl PbrRenderer {
                 cache: None,
             });
 
+        // 2c. World-Space Debug Draw LineList Pipeline (AABB wireframes & light gizmos)
+        let debug_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("OgreWM Debug Line Shader"),
+            source: wgpu::ShaderSource::Wgsl(DEBUG_WGSL_SOURCE.into()),
+        });
+        let debug_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("OgreWM Debug PipelineLayout"),
+                bind_group_layouts: &[&frame_bind_group_layout],
+                push_constant_ranges: &[],
+            });
+        let debug_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: size_of::<DebugVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+            ],
+        };
+        let debug_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("OgreWM Debug Line Pipeline"),
+            layout: Some(&debug_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &debug_shader,
+                entry_point: Some("vs_debug"),
+                buffers: &[debug_vertex_layout],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &debug_shader,
+                entry_point: Some("fs_debug"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: scene_color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let debug_vertex_capacity = 512usize;
+        let debug_vertex_buffer = create_debug_vertex_buffer(&device, debug_vertex_capacity);
+
         // 3. Compositor Post-Process Pipeline
         let post_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1102,7 +1174,12 @@ impl PbrRenderer {
             pbr_pipeline,
             pbr_double_sided_pipeline,
             pbr_transparent_pipeline,
+            debug_pipeline,
             post_pipeline,
+            debug_flags: DebugDrawFlags::default(),
+            debug_batch: DebugLineBatch::new(),
+            debug_vertex_buffer,
+            debug_vertex_capacity,
             camera_buffer,
             shadow_cascade_buffer,
             shadow_cascade_stride,
@@ -1163,6 +1240,14 @@ impl PbrRenderer {
 
     pub fn set_clear_color(&mut self, r: f64, g: f64, b: f64, a: f64) {
         self.clear_color = wgpu::Color { r, g, b, a };
+    }
+
+    pub fn set_debug_flags(&mut self, flags: DebugDrawFlags) {
+        self.debug_flags = flags;
+    }
+
+    pub const fn debug_flags(&self) -> DebugDrawFlags {
+        self.debug_flags
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -1494,6 +1579,23 @@ impl PbrRenderer {
                 label: Some("OgreWM Compositor Frame Encoder"),
             });
 
+        let debug_vertex_count = if self.debug_flags.any_enabled() {
+            self.debug_batch.build_for_scene(scene, self.debug_flags);
+            let verts = self.debug_batch.vertices();
+            if !verts.is_empty() {
+                if verts.len() > self.debug_vertex_capacity {
+                    let next = verts.len().next_power_of_two().max(512);
+                    self.debug_vertex_buffer = create_debug_vertex_buffer(&self.device, next);
+                    self.debug_vertex_capacity = next;
+                }
+                self.queue
+                    .write_buffer(&self.debug_vertex_buffer, 0, bytemuck::cast_slice(verts));
+            }
+            verts.len() as u32
+        } else {
+            0
+        };
+
         // Pass 1: 3-Cascade Directional Shadow Map Atlas (1536x512, single render pass via viewports)
         if self.compositor.shadows_enabled && !batches.is_empty() {
             let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1642,6 +1744,14 @@ impl PbrRenderer {
                     draw_calls += 1;
                 }
             }
+            // 2c. World-Space Debug Draw LineList overlay (depth-tested)
+            if debug_vertex_count >= 2 {
+                scene_pass.set_pipeline(&self.debug_pipeline);
+                scene_pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                scene_pass.set_vertex_buffer(0, self.debug_vertex_buffer.slice(..));
+                scene_pass.draw(0..debug_vertex_count, 0..1);
+                draw_calls += 1;
+            }
         }
 
         // Pass 3: Compositor Post-Process (Bloom + FXAA + ACES Tone Mapping) -> Swapchain
@@ -1672,6 +1782,7 @@ impl PbrRenderer {
             draw_calls,
             instance_count: instances.len() as u32,
             culled_entities: scene.last_culling_stats().culled_entities as u32,
+            debug_line_count: debug_vertex_count / 2,
         })
     }
 }
@@ -1760,6 +1871,15 @@ fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffe
     })
 }
 
+fn create_debug_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("OgreWM Debug Line Vertex Buffer"),
+        size: (size_of::<DebugVertex>() * capacity) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 fn create_post_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -1827,8 +1947,14 @@ mod tests {
                 label: Some("Validate PostProcess WGSL"),
                 source: wgpu::ShaderSource::Wgsl(POSTPROCESS_WGSL_SOURCE.into()),
             });
+        let debug_mod = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Validate Debug WGSL"),
+                source: wgpu::ShaderSource::Wgsl(DEBUG_WGSL_SOURCE.into()),
+            });
 
-        let _ = (shadow_mod, pbr_mod, post_mod);
+        let _ = (shadow_mod, pbr_mod, post_mod, debug_mod);
         let validation_err = pollster::block_on(ctx.device.pop_error_scope());
         assert!(
             validation_err.is_none(),
