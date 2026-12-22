@@ -25,6 +25,12 @@ jobs:
       - run: ./scripts/build-wasm.sh
       - run: npm install
       - run: npm run build:sdk && npm run test:ts
+      - name: Pack @ogre-wm/sdk tarball
+        run: (cd packages/sdk && npm pack)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OgreWM-Web-SDK-Tarball
+          path: packages/sdk/ogre-wm-sdk-*.tgz
       - name: Publish to npm
         if: env.NODE_AUTH_TOKEN != ''
         env:
@@ -87,3 +93,24 @@ jobs:
         with:
           name: OgreMobile-Android-jniLibs
           path: apps/mobile-shell/android/jniLibs
+
+  create-github-release:
+    name: Create GitHub Release with Cross-Platform Assets
+    needs: [publish-web, package-ios, package-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist-release
+          cp release-assets/OgreWM-Web-SDK-Tarball/*.tgz dist-release/
+          cp release-assets/OgreMobile-iOS-XCFramework/OgreMobile.xcframework.zip dist-release/
+          cp release-assets/OgreMobile-Android-AAR/ogre-sdk-release.aar dist-release/
+          gh release create "${GITHUB_REF_NAME}" dist-release/* \
+            --title "OgreWM ${GITHUB_REF_NAME}" \
+            --generate-notes

@@ -1,6 +1,6 @@
 # OgreWM（OGRE for Web & Mobile）
 
-OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotlin 高階封裝的開源跨平台 3D 渲染引擎（目前本機封版進度：`v0.8.0`）。
+OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotlin 高階封裝的開源跨平台 3D 渲染引擎（目前正式版本：`v1.0.0`）。
 
 專案採取混合架構定位：
 1. **對外開發介面**：沿用經典 OGRE 場景圖概念（`OgreRoot`、`SceneManager`、`SceneNode`、`Entity`、`Camera`、`Light`），面向 Web 開發者提供型別安全的 TypeScript SDK（`@ogre-wm/sdk`，內含 React / Vue 元件封裝、`OffscreenCanvas` Web Worker 與 WebXR 控制器），並向行動端提供原生 Swift（SPM `XCFramework`）與 Kotlin（多 ABI Android `.aar`）。
@@ -72,7 +72,7 @@ npm run dev:web
 ```bash
 ./scripts/build-ios.sh
 ./scripts/build-android.sh
-./scripts/sync-version.sh 0.8.0
+./scripts/sync-version.sh 1.0.0
 ```
 
 ---
@@ -84,7 +84,8 @@ npm run dev:web
 * [從 OGRE 1.x / Ogre-Next 遷移指南](docs/MIGRATION_FROM_OGRE.md)
 * [效能與產物體積基準報告](docs/BENCHMARKS.md)
 * [專案 Roadmap 與執行計畫](docs/ROADMAP.md)
-* 教學文件：[01 Hello Cube](docs/tutorials/01-hello-cube.md) / [02 glTF PBR 貼圖](docs/tutorials/02-gltf-pbr-textures.md) / [03 遷移 OGRE 資產](docs/tutorials/03-migrating-ogre-assets.md)
+* 教學文件：[01 Hello Cube](docs/tutorials/01-hello-cube.md) / [02 glTF PBR 貼圖](docs/tutorials/02-gltf-pbr-textures.md) / [03 遷移 OGRE 資產](docs/tutorials/03-migrating-ogre-assets.md) / [04 React / Vue 與行動端 HUD](docs/tutorials/04-react-vue-mobile-hud.md)
+* [安全性政策（SECURITY）](SECURITY.md)
 * [變更紀錄（CHANGELOG）](CHANGELOG.md)
 * [ADR-0001：採用 Rust 與 wgpu 作為單一跨平台渲染核心](docs/adr/0001-rust-wgpu-core.md)
 * [ADR-0002：對外經典 OGRE 場景圖 API 與內部 DOD PBR 管線分離](docs/adr/0002-hybrid-ogre-api.md)

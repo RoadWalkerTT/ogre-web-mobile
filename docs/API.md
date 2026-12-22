@@ -1,4 +1,4 @@
-# OgreWM API 參考手冊（v0.8.0）
+# OgreWM API 參考手冊（v1.0.0）
 
 本文件彙整 Web TypeScript SDK（`@ogre-wm/sdk`）、框架封裝 / Web Worker / WebXR 模組，以及行動端原生 FFI（iOS Swift / Android Kotlin）的公開介面。
 

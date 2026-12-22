@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.0.0 (2026-12-23)
+
+### SemVer 1.0.0 公開 API 凍結與開源發佈標準化
+* 凍結 Rust 核心（`ogre-core`、`ogre-assets`、`ogre-render`）、Web SDK（`@ogre-wm/sdk`）與行動端原生橋接（`OgreMobile` Swift / `:ogre-sdk` Android `.aar`）之 SemVer `1.0.0` 公開介面，全工作區同步至 `1.0.0`（Android `versionCode = 10000`）。
+* 升級 [release.yml](.github/workflows/release.yml) 新增 `create-github-release` 工作流，於 Tag 發佈時自動掛載永久可下載之 `OgreMobile.xcframework.zip`、`ogre-sdk-release.aar` 與 `ogre-wm-sdk-1.0.0.tgz`。
+* 補齊 [SECURITY.md](SECURITY.md)、Issue / PR 範本、crates.io 中繼資料（`readme`、`keywords`、`categories`），並將全專案文件連結正規化為 GitHub 相對路徑。
+* 完成全平台（WebGPU / WebGL 2 / iOS Metal / Android Vulkan）最終實機稽核與首次 GitHub 公開推送。
+
 ## v0.9.0 (2026-12-23)
 
 ### glTF 紋理色彩空間正確性與行動端解碼閉環

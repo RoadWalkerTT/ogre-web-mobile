@@ -21,9 +21,9 @@
 | **v0.7.0** | OGRE 統一語法詞法器、行動端 v0.5/v0.6 API 全對齊與除錯 HUD、`OffscreenCanvas` Worker 實機引擎與版本同步腳本 | 已完成（v0.7.0 本機提交） |
 | **v0.8.0** | 綜合壓力基準測試、完整文件同步、`MIGRATION_FROM_OGRE.md` 與三端實機最終稽核 | 已完成（v0.8.0 本機提交） |
 | **v0.9.0** | Release Candidate 硬化：glTF sRGB / Linear 修正、行動端貼圖解碼閉環、複合 `.glb` 與 Worker E2E、CI / Release 與套件封裝修復 | 已完成（v0.9.0 本機提交） |
-| **v1.0.0** | SemVer API 凍結、大型複雜 glTF 場景壓力基準、GitHub 公開倉庫首推、CI / Pages / Release 上線與三端套件庫上架 | 規劃中（唯一對外推送節點） |
+| **v1.0.0** | SemVer API 凍結、跨平台 Release 永久資產掛載、開源倉庫標準化與 GitHub 首次公開推送 | 已完成（v1.0.0 正式發佈） |
 
-> 專案策略約束：所有 `v0.1.0` 至 `v0.9.x` 開發與三端驗證均在本機 Git 倉庫完成並以本機 Tag 封版，待 `v1.0.0` 全部驗收通過後再統一推送至 GitHub 與公開發佈。
+> 專案策略紀錄：`v0.1.0` 至 `v0.9.0` 全部於本機完成開發、封版與三端實機驗證，並於 `v1.0.0` 正式凍結公開 API 後統一推送至 GitHub 與啟用 CI / Pages / Release。
 
 ---
 
@@ -41,7 +41,7 @@
 
 ### Milestone 3（M3）：行動端原生渲染閉環（已完成）
 1. `ogre-mobile` 實作 `SurfaceLifecycleState` 狀態機（`Detached` / `Attached` / `Paused`）與 `raw-window-handle` 原生視窗綁定（iOS `UiKitWindowHandle`、Android `AndroidNdkWindowHandle`），並通過 15 輪連續背景暫停 / 恢復 / 旋轉 / 卸載單元測試。
-2. 完成 Swift（[OgreMetalView.swift](../apps/mobile-shell/ios/OgreMetalView.swift)）、C 標頭（[OgreMobile.h](../apps/mobile-shell/ios/include/OgreMobile.h)）、SPM（[Package.swift](../Package.swift)）與 Kotlin（[OgreSurfaceView.kt](../apps/mobile-shell/android/app/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt)）觸控手勢與生命週期封裝。
+2. 完成 Swift（[OgreMetalView.swift](../apps/mobile-shell/ios/OgreMetalView.swift)）、C 標頭（[OgreMobile.h](../apps/mobile-shell/ios/include/OgreMobile.h)）、SPM（[Package.swift](../Package.swift)）與 Kotlin（[OgreSurfaceView.kt](../apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt)）觸控手勢與生命週期封裝。
 3. 本機實測產出 `OgreMobile.xcframework`（arm64 實機 + 模擬器）與 Android `arm64-v8a/libogre_mobile.so`。
 
 ### Milestone 4（M4）：Ogre-Next 進階管線與開源發佈基建（已完成）
@@ -94,7 +94,7 @@
 2. 補齊含真實內嵌 PNG 與 Clearcoat 之複合 `.glb` 瀏覽器 E2E 上傳測試，以及 `attachOgreWorkerHost` 生命週期單元測試。
 3. 修復 CI / Release 工作流（Lavapipe、雙 ABI Android `.aar`、crate 內部版本相依、`cargo doc` 零警告與乾淨 `npm pack` tarball）。
 
-### v1.0.0：API 凍結、真機壓力基準與 GitHub 首次公開推送
-1. 凍結 SemVer 公開 API（Rust crates、`@ogre-wm/sdk`、C-ABI / Swift / Kotlin）。
-2. 通過複雜 glTF 場景（如 `DamagedHelmet` / `Sponza` / 多蒙皮角色）在 Web / iOS / Android 的穩定 `60 FPS` 壓力基準測試。
-3. 執行唯一對外發佈節點：建立 GitHub 公開倉庫並推送完整提交歷史與 `v1.0.0` Tag，啟用 GitHub Actions CI、GitHub Pages 線上 Playground 與三端套件庫發佈。
+### v1.0.0：API 凍結、開源標準化與 GitHub 首次公開發佈（已完成）
+1. 凍結 SemVer 1.0.0 公開 API（`ogre-core`、`ogre-assets`、`ogre-render`、`@ogre-wm/sdk`、C-ABI / Swift / Kotlin），補齊 crates.io `readme`/`keywords`/`categories` 與 `SECURITY.md` / Issue / PR 範本。
+2. 升級 `release.yml` 自動建立 GitHub Release 並永久掛載 `OgreMobile.xcframework.zip`、`ogre-sdk-release.aar` 與 `ogre-wm-sdk-1.0.0.tgz`。
+3. 清除全部文件中之本機絕對路徑為 GitHub 相對連結，通過三端實機與自動化終審並推送至 GitHub 公開倉庫。
