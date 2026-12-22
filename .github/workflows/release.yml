@@ -56,7 +56,7 @@ jobs:
 
   package-ios:
     name: Package iOS XCFramework Artifact
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -111,6 +111,10 @@ jobs:
           cp release-assets/OgreWM-Web-SDK-Tarball/*.tgz dist-release/
           cp release-assets/OgreMobile-iOS-XCFramework/OgreMobile.xcframework.zip dist-release/
           cp release-assets/OgreMobile-Android-AAR/ogre-sdk-release.aar dist-release/
-          gh release create "${GITHUB_REF_NAME}" dist-release/* \
-            --title "OgreWM ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist-release/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist-release/* \
+              --title "OgreWM ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

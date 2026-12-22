@@ -53,7 +53,7 @@ jobs:
 
   ios-xcframework:
     name: iOS Metal XCFramework & macOS GPU Tests
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
