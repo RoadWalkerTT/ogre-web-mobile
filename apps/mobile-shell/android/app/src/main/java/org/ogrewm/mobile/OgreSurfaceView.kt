@@ -76,6 +76,34 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         return if (enginePtr != 0L) nativeRenderFrame(enginePtr) else 0
     }
 
+    fun setEnvironmentPreset(preset: Int) {
+        if (enginePtr != 0L) nativeSetEnvironment(enginePtr, preset)
+    }
+
+    fun playAnimation(clipIndex: Int, blendDurationSec: Float = 0.35f): Int {
+        return if (enginePtr != 0L) nativePlayAnimation(enginePtr, clipIndex, blendDurationSec) else -1
+    }
+
+    fun pickScreenPoint(normX: Float, normY: Float): Long {
+        return if (enginePtr != 0L) nativePickScreenPoint(enginePtr, normX, normY) else 0L
+    }
+
+    fun loadGltf(bytes: ByteArray): Int {
+        return if (enginePtr != 0L) nativeLoadGltf(enginePtr, bytes) else -1
+    }
+
+    fun loadHdrEnvironment(bytes: ByteArray): Int {
+        return if (enginePtr != 0L) nativeLoadHdrEnvironment(enginePtr, bytes) else -1
+    }
+
+    fun loadKtx2Texture(bytes: ByteArray): Int {
+        return if (enginePtr != 0L) nativeLoadKtx2Texture(enginePtr, bytes) else -1
+    }
+
+    fun loadOgreMaterial(script: String): Int {
+        return if (enginePtr != 0L) nativeLoadOgreMaterial(enginePtr, script) else -1
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         scaleDetector.onTouchEvent(event)
         if (!scaleDetector.isInProgress && enginePtr != 0L) {
@@ -105,6 +133,13 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private external fun nativeSetDprCap(enginePtr: Long, dprCap: Float)
     private external fun nativeOrbitCamera(enginePtr: Long, deltaYaw: Float, deltaPitch: Float, zoomDelta: Float)
     private external fun nativeRenderFrame(enginePtr: Long): Int
+    private external fun nativeSetEnvironment(enginePtr: Long, preset: Int)
+    private external fun nativePlayAnimation(enginePtr: Long, clipIndex: Int, blendDurationSec: Float): Int
+    private external fun nativePickScreenPoint(enginePtr: Long, normX: Float, normY: Float): Long
+    private external fun nativeLoadGltf(enginePtr: Long, data: ByteArray): Int
+    private external fun nativeLoadHdrEnvironment(enginePtr: Long, data: ByteArray): Int
+    private external fun nativeLoadKtx2Texture(enginePtr: Long, data: ByteArray): Int
+    private external fun nativeLoadOgreMaterial(enginePtr: Long, script: String): Int
     private external fun nativeDestroy(enginePtr: Long)
 
     companion object {

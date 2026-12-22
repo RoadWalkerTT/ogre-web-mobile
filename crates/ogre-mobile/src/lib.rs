@@ -2,12 +2,15 @@
 mod android_jni;
 
 use ogre_assets::{
-    load_gltf_from_slice, parse_ogre_material_script, MeshData, PbrMaterial, TextureData,
+    load_gltf_from_slice, parse_ogre_material_script, AnimationClip, AnimationPlayer, MeshData,
+    PbrMaterial, Skeleton, TextureData,
 };
-use ogre_core::{EulerRot, Light, MaterialId, MeshId, NodeHandle, Quat, SceneManager, Vec3};
+use ogre_core::{Aabb, EulerRot, Light, MaterialId, MeshId, NodeHandle, Quat, SceneManager, Vec3};
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use ogre_render::{BackendPreference, RenderConfig};
-use ogre_render::{CompositorConfig, FrameRenderStats, PbrRenderer, RenderQueue};
+use ogre_render::{
+    CompositorConfig, EnvironmentPreset, FrameRenderStats, PbrRenderer, RenderQueue,
+};
 use std::ffi::{c_char, c_void, CStr};
 
 /// Strict surface lifecycle state machine preventing Metal background commits and
@@ -37,6 +40,9 @@ pub struct MobileEngineHandle {
     orbit_distance: f32,
     demo_pivot: Option<NodeHandle>,
     demo_satellite: Option<NodeHandle>,
+    skeleton: Skeleton,
+    animations: Vec<AnimationClip>,
+    anim_player: AnimationPlayer,
     frame_counter: u64,
     width: u32,
     height: u32,
@@ -91,7 +97,26 @@ impl MobileEngineHandle {
             }
         }
 
-        let meshes = vec![MeshData::unit_cube("MobileUnitCube")];
+        if let Ok(beam_node) = scene.create_scene_node(root, "SkinnedBeamNode") {
+            let _ = scene
+                .nodes_mut()
+                .set_position(beam_node, Vec3::new(-1.65, -1.4, -0.35));
+            let beam_bounds = Aabb::new(Vec3::new(-0.9, 0.0, -0.5), Vec3::new(0.9, 2.5, 0.5));
+            let e = scene.create_entity_with_bounds(
+                "SkinnedBeam",
+                MeshId(1),
+                MaterialId(3),
+                beam_bounds,
+            );
+            let _ = scene.attach_entity_to_node(e, beam_node);
+        }
+
+        let meshes = vec![
+            MeshData::unit_cube("MobileUnitCube"),
+            MeshData::skinned_beam("MobileSkinnedBeam", 10),
+        ];
+        let (skeleton, animations) = Skeleton::procedural_wave_rig();
+        let anim_player = AnimationPlayer::default();
         let textures = vec![
             TextureData::procedural_checkerboard(
                 "MobileChecker",
@@ -126,7 +151,15 @@ impl MobileEngineHandle {
             roughness: 0.72,
             ..PbrMaterial::default()
         };
-        let materials = vec![cobalt_mat, copper_mat, floor_mat];
+        let skin_mat = PbrMaterial {
+            name: "MobileSkinnedTeal".to_string(),
+            base_color: [0.16, 0.84, 0.72, 1.0],
+            metallic: 0.35,
+            roughness: 0.26,
+            normal_texture: Some(1),
+            ..PbrMaterial::default()
+        };
+        let materials = vec![cobalt_mat, copper_mat, floor_mat, skin_mat];
 
         let mut engine = Self {
             scene,
@@ -144,6 +177,9 @@ impl MobileEngineHandle {
             orbit_distance: 6.0,
             demo_pivot,
             demo_satellite,
+            skeleton,
+            animations,
+            anim_player,
             frame_counter: 0,
             width: w,
             height: h,
@@ -319,10 +355,16 @@ impl MobileEngineHandle {
                 .nodes_mut()
                 .set_rotation(sat, Quat::from_euler(EulerRot::YXZ, t * 1.4, t * 1.1, 0.0));
         }
+        self.anim_player.advance(0.016, &self.animations);
+        let skin_mats = self
+            .anim_player
+            .evaluate_skin_matrices(&self.skeleton, &self.animations);
+
         self.scene.update_scene_graph();
         self.queue.extract_visible_from_scene(&mut self.scene);
 
         if let Some(renderer) = &mut self.renderer {
+            renderer.update_skin_matrices(&skin_mats);
             if let Ok(stats) = renderer.render_instanced(
                 &self.scene,
                 self.queue.instances(),
@@ -630,13 +672,186 @@ pub unsafe extern "C" fn ogre_mobile_load_gltf(
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
     match load_gltf_from_slice(bytes) {
         Ok(asset) => {
+            let mesh_base = handle.meshes.len() as u32;
+            let mat_base = handle.materials.len() as u32;
             let count = asset.meshes.len() as i32;
             handle.meshes.extend(asset.meshes);
             handle.materials.extend(asset.materials);
+            if let Some(skel) = asset.skeletons.into_iter().next() {
+                handle.skeleton = skel;
+                if !asset.animations.is_empty() {
+                    handle.animations = asset.animations;
+                    handle.anim_player.play(0, true);
+                }
+            }
+
+            let root = handle.scene.root_scene_node();
+            let mut node_handles: Vec<NodeHandle> = Vec::with_capacity(asset.nodes.len());
+            for node_def in &asset.nodes {
+                let parent = node_def
+                    .parent
+                    .and_then(|pi| node_handles.get(pi).copied())
+                    .unwrap_or(root);
+                let h = handle
+                    .scene
+                    .create_scene_node(parent, node_def.name.clone())
+                    .unwrap_or(root);
+                let _ = handle
+                    .scene
+                    .nodes_mut()
+                    .set_position(h, Vec3::from_array(node_def.translation));
+                let _ = handle
+                    .scene
+                    .nodes_mut()
+                    .set_rotation(h, Quat::from_array(node_def.rotation));
+                let _ = handle
+                    .scene
+                    .nodes_mut()
+                    .set_scale(h, Vec3::from_array(node_def.scale));
+                for (m_idx, mat_idx) in node_def
+                    .mesh_indices
+                    .iter()
+                    .zip(node_def.material_indices.iter())
+                {
+                    let e = handle.scene.create_entity(
+                        format!("{}_Ent_{m_idx}", node_def.name),
+                        MeshId(mesh_base + *m_idx as u32),
+                        MaterialId(mat_base + *mat_idx as u32),
+                    );
+                    let _ = handle.scene.attach_entity_to_node(e, h);
+                }
+                node_handles.push(h);
+            }
             count
         }
         Err(_) => -2,
     }
+}
+
+/// Switches the Split-Sum HDRI environment preset (`0 = Studio`, `1 = Sunset`, `2 = Night`).
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_set_environment(engine: *mut MobileEngineHandle, preset: u32) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    handle.compositor.environment = match preset {
+        1 => EnvironmentPreset::Sunset,
+        2 => EnvironmentPreset::Night,
+        _ => EnvironmentPreset::Studio,
+    };
+    if let Some(renderer) = &mut handle.renderer {
+        renderer.set_compositor(handle.compositor);
+    }
+}
+
+/// Uploads a custom Radiance `.hdr` environment map into the mobile Split-Sum IBL pipeline.
+///
+/// # Safety
+/// - `engine` must be valid, and `data` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_load_hdr_environment(
+    engine: *mut MobileEngineHandle,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    if engine.is_null() || data.is_null() || len == 0 {
+        return -1;
+    }
+    // SAFETY: Caller guarantees `data` is valid for `len` bytes.
+    let handle = unsafe { &mut *engine };
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    if let Some(renderer) = &mut handle.renderer {
+        if renderer.load_hdr_environment(bytes).is_ok() {
+            0
+        } else {
+            -2
+        }
+    } else if ogre_render::parse_radiance_hdr(bytes).is_ok() {
+        0
+    } else {
+        -2
+    }
+}
+
+/// Decodes a KTX2 texture buffer and appends it to the mobile texture pool (returns texture ID or `< 0`).
+///
+/// # Safety
+/// - `engine` must be valid, and `data` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_load_ktx2_texture(
+    engine: *mut MobileEngineHandle,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    if engine.is_null() || data.is_null() || len == 0 {
+        return -1;
+    }
+    // SAFETY: Caller guarantees `data` is valid for `len` bytes.
+    let handle = unsafe { &mut *engine };
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    match TextureData::from_ktx2_bytes(format!("MobileKtx2_{}", handle.textures.len()), bytes) {
+        Ok(tex) => {
+            let id = handle.textures.len() as i32;
+            handle.textures.push(tex);
+            id
+        }
+        Err(_) => -2,
+    }
+}
+
+/// Plays or cross-fades to skeletal animation clip `clip_index` over `blend_duration_sec`.
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_play_animation(
+    engine: *mut MobileEngineHandle,
+    clip_index: u32,
+    blend_duration_sec: f32,
+) -> i32 {
+    if engine.is_null() {
+        return -1;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    let idx = clip_index as usize;
+    if idx >= handle.animations.len() {
+        return -2;
+    }
+    if blend_duration_sec > 0.0 {
+        handle.anim_player.blend_to(idx, blend_duration_sec);
+    } else {
+        handle.anim_player.play(idx, true);
+    }
+    0
+}
+
+/// Casts a picking ray through normalized screen coordinates (`[0, 1]`) and returns the hit
+/// entity's 64-bit handle (`0` if no entity was hit).
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_pick_screen_point(
+    engine: *mut MobileEngineHandle,
+    norm_x: f32,
+    norm_y: f32,
+) -> u64 {
+    if engine.is_null() {
+        return 0;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    handle
+        .scene
+        .pick_entity_at_screen(norm_x, norm_y)
+        .map(|hit| hit.entity.to_u64())
+        .unwrap_or(0)
 }
 
 /// Updates Compositor post-processing parameters at runtime.
@@ -759,6 +974,25 @@ mod tests {
                 assert_eq!(ogre_mobile_render_frame(engine), 0);
             }
 
+            ogre_mobile_destroy(engine);
+        }
+    }
+
+    #[test]
+    fn phase2_mobile_environment_animation_and_raycast_api() {
+        let engine = ogre_mobile_create(1080, 1920);
+        assert!(!engine.is_null());
+        // SAFETY: Test owns `engine` exclusively.
+        unsafe {
+            ogre_mobile_set_environment(engine, 1);
+            assert_eq!(ogre_mobile_play_animation(engine, 1, 0.3), 0);
+            assert_eq!(ogre_mobile_play_animation(engine, 99, 0.0), -2);
+            // Center of screen aims straight at the hero cube at origin.
+            let hit_handle = ogre_mobile_pick_screen_point(engine, 0.5, 0.5);
+            assert_ne!(
+                hit_handle, 0,
+                "expected center screen raycast to hit hero cube"
+            );
             ogre_mobile_destroy(engine);
         }
     }

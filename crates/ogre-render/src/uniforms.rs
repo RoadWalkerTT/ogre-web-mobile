@@ -4,6 +4,36 @@ use ogre_assets::{AlphaMode, PbrMaterial};
 use ogre_core::{Camera, Light, LightType, Mat4, Vec3};
 
 pub const MAX_LIGHTS: usize = 4;
+pub const MAX_SKIN_JOINTS: usize = 64;
+
+/// 16-byte aligned GPU skeletal joint matrix palette (`64 * 64 = 4096 bytes`, WebGL 2 compliant).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct SkinUniform {
+    pub joints: [[[f32; 4]; 4]; MAX_SKIN_JOINTS],
+}
+
+impl Default for SkinUniform {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl SkinUniform {
+    pub fn identity() -> Self {
+        Self {
+            joints: [Mat4::IDENTITY.to_cols_array_2d(); MAX_SKIN_JOINTS],
+        }
+    }
+
+    pub fn from_matrices(matrices: &[Mat4]) -> Self {
+        let mut uniform = Self::identity();
+        for (dst, src) in uniform.joints.iter_mut().zip(matrices.iter()) {
+            *dst = src.to_cols_array_2d();
+        }
+        uniform
+    }
+}
 
 /// 16-byte aligned camera + directional shadow matrix uniform buffer.
 #[repr(C)]
@@ -207,5 +237,7 @@ mod tests {
         assert_eq!(size_of::<GpuLight>() % 16, 0);
         assert_eq!(size_of::<LightArrayUniform>() % 16, 0);
         assert_eq!(size_of::<CompositorUniform>() % 16, 0);
+        assert_eq!(size_of::<SkinUniform>() % 16, 0);
+        assert!(size_of::<SkinUniform>() <= 16_384);
     }
 }

@@ -67,6 +67,38 @@ public final class OgreMobileEngine {
         }
     }
 
+    /// Switches Split-Sum HDRI preset (`0 = Studio`, `1 = Sunset`, `2 = Night`).
+    public func setEnvironmentPreset(_ preset: UInt32) {
+        if let h = handle { ogre_mobile_set_environment(h, preset) }
+    }
+
+    public func loadHdrEnvironment(data: Data) -> Int32 {
+        guard let h = handle else { return -1 }
+        return data.withUnsafeBytes { rawBuf in
+            guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+            return ogre_mobile_load_hdr_environment(h, ptr, data.count)
+        }
+    }
+
+    public func loadKtx2Texture(data: Data) -> Int32 {
+        guard let h = handle else { return -1 }
+        return data.withUnsafeBytes { rawBuf in
+            guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+            return ogre_mobile_load_ktx2_texture(h, ptr, data.count)
+        }
+    }
+
+    @discardableResult
+    public func playAnimation(clipIndex: UInt32, blendDurationSec: Float = 0.35) -> Int32 {
+        guard let h = handle else { return -1 }
+        return ogre_mobile_play_animation(h, clipIndex, blendDurationSec)
+    }
+
+    public func pickScreenPoint(normX: Float, normY: Float) -> UInt64 {
+        guard let h = handle else { return 0 }
+        return ogre_mobile_pick_screen_point(h, normX, normY)
+    }
+
     @discardableResult
     public func renderOneFrame() -> UInt32 {
         guard let h = handle else { return 0 }

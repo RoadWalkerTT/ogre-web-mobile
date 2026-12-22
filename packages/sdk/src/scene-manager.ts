@@ -1,5 +1,5 @@
 import { SceneNode } from "./scene-node.js";
-import type { WasmEngineBridge } from "./types.js";
+import type { RayPickHit, WasmEngineBridge } from "./types.js";
 
 /**
  * Classic OGRE SceneManager facade managing scene hierarchy and asset ingestion.
@@ -106,6 +106,41 @@ export class SceneManager {
     parent: SceneNode = this.rootNode
   ): number {
     return this.bridge.spawn_instanced_grid(parent.handle, side, spacing, materialId);
+  }
+
+  spawnSkinnedBeam(
+    x: number,
+    y: number,
+    z: number,
+    materialId = 0,
+    parent: SceneNode = this.rootNode
+  ): SceneNode {
+    const handle = this.bridge.spawn_skinned_beam(parent.handle, x, y, z, materialId);
+    return new SceneNode(this.bridge, handle, "SkinnedBeamNode");
+  }
+
+  playAnimation(clipIndex: number, blendDurationSec = 0.35): boolean {
+    return this.bridge.play_animation(clipIndex, blendDurationSec);
+  }
+
+  stepAnimation(dtSec: number): number {
+    return this.bridge.step_animation(dtSec);
+  }
+
+  loadKtx2Texture(name: string, bytes: Uint8Array): number {
+    return this.bridge.load_ktx2_texture(name, bytes);
+  }
+
+  pickEntityAtScreen(normX: number, normY: number): RayPickHit | null {
+    const raw = this.bridge.pick_entity_at_screen(normX, normY);
+    if (!raw) return null;
+    const [name, handleStr, distStr] = raw.split("|");
+    if (!name || !handleStr) return null;
+    return {
+      name,
+      entityHandle: BigInt(handleStr),
+      distance: Number(distStr ?? "0"),
+    };
   }
 
   setEntityMaterial(entityHandle: bigint, materialId: number): void {

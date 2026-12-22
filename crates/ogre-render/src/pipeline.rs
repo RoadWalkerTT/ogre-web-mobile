@@ -1,16 +1,17 @@
 use crate::backend::{BackendKind, RenderConfig};
 use crate::compositor::CompositorConfig;
 use crate::error::RenderError;
+use crate::ibl::{parse_radiance_hdr, GpuIblResources};
 use crate::renderer::{
     FrameRenderStats, InstanceData, InstancedBatch, PBR_WGSL_SOURCE, POSTPROCESS_WGSL_SOURCE,
     SHADOW_WGSL_SOURCE,
 };
 use crate::uniforms::{
     compute_directional_light_vp, CameraUniform, CompositorUniform, LightArrayUniform,
-    MaterialUniform,
+    MaterialUniform, SkinUniform,
 };
 use ogre_assets::{AlphaMode, MeshData, PbrMaterial, TextureData, TextureFormat, Vertex};
-use ogre_core::{Camera, SceneManager};
+use ogre_core::{Camera, Mat4, SceneManager};
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::num::NonZeroU64;
@@ -68,11 +69,110 @@ pub struct GpuTexture {
 }
 
 impl GpuTexture {
+    /// Resolves a KTX2 Vulkan format code to a native compressed `wgpu::TextureFormat` if supported.
+    fn resolve_ktx2_format(
+        vk_format: u32,
+        supercompression: u32,
+        features: wgpu::Features,
+    ) -> Option<(wgpu::TextureFormat, u32)> {
+        if supercompression != 0 {
+            return None;
+        }
+        match vk_format {
+            // VK_FORMAT_BC7_UNORM_BLOCK / SRGB_BLOCK (16 bytes per 4x4 block)
+            145 if features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) => {
+                Some((wgpu::TextureFormat::Bc7RgbaUnorm, 16))
+            }
+            146 if features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) => {
+                Some((wgpu::TextureFormat::Bc7RgbaUnormSrgb, 16))
+            }
+            // VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK / SRGB_BLOCK (16 bytes per 4x4 block)
+            151 if features.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2) => {
+                Some((wgpu::TextureFormat::Etc2Rgba8Unorm, 16))
+            }
+            152 if features.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2) => {
+                Some((wgpu::TextureFormat::Etc2Rgba8UnormSrgb, 16))
+            }
+            // VK_FORMAT_ASTC_4x4_UNORM_BLOCK / SRGB_BLOCK (16 bytes per 4x4 block)
+            157 if features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC) => Some((
+                wgpu::TextureFormat::Astc {
+                    block: wgpu::AstcBlock::B4x4,
+                    channel: wgpu::AstcChannel::Unorm,
+                },
+                16,
+            )),
+            158 if features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC) => Some((
+                wgpu::TextureFormat::Astc {
+                    block: wgpu::AstcBlock::B4x4,
+                    channel: wgpu::AstcChannel::UnormSrgb,
+                },
+                16,
+            )),
+            _ => None,
+        }
+    }
+
     pub fn from_texture_data(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         data: &TextureData,
     ) -> Self {
+        let width = data.width.max(1);
+        let height = data.height.max(1);
+
+        if let TextureFormat::Ktx2Compressed {
+            vk_format,
+            supercompression,
+        } = data.format
+        {
+            if let Some((compressed_fmt, block_bytes)) =
+                Self::resolve_ktx2_format(vk_format, supercompression, device.features())
+            {
+                let aligned_w = width.div_ceil(4) * 4;
+                let aligned_h = height.div_ceil(4) * 4;
+                let blocks_x = aligned_w / 4;
+                let blocks_y = aligned_h / 4;
+                let expected = (blocks_x * blocks_y * block_bytes) as usize;
+                if data.bytes.len() >= expected {
+                    let size = wgpu::Extent3d {
+                        width: aligned_w,
+                        height: aligned_h,
+                        depth_or_array_layers: 1,
+                    };
+                    let texture = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some(&format!("OgreWM KTX2 Texture {}", data.name)),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: compressed_fmt,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &data.bytes[..expected],
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(blocks_x * block_bytes),
+                            rows_per_image: Some(blocks_y),
+                        },
+                        size,
+                    );
+                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    return Self {
+                        _texture: texture,
+                        view,
+                    };
+                }
+            }
+        }
+
         let format = match data.format {
             TextureFormat::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8UnormSrgb,
             TextureFormat::Rgba8Unorm | TextureFormat::Ktx2Compressed { .. } => {
@@ -80,8 +180,6 @@ impl GpuTexture {
             }
         };
 
-        let width = data.width.max(1);
-        let height = data.height.max(1);
         let size = wgpu::Extent3d {
             width,
             height,
@@ -154,9 +252,11 @@ pub struct PbrRenderer {
     pbr_transparent_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
 
-    // Frame uniforms (Group 0)
+    // Frame uniforms & IBL (Group 0)
     camera_buffer: wgpu::Buffer,
     light_buffer: wgpu::Buffer,
+    skin_buffer: wgpu::Buffer,
+    ibl: GpuIblResources,
     frame_bind_group: wgpu::BindGroup,
     shadow_bind_group: wgpu::BindGroup,
 
@@ -253,11 +353,16 @@ impl PbrRenderer {
             .required_limits(backend)
             .using_resolution(adapter.limits());
 
+        let optional_compression = (wgpu::Features::TEXTURE_COMPRESSION_BC
+            | wgpu::Features::TEXTURE_COMPRESSION_ETC2
+            | wgpu::Features::TEXTURE_COMPRESSION_ASTC)
+            & adapter.features();
+
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("OgreWM Device"),
-                    required_features: wgpu::Features::empty(),
+                    required_features: optional_compression,
                     required_limits: limits,
                     memory_hints: wgpu::MemoryHints::Performance,
                 },
@@ -394,32 +499,60 @@ impl PbrRenderer {
             mapped_at_creation: false,
         });
 
-        // Shadow pass bind group layout (camera uniform only)
+        let initial_skin = SkinUniform::identity();
+        let skin_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("OgreWM Skin Palette Uniform"),
+            contents: bytemuck::bytes_of(&initial_skin),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let default_compositor = CompositorConfig::default();
+        let ibl = GpuIblResources::new(&device, &queue, default_compositor.environment);
+
+        // Shadow pass bind group layout (camera uniform + skinning palette)
         let shadow_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("OgreWM Shadow BindGroupLayout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(size_of::<CameraUniform>() as u64),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(size_of::<CameraUniform>() as u64),
+                        },
+                        count: None,
                     },
-                    count: None,
-                }],
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(size_of::<SkinUniform>() as u64),
+                        },
+                        count: None,
+                    },
+                ],
             });
 
         let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("OgreWM Shadow BindGroup"),
             layout: &shadow_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: skin_buffer.as_entire_binding(),
+                },
+            ],
         });
 
-        // Main PBR Group 0 layout (Camera + Lights + Shadow Map + Shadow Sampler)
+        // Main PBR Group 0 layout (Camera + Lights + Shadow + Skin + Split-Sum IBL Env/BRDF)
         let frame_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("OgreWM Frame BindGroupLayout"),
@@ -460,6 +593,42 @@ impl PbrRenderer {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(size_of::<SkinUniform>() as u64),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
                 ],
             });
 
@@ -482,6 +651,22 @@ impl PbrRenderer {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: skin_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&ibl.env_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&ibl.brdf_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(&ibl.sampler),
                 },
             ],
         });
@@ -556,7 +741,7 @@ impl PbrRenderer {
             create_material_buffer(&device, material_stride, INITIAL_BATCH_CAPACITY);
         let instance_buffer = create_instance_buffer(&device, INITIAL_INSTANCE_CAPACITY);
 
-        // Shared vertex + instance buffer layouts
+        // Shared vertex (56 bytes with skinning attributes) + instance buffer layouts
         let vertex_layout = wgpu::VertexBufferLayout {
             array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -576,6 +761,16 @@ impl PbrRenderer {
                     shader_location: 2,
                     format: wgpu::VertexFormat::Float32x2,
                 },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Uint16x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 40,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
             ],
         };
 
@@ -585,22 +780,22 @@ impl PbrRenderer {
             attributes: &[
                 wgpu::VertexAttribute {
                     offset: 0,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
                     shader_location: 5,
                     format: wgpu::VertexFormat::Float32x4,
                 },
                 wgpu::VertexAttribute {
-                    offset: 48,
+                    offset: 16,
                     shader_location: 6,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 7,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 8,
                     format: wgpu::VertexFormat::Float32x4,
                 },
             ],
@@ -832,7 +1027,7 @@ impl PbrRenderer {
             queue,
             backend,
             clear_color,
-            compositor: CompositorConfig::default(),
+            compositor: default_compositor,
             scene_color_format,
             _scene_color_texture: scene_color_texture,
             scene_color_view,
@@ -846,6 +1041,8 @@ impl PbrRenderer {
             post_pipeline,
             camera_buffer,
             light_buffer,
+            skin_buffer,
+            ibl,
             frame_bind_group,
             shadow_bind_group,
             material_bind_group_layout,
@@ -878,7 +1075,24 @@ impl PbrRenderer {
     }
 
     pub fn set_compositor(&mut self, config: CompositorConfig) {
+        if config.environment != self.compositor.environment {
+            self.ibl.upload_preset(&self.queue, config.environment);
+        }
         self.compositor = config;
+    }
+
+    /// Uploads a custom Radiance `.hdr` Equirectangular image into the Split-Sum IBL mip chain.
+    pub fn load_hdr_environment(&mut self, hdr_bytes: &[u8]) -> Result<(), RenderError> {
+        let hdr = parse_radiance_hdr(hdr_bytes)?;
+        self.ibl.upload_hdr_image(&self.queue, &hdr);
+        Ok(())
+    }
+
+    /// Uploads the active skeletal joint matrix palette (`<= 64` joints) for GPU hardware skinning.
+    pub fn update_skin_matrices(&mut self, matrices: &[Mat4]) {
+        let uniform = SkinUniform::from_matrices(matrices);
+        self.queue
+            .write_buffer(&self.skin_buffer, 0, bytemuck::bytes_of(&uniform));
     }
 
     pub fn set_clear_color(&mut self, r: f64, g: f64, b: f64, a: f64) {

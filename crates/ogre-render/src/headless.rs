@@ -1,6 +1,7 @@
 use crate::backend::RenderConfig;
 use crate::compositor::CompositorConfig;
 use crate::error::RenderError;
+use crate::ibl::GpuIblResources;
 use crate::pipeline::{align_up, GpuMesh, GpuTexture};
 use crate::renderer::{
     InstanceData, RenderQueue, WgpuContext, PBR_WGSL_SOURCE, POSTPROCESS_WGSL_SOURCE,
@@ -8,10 +9,10 @@ use crate::renderer::{
 };
 use crate::uniforms::{
     compute_directional_light_vp, CameraUniform, CompositorUniform, LightArrayUniform,
-    MaterialUniform,
+    MaterialUniform, SkinUniform,
 };
 use ogre_assets::{MeshData, PbrMaterial, TextureData, Vertex};
-use ogre_core::{Camera, SceneManager};
+use ogre_core::{Camera, Mat4, SceneManager};
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::num::NonZeroU64;
@@ -58,6 +59,19 @@ pub async fn render_offscreen_rgba(
     materials: &[PbrMaterial],
     textures: &[TextureData],
     compositor: CompositorConfig,
+) -> Result<OffscreenFrame, RenderError> {
+    render_offscreen_rgba_skinned(config, scene, meshes, materials, textures, compositor, &[]).await
+}
+
+/// Offscreen GPU render helper accepting an optional joint matrix palette for hardware skinning tests.
+pub async fn render_offscreen_rgba_skinned(
+    config: &RenderConfig,
+    scene: &mut SceneManager,
+    meshes: &[MeshData],
+    materials: &[PbrMaterial],
+    textures: &[TextureData],
+    compositor: CompositorConfig,
+    skin_matrices: &[Mat4],
 ) -> Result<OffscreenFrame, RenderError> {
     let w = config.width.max(1);
     let h = config.height.max(1);
@@ -199,9 +213,19 @@ pub async fn render_offscreen_rgba(
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let skin_u = SkinUniform::from_matrices(skin_matrices);
+    let skin_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("SkinBuf"),
+        size: size_of::<SkinUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     queue.write_buffer(&cam_buf, 0, bytemuck::bytes_of(&cam_u));
     queue.write_buffer(&light_buf, 0, bytemuck::bytes_of(&light_u));
     queue.write_buffer(&post_buf, 0, bytemuck::bytes_of(&post_u));
+    queue.write_buffer(&skin_buf, 0, bytemuck::bytes_of(&skin_u));
+
+    let ibl = GpuIblResources::new(device, queue, compositor.environment);
 
     let batches = rq.batches();
     let instances = rq.instances();
@@ -241,24 +265,42 @@ pub async fn render_offscreen_rgba(
 
     let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: NonZeroU64::new(size_of::<CameraUniform>() as u64),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(size_of::<CameraUniform>() as u64),
+                },
+                count: None,
             },
-            count: None,
-        }],
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(size_of::<SkinUniform>() as u64),
+                },
+                count: None,
+            },
+        ],
     });
     let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &shadow_bgl,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: cam_buf.as_entire_binding(),
-        }],
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: cam_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: skin_buf.as_entire_binding(),
+            },
+        ],
     });
 
     let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -300,6 +342,42 @@ pub async fn render_offscreen_rgba(
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(size_of::<SkinUniform>() as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ],
     });
     let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -321,6 +399,22 @@ pub async fn render_offscreen_rgba(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: skin_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&ibl.env_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(&ibl.brdf_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(&ibl.sampler),
             },
         ],
     });
@@ -456,6 +550,16 @@ pub async fn render_offscreen_rgba(
                 shader_location: 2,
                 format: wgpu::VertexFormat::Float32x2,
             },
+            wgpu::VertexAttribute {
+                offset: 32,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Uint16x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 40,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32x4,
+            },
         ],
     };
     let inst_layout = wgpu::VertexBufferLayout {
@@ -464,22 +568,22 @@ pub async fn render_offscreen_rgba(
         attributes: &[
             wgpu::VertexAttribute {
                 offset: 0,
-                shader_location: 3,
-                format: wgpu::VertexFormat::Float32x4,
-            },
-            wgpu::VertexAttribute {
-                offset: 16,
-                shader_location: 4,
-                format: wgpu::VertexFormat::Float32x4,
-            },
-            wgpu::VertexAttribute {
-                offset: 32,
                 shader_location: 5,
                 format: wgpu::VertexFormat::Float32x4,
             },
             wgpu::VertexAttribute {
-                offset: 48,
+                offset: 16,
                 shader_location: 6,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 32,
+                shader_location: 7,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 48,
+                shader_location: 8,
                 format: wgpu::VertexFormat::Float32x4,
             },
         ],
@@ -922,6 +1026,79 @@ mod tests {
         assert!(
             bright_frame.mean_luma() > green_frame.mean_luma(),
             "expected higher Compositor exposure to increase rendered luminance"
+        );
+    }
+
+    #[test]
+    fn gpu_skinning_pixel_regression_deforms_beam_on_gpu() {
+        let mut sm = SceneManager::new("SkinRegressionScene");
+        sm.create_camera("Cam", 1.0);
+        if let Some(cam) = sm.active_camera_mut() {
+            cam.position = Vec3::new(0.0, 1.2, 5.2);
+            cam.target = Vec3::new(0.0, 1.2, 0.0);
+        }
+        sm.create_light(Light::directional(
+            "Key",
+            Vec3::new(-0.3, -0.7, -0.6),
+            Vec3::ONE,
+            2.2,
+        ));
+        let root = sm.root_scene_node();
+        let node = sm.create_scene_node(root, "SkinnedBeam").unwrap();
+        let entity = sm.create_entity("BeamEntity", MeshId(0), MaterialId(0));
+        sm.attach_entity_to_node(entity, node).unwrap();
+
+        let meshes = vec![MeshData::skinned_beam("TestBeam", 8)];
+        let materials = vec![PbrMaterial {
+            name: "CyanSkin".to_string(),
+            base_color: [0.15, 0.85, 0.95, 1.0],
+            roughness: 0.35,
+            ..PbrMaterial::default()
+        }];
+        let (skeleton, clips) = ogre_assets::Skeleton::procedural_wave_rig();
+        let rest_mats = skeleton.evaluate_skin_matrices(None, 0.0);
+        let bent_mats = skeleton.evaluate_skin_matrices(Some(&clips[0]), 1.0);
+
+        let cfg = RenderConfig {
+            width: 64,
+            height: 64,
+            clear_color: [0.02, 0.02, 0.04, 1.0],
+            ..RenderConfig::default()
+        };
+
+        let Ok(rest_frame) = pollster::block_on(render_offscreen_rgba_skinned(
+            &cfg,
+            &mut sm,
+            &meshes,
+            &materials,
+            &[],
+            CompositorConfig::default(),
+            &rest_mats,
+        )) else {
+            return;
+        };
+        let bent_frame = pollster::block_on(render_offscreen_rgba_skinned(
+            &cfg,
+            &mut sm,
+            &meshes,
+            &materials,
+            &[],
+            CompositorConfig::default(),
+            &bent_mats,
+        ))
+        .unwrap();
+
+        let diff_pixels: usize = rest_frame
+            .rgba
+            .chunks_exact(4)
+            .zip(bent_frame.rgba.chunks_exact(4))
+            .filter(|(a, b)| {
+                a[0].abs_diff(b[0]) > 25 || a[1].abs_diff(b[1]) > 25 || a[2].abs_diff(b[2]) > 25
+            })
+            .count();
+        assert!(
+            diff_pixels > 40,
+            "expected GPU skeletal bending to visibly deform the beam (changed pixels: {diff_pixels})"
         );
     }
 }

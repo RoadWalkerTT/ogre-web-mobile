@@ -76,11 +76,7 @@ pub fn parse_ogre_mesh_xml(xml: &str) -> Result<Vec<MeshData>, AssetError> {
             pending_uv = [parse_attr_f32(trimmed, "u")?, parse_attr_f32(trimmed, "v")?];
         } else if in_submesh && trimmed == "/vertex" {
             if let Some(position) = pending_pos.take() {
-                vertices.push(Vertex {
-                    position,
-                    normal: pending_norm,
-                    uv: pending_uv,
-                });
+                vertices.push(Vertex::new(position, pending_norm, pending_uv));
             }
         }
     }

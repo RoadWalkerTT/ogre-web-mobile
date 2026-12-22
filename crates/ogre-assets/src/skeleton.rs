@@ -93,6 +93,340 @@ impl Skeleton {
             .map(|(global, joint)| global * joint.inverse_bind_matrix)
             .collect()
     }
+
+    /// Evaluates blended skinning matrices across two clips (`0.0 = clip_a`, `1.0 = clip_b`).
+    pub fn evaluate_blended_skin_matrices(
+        &self,
+        clip_a: Option<&AnimationClip>,
+        time_a: f32,
+        clip_b: Option<&AnimationClip>,
+        time_b: f32,
+        blend: f32,
+    ) -> Vec<Mat4> {
+        let count = self.joints.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        let alpha = blend.clamp(0.0, 1.0);
+        if alpha <= 1e-5 || clip_b.is_none() {
+            return self.evaluate_skin_matrices(clip_a, time_a);
+        }
+        if alpha >= 1.0 - 1e-5 {
+            return self.evaluate_skin_matrices(clip_b, time_b);
+        }
+
+        let (ta, ra, sa) = sample_pose(self, clip_a, time_a);
+        let (tb, rb, sb) = sample_pose(self, clip_b, time_b);
+
+        let translations: Vec<Vec3> = ta
+            .into_iter()
+            .zip(tb)
+            .map(|(a, b)| a.lerp(b, alpha))
+            .collect();
+        let rotations: Vec<Quat> = ra
+            .into_iter()
+            .zip(rb)
+            .map(|(a, b)| a.normalize().slerp(b.normalize(), alpha))
+            .collect();
+        let scales: Vec<Vec3> = sa
+            .into_iter()
+            .zip(sb)
+            .map(|(a, b)| a.lerp(b, alpha))
+            .collect();
+
+        let mut globals = vec![Mat4::IDENTITY; count];
+        let mut resolved = vec![false; count];
+        for i in 0..count {
+            resolve_joint_global(
+                i,
+                &self.joints,
+                &translations,
+                &rotations,
+                &scales,
+                &mut globals,
+                &mut resolved,
+            );
+        }
+
+        globals
+            .into_iter()
+            .zip(self.joints.iter())
+            .map(|(global, joint)| global * joint.inverse_bind_matrix)
+            .collect()
+    }
+
+    /// Creates a 3-joint procedural rig (`y = 0.0, 1.2, 2.4`) paired with `Wave` and `Twist` clips
+    /// matching [`crate::MeshData::skinned_beam`].
+    pub fn procedural_wave_rig() -> (Self, Vec<AnimationClip>) {
+        let skeleton = Self {
+            name: "WaveBeamRig".to_string(),
+            joints: vec![
+                Joint {
+                    name: "BaseJoint".to_string(),
+                    parent: None,
+                    inverse_bind_matrix: Mat4::IDENTITY,
+                    rest_translation: Vec3::ZERO,
+                    rest_rotation: Quat::IDENTITY,
+                    rest_scale: Vec3::ONE,
+                },
+                Joint {
+                    name: "MidJoint".to_string(),
+                    parent: Some(0),
+                    inverse_bind_matrix: Mat4::from_translation(Vec3::new(0.0, -1.2, 0.0)),
+                    rest_translation: Vec3::new(0.0, 1.2, 0.0),
+                    rest_rotation: Quat::IDENTITY,
+                    rest_scale: Vec3::ONE,
+                },
+                Joint {
+                    name: "TipJoint".to_string(),
+                    parent: Some(1),
+                    inverse_bind_matrix: Mat4::from_translation(Vec3::new(0.0, -2.4, 0.0)),
+                    rest_translation: Vec3::new(0.0, 1.2, 0.0),
+                    rest_rotation: Quat::IDENTITY,
+                    rest_scale: Vec3::ONE,
+                },
+            ],
+        };
+
+        let wave_clip = AnimationClip {
+            name: "Wave".to_string(),
+            duration_sec: 2.0,
+            channels: vec![
+                AnimationChannel {
+                    joint_index: 1,
+                    translations: Vec::new(),
+                    rotations: vec![
+                        Keyframe {
+                            time_sec: 0.0,
+                            value: Quat::from_rotation_z(-0.45),
+                        },
+                        Keyframe {
+                            time_sec: 1.0,
+                            value: Quat::from_rotation_z(0.45),
+                        },
+                        Keyframe {
+                            time_sec: 2.0,
+                            value: Quat::from_rotation_z(-0.45),
+                        },
+                    ],
+                    scales: Vec::new(),
+                },
+                AnimationChannel {
+                    joint_index: 2,
+                    translations: Vec::new(),
+                    rotations: vec![
+                        Keyframe {
+                            time_sec: 0.0,
+                            value: Quat::from_rotation_z(-0.55),
+                        },
+                        Keyframe {
+                            time_sec: 1.0,
+                            value: Quat::from_rotation_z(0.55),
+                        },
+                        Keyframe {
+                            time_sec: 2.0,
+                            value: Quat::from_rotation_z(-0.55),
+                        },
+                    ],
+                    scales: Vec::new(),
+                },
+            ],
+        };
+
+        let twist_clip = AnimationClip {
+            name: "Twist".to_string(),
+            duration_sec: 2.0,
+            channels: vec![
+                AnimationChannel {
+                    joint_index: 1,
+                    translations: Vec::new(),
+                    rotations: vec![
+                        Keyframe {
+                            time_sec: 0.0,
+                            value: Quat::from_rotation_y(-0.8),
+                        },
+                        Keyframe {
+                            time_sec: 1.0,
+                            value: Quat::from_rotation_y(0.8),
+                        },
+                        Keyframe {
+                            time_sec: 2.0,
+                            value: Quat::from_rotation_y(-0.8),
+                        },
+                    ],
+                    scales: Vec::new(),
+                },
+                AnimationChannel {
+                    joint_index: 2,
+                    translations: Vec::new(),
+                    rotations: vec![
+                        Keyframe {
+                            time_sec: 0.0,
+                            value: Quat::from_rotation_x(-0.4),
+                        },
+                        Keyframe {
+                            time_sec: 1.0,
+                            value: Quat::from_rotation_x(0.4),
+                        },
+                        Keyframe {
+                            time_sec: 2.0,
+                            value: Quat::from_rotation_x(-0.4),
+                        },
+                    ],
+                    scales: Vec::new(),
+                },
+            ],
+        };
+
+        (skeleton, vec![wave_clip, twist_clip])
+    }
+}
+
+/// Runtime skeletal animation controller supporting looping playback, speed control, and cross-fade blending.
+#[derive(Debug, Clone)]
+pub struct AnimationPlayer {
+    pub active_clip: usize,
+    pub active_time: f32,
+    pub playing: bool,
+    pub looping: bool,
+    pub speed: f32,
+    blend_from_clip: Option<usize>,
+    blend_from_time: f32,
+    blend_elapsed: f32,
+    blend_duration: f32,
+}
+
+impl Default for AnimationPlayer {
+    fn default() -> Self {
+        Self {
+            active_clip: 0,
+            active_time: 0.0,
+            playing: true,
+            looping: true,
+            speed: 1.0,
+            blend_from_clip: None,
+            blend_from_time: 0.0,
+            blend_elapsed: 0.0,
+            blend_duration: 0.0,
+        }
+    }
+}
+
+impl AnimationPlayer {
+    pub fn play(&mut self, clip_index: usize, looping: bool) {
+        self.active_clip = clip_index;
+        self.active_time = 0.0;
+        self.looping = looping;
+        self.playing = true;
+        self.blend_from_clip = None;
+    }
+
+    pub fn pause(&mut self) {
+        self.playing = false;
+    }
+
+    pub fn resume(&mut self) {
+        self.playing = true;
+    }
+
+    pub fn set_speed(&mut self, speed: f32) {
+        self.speed = speed.clamp(0.0, 10.0);
+    }
+
+    /// Initiates a smooth cross-fade from the current clip to `target_clip` over `duration_sec`.
+    pub fn blend_to(&mut self, target_clip: usize, duration_sec: f32) {
+        if target_clip == self.active_clip {
+            return;
+        }
+        if duration_sec <= 1e-4 {
+            self.play(target_clip, self.looping);
+            return;
+        }
+        self.blend_from_clip = Some(self.active_clip);
+        self.blend_from_time = self.active_time;
+        self.active_clip = target_clip;
+        self.active_time = 0.0;
+        self.blend_elapsed = 0.0;
+        self.blend_duration = duration_sec;
+        self.playing = true;
+    }
+
+    pub fn advance(&mut self, dt_sec: f32, clips: &[AnimationClip]) {
+        if !self.playing || dt_sec <= 0.0 {
+            return;
+        }
+        let step = dt_sec * self.speed;
+        self.active_time += step;
+        if let Some(clip) = clips.get(self.active_clip) {
+            if !self.looping && clip.duration_sec > 0.0 && self.active_time >= clip.duration_sec {
+                self.active_time = clip.duration_sec;
+                self.playing = false;
+            }
+        }
+        if self.blend_from_clip.is_some() {
+            self.blend_from_time += step;
+            self.blend_elapsed += dt_sec;
+            if self.blend_elapsed >= self.blend_duration {
+                self.blend_from_clip = None;
+            }
+        }
+    }
+
+    pub fn evaluate_skin_matrices(
+        &self,
+        skeleton: &Skeleton,
+        clips: &[AnimationClip],
+    ) -> Vec<Mat4> {
+        let target = clips.get(self.active_clip);
+        if let Some(from_idx) = self.blend_from_clip {
+            let from_clip = clips.get(from_idx);
+            let alpha = (self.blend_elapsed / self.blend_duration.max(1e-5)).clamp(0.0, 1.0);
+            skeleton.evaluate_blended_skin_matrices(
+                from_clip,
+                self.blend_from_time,
+                target,
+                self.active_time,
+                alpha,
+            )
+        } else {
+            skeleton.evaluate_skin_matrices(target, self.active_time)
+        }
+    }
+}
+
+fn sample_pose(
+    skeleton: &Skeleton,
+    clip: Option<&AnimationClip>,
+    time_sec: f32,
+) -> (Vec<Vec3>, Vec<Quat>, Vec<Vec3>) {
+    let count = skeleton.joints.len();
+    let mut translations: Vec<Vec3> = skeleton.joints.iter().map(|j| j.rest_translation).collect();
+    let mut rotations: Vec<Quat> = skeleton.joints.iter().map(|j| j.rest_rotation).collect();
+    let mut scales: Vec<Vec3> = skeleton.joints.iter().map(|j| j.rest_scale).collect();
+
+    if let Some(anim) = clip {
+        let t = if anim.duration_sec > 1e-6 {
+            time_sec.rem_euclid(anim.duration_sec)
+        } else {
+            0.0
+        };
+        for ch in &anim.channels {
+            if ch.joint_index >= count {
+                continue;
+            }
+            if let Some(v) = sample_vec3(&ch.translations, t) {
+                translations[ch.joint_index] = v;
+            }
+            if let Some(q) = sample_quat(&ch.rotations, t) {
+                rotations[ch.joint_index] = q;
+            }
+            if let Some(s) = sample_vec3(&ch.scales, t) {
+                scales[ch.joint_index] = s;
+            }
+        }
+    }
+
+    (translations, rotations, scales)
 }
 
 fn resolve_joint_global(
@@ -215,5 +549,23 @@ mod tests {
         let forearm_pos = mats[1].transform_point3(Vec3::new(0.0, 2.0, 0.0));
         assert!((root_pos - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-4);
         assert!((forearm_pos - Vec3::new(0.0, 4.0, 0.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn animation_player_blends_between_procedural_clips() {
+        let (skeleton, clips) = Skeleton::procedural_wave_rig();
+        let mut player = AnimationPlayer::default();
+        player.play(0, true);
+        player.advance(0.5, &clips);
+        let mats_a = player.evaluate_skin_matrices(&skeleton, &clips);
+        assert_eq!(mats_a.len(), 3);
+
+        player.blend_to(1, 0.5);
+        player.advance(0.25, &clips);
+        let mats_blend = player.evaluate_skin_matrices(&skeleton, &clips);
+        assert_eq!(mats_blend.len(), 3);
+        // Tip joint should smoothly depart from identity during animation & blending
+        let tip_moved = mats_blend[2].transform_point3(Vec3::new(0.0, 2.4, 0.0));
+        assert!((tip_moved - Vec3::new(0.0, 2.4, 0.0)).length() > 0.05);
     }
 }

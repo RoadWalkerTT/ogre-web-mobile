@@ -1,10 +1,20 @@
 use crate::camera::{Camera, CameraHandle, ProjectionType};
 use crate::entity::{Entity, EntityHandle, MaterialId, MeshId};
 use crate::error::CoreError;
-use crate::frustum::{Aabb, Frustum};
+use crate::frustum::{Aabb, Frustum, Ray};
 use crate::light::{Light, LightHandle};
 use crate::math::{Mat4, Vec3};
 use crate::scene_node::{NodeHandle, TransformStorage};
+
+/// Result of a world-space or screen-space raycast picking query.
+#[derive(Debug, Clone)]
+pub struct RayHit {
+    pub entity: EntityHandle,
+    pub node: NodeHandle,
+    pub name: String,
+    pub distance: f32,
+    pub point: Vec3,
+}
 
 /// Extracted DOD draw payload submitted to `ogre-render` each frame.
 #[derive(Debug, Clone, Copy)]
@@ -336,6 +346,49 @@ impl SceneManager {
         };
         out
     }
+
+    /// Finds the closest visible entity intersecting `ray` in world space.
+    pub fn pick_entity_by_ray(&mut self, ray: Ray) -> Option<RayHit> {
+        self.update_scene_graph();
+        let mut best: Option<RayHit> = None;
+
+        for (idx, maybe_entity) in self.entities.iter().enumerate() {
+            let Some(entity) = maybe_entity else {
+                continue;
+            };
+            if !entity.visible {
+                continue;
+            }
+            let Some(node) = entity.attached_node else {
+                continue;
+            };
+            let Ok(world_matrix) = self.nodes.world_matrix(node) else {
+                continue;
+            };
+            let world_aabb = entity.local_bounds.transform(world_matrix);
+            if let Some(dist) = ray.intersect_aabb(&world_aabb) {
+                let closer = best.as_ref().is_none_or(|b| dist < b.distance);
+                if closer {
+                    best = Some(RayHit {
+                        entity: EntityHandle::new(idx as u32, self.entity_generations[idx]),
+                        node,
+                        name: entity.name.clone(),
+                        distance: dist,
+                        point: ray.point_at(dist),
+                    });
+                }
+            }
+        }
+
+        best
+    }
+
+    /// Casts a ray through normalized screen coordinates (`norm_x, norm_y in [0, 1]`)
+    /// from the active camera and returns the closest hit entity.
+    pub fn pick_entity_at_screen(&mut self, norm_x: f32, norm_y: f32) -> Option<RayHit> {
+        let ray = self.active_camera()?.screen_point_to_ray(norm_x, norm_y);
+        self.pick_entity_by_ray(ray)
+    }
 }
 
 #[cfg(test)]
@@ -386,5 +439,36 @@ mod tests {
         assert_eq!(visible.len(), 1);
         assert_eq!(sm.last_culling_stats().total_entities, 2);
         assert_eq!(sm.last_culling_stats().culled_entities, 1);
+    }
+
+    #[test]
+    fn screen_raycast_picks_closest_entity() {
+        let mut sm = SceneManager::new("PickTest");
+        sm.create_camera("Cam", 16.0 / 9.0);
+        let root = sm.root_scene_node();
+
+        let near_node = sm.create_scene_node(root, "NearNode").unwrap();
+        sm.nodes_mut()
+            .set_position(near_node, Vec3::new(0.0, 0.0, 1.0))
+            .unwrap();
+        let near_entity = sm.create_entity("NearCube", MeshId(0), MaterialId(0));
+        sm.attach_entity_to_node(near_entity, near_node).unwrap();
+
+        let far_node = sm.create_scene_node(root, "FarNode").unwrap();
+        sm.nodes_mut()
+            .set_position(far_node, Vec3::new(0.0, 0.0, -3.0))
+            .unwrap();
+        let far_entity = sm.create_entity("FarCube", MeshId(0), MaterialId(0));
+        sm.attach_entity_to_node(far_entity, far_node).unwrap();
+
+        // Center of screen looks straight at the origin -> hits NearCube before FarCube.
+        let hit = sm
+            .pick_entity_at_screen(0.5, 0.5)
+            .expect("expected center hit");
+        assert_eq!(hit.name, "NearCube");
+        assert_eq!(hit.entity, near_entity);
+
+        // Far corner should miss both cubes.
+        assert!(sm.pick_entity_at_screen(0.02, 0.02).is_none());
     }
 }

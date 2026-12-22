@@ -15,6 +15,7 @@ export type {
   EnvironmentPresetName,
   FrameStats,
   GraphicsBackend,
+  RayPickHit,
   Vec3Tuple,
   WasmEngineBridge,
   WasmModuleExports,

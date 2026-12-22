@@ -222,14 +222,8 @@ fn parse_geometry_chunk(chunk_body: &[u8]) -> Result<Vec<Vertex>, AssetError> {
     let mut cur = Cursor::new(chunk_body);
     let vertex_count = cur.read_u32()? as usize;
     let mut elements: Vec<VertexElem> = Vec::new();
-    let mut vertices = vec![
-        Vertex {
-            position: [0.0, 0.0, 0.0],
-            normal: [0.0, 1.0, 0.0],
-            uv: [0.0, 0.0],
-        };
-        vertex_count
-    ];
+    let mut vertices =
+        vec![Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]); vertex_count];
 
     while cur.remaining() >= 6 {
         let sub_start = cur.pos;
@@ -353,23 +347,11 @@ mod tests {
         }
         let decl_chunk = wrap_chunk(CHUNK_GEOMETRY_VERTEX_DECL, &decl_body);
 
-        // Build vertex buffer data (3 vertices * 32 bytes)
-        let verts = [
-            Vertex {
-                position: [0.0, 1.0, 0.0],
-                normal: [0.0, 0.0, 1.0],
-                uv: [0.5, 0.0],
-            },
-            Vertex {
-                position: [-1.0, -1.0, 0.0],
-                normal: [0.0, 0.0, 1.0],
-                uv: [0.0, 1.0],
-            },
-            Vertex {
-                position: [1.0, -1.0, 0.0],
-                normal: [0.0, 0.0, 1.0],
-                uv: [1.0, 1.0],
-            },
+        // Build vertex buffer data (3 vertices * 32 bytes: pos[3] + norm[3] + uv[2])
+        let verts: [[f32; 8]; 3] = [
+            [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.5, 0.0],
+            [-1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0],
+            [1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
         ];
         let vb_data_chunk = wrap_chunk(
             CHUNK_GEOMETRY_VERTEX_BUFFER_DATA,

@@ -69,6 +69,58 @@ impl Aabb {
     }
 }
 
+/// 3D world-space ray for object picking and physics queries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ray {
+    pub origin: Vec3,
+    pub direction: Vec3,
+}
+
+impl Ray {
+    pub fn new(origin: Vec3, direction: Vec3) -> Self {
+        Self {
+            origin,
+            direction: direction.normalize_or_zero(),
+        }
+    }
+
+    pub fn point_at(&self, t: f32) -> Vec3 {
+        self.origin + self.direction * t
+    }
+
+    /// Slab-method Ray-AABB intersection returning the closest non-negative hit distance `t`.
+    pub fn intersect_aabb(&self, aabb: &Aabb) -> Option<f32> {
+        let mut t_min = 0.0_f32;
+        let mut t_max = f32::INFINITY;
+
+        for axis in 0..3 {
+            let origin = self.origin[axis];
+            let dir = self.direction[axis];
+            let min_b = aabb.min[axis];
+            let max_b = aabb.max[axis];
+
+            if dir.abs() < 1e-7 {
+                if origin < min_b || origin > max_b {
+                    return None;
+                }
+            } else {
+                let inv_d = 1.0 / dir;
+                let mut t1 = (min_b - origin) * inv_d;
+                let mut t2 = (max_b - origin) * inv_d;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                t_min = t_min.max(t1);
+                t_max = t_max.min(t2);
+                if t_min > t_max {
+                    return None;
+                }
+            }
+        }
+        Some(t_min)
+    }
+}
+
 /// Six-plane view frustum extracted from a view-projection matrix (Gribb-Hartmann method).
 #[derive(Debug, Clone, Copy)]
 pub struct Frustum {
