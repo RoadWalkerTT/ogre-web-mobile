@@ -144,6 +144,13 @@ async function bootstrap() {
   const exposureEl = document.getElementById("opt-exposure") as HTMLInputElement | null;
   const bloomEl = document.getElementById("opt-bloom") as HTMLInputElement | null;
   const envEl = document.getElementById("opt-env") as HTMLSelectElement | null;
+  const debugEl = document.getElementById("opt-debug") as HTMLInputElement | null;
+
+  debugEl?.addEventListener("input", () => {
+    const on = Boolean(debugEl.checked);
+    root.setDebugDraw({ wireframeAabb: on, lightGizmos: on });
+    if (statusMsg) statusMsg.textContent = on ? "Debug AABB & light gizmos ON." : "Debug overlay OFF.";
+  });
 
   const syncCompositor = () => {
     const env = (envEl?.value ?? "studio") as EnvironmentPresetName;
@@ -195,6 +202,32 @@ async function bootstrap() {
     `);
     updateInspectorTree();
     if (statusMsg) statusMsg.textContent = `Loaded OGRE DotScene (${count} nodes).`;
+  });
+
+  let particlesActive = false;
+  document.getElementById("btn-particles")?.addEventListener("click", () => {
+    const count = sceneManager.loadOgreParticleScript(
+      `particle_system Playground/Fountain {
+        quota 96
+        particle_width 0.14
+        emitter Point {
+          angle 25
+          emission_rate 32
+          time_to_live 2.0
+          velocity 3.2
+          direction 0 1 0
+        }
+        affector LinearForce {
+          force_vector 0 -3.5 0
+        }
+      }`,
+      0,
+      1.1,
+      0,
+      parsedCount >= 2 ? 2 : 0
+    );
+    particlesActive = true;
+    if (statusMsg) statusMsg.textContent = `Spawned ${count} OGRE .particle emitter (instanced).`;
   });
 
   let activeClip = 0;
@@ -281,6 +314,9 @@ async function bootstrap() {
     pivotNode.setRotationEuler(0.18, elapsed * 0.65, 0);
     satelliteCube.setRotationEuler(elapsed * 1.4, elapsed * 1.1, 0);
     sceneManager.stepAnimation(dt);
+    if (particlesActive) {
+      sceneManager.stepParticles(dt);
+    }
 
     if (hudMetrics) {
       const instantFps = dt > 0.0001 ? 1 / dt : 60;

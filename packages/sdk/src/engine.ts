@@ -126,6 +126,14 @@ export class OgreRoot {
     return this;
   }
 
+  setDebugDraw(options: { wireframeAabb?: boolean; lightGizmos?: boolean }): this {
+    this.bridge.set_debug_draw_flags(
+      Boolean(options.wireframeAabb),
+      Boolean(options.lightGizmos)
+    );
+    return this;
+  }
+
   resize(width: number, height: number): void {
     this.bridge.resize(Math.max(1, Math.floor(width)), Math.max(1, Math.floor(height)));
   }

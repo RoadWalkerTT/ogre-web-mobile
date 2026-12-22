@@ -7,6 +7,10 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Data-oriented scene graph and math core with classic OGRE ergonomics"
 
+[features]
+default = []
+physics = []
+
 [dependencies]
 glam.workspace = true
 thiserror.workspace = true

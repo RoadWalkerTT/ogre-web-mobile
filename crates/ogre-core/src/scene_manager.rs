@@ -315,6 +315,22 @@ impl SceneManager {
         out
     }
 
+    /// Returns world-space AABBs for all visible attached entities (used by debug wireframe overlays).
+    pub fn visible_world_aabbs(&self) -> Vec<Aabb> {
+        let mut out = Vec::with_capacity(self.entities.len());
+        for entity in self.entities.iter().flatten() {
+            if !entity.visible {
+                continue;
+            }
+            if let Some(node) = entity.attached_node {
+                if let Ok(world_matrix) = self.nodes.world_matrix(node) {
+                    out.push(entity.local_bounds.transform(world_matrix));
+                }
+            }
+        }
+        out
+    }
+
     /// Extracts frustum-culled draw payloads against the active camera, resolves automatic LODs,
     /// and records culling stats.
     pub fn collect_visible_renderables(&mut self) -> Vec<RenderableInstance> {

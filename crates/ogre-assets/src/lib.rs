@@ -3,7 +3,10 @@ pub mod gltf_loader;
 pub mod material;
 pub mod mesh;
 pub mod ogre_binary_mesh;
+pub mod ogre_compositor;
 pub mod ogre_material_parser;
+pub mod ogre_particle;
+pub mod ogre_skeleton;
 pub mod ogre_xml_parser;
 pub mod skeleton;
 pub mod texture;
@@ -13,7 +16,10 @@ pub use gltf_loader::{load_gltf_from_slice, EmbeddedImage, LoadedSceneAsset, Sce
 pub use material::{AlphaMode, PbrMaterial};
 pub use mesh::{MeshData, MorphTarget, Vertex};
 pub use ogre_binary_mesh::parse_ogre_binary_mesh;
+pub use ogre_compositor::{parse_ogre_compositor_script, OgreCompositorDef};
 pub use ogre_material_parser::parse_ogre_material_script;
+pub use ogre_particle::{parse_ogre_particle_script, ParticleSystem, ParticleSystemDef};
+pub use ogre_skeleton::{parse_ogre_binary_skeleton, parse_ogre_skeleton_xml};
 pub use ogre_xml_parser::{
     parse_ogre_dotscene, parse_ogre_mesh_xml, DotScene, DotSceneEntity, DotSceneNode,
 };

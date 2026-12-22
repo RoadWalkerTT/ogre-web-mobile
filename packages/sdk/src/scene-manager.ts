@@ -143,6 +143,40 @@ export class SceneManager {
     };
   }
 
+  loadOgreCompositorScript(script: string): string {
+    return this.bridge.load_ogre_compositor_script(script);
+  }
+
+  loadOgreSkeletonXml(xml: string): number {
+    return this.bridge.load_ogre_skeleton_xml(xml);
+  }
+
+  loadOgreParticleScript(
+    script: string,
+    x = 0,
+    y = 0,
+    z = 0,
+    materialId = 0
+  ): number {
+    return this.bridge.load_ogre_particle_script(script, x, y, z, materialId);
+  }
+
+  stepParticles(dtSec: number): number {
+    return this.bridge.step_particles(dtSec);
+  }
+
+  addPhysicsBody(node: SceneNode, y: number, halfHeight = 0.5): number {
+    return this.bridge.add_physics_body(node.handle, y, halfHeight);
+  }
+
+  stepPhysics(dtSec: number): void {
+    this.bridge.step_physics(dtSec);
+  }
+
+  gcUnusedGpuResources(): number {
+    return this.bridge.gc_unused_gpu_resources();
+  }
+
   setEntityMaterial(entityHandle: bigint, materialId: number): void {
     this.bridge.set_entity_material(entityHandle, materialId);
   }
