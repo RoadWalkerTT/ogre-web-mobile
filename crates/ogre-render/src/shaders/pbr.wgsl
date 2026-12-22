@@ -1,14 +1,19 @@
 // OgreWM Full Cook-Torrance GGX PBR Shader (WGSL)
-// Features: GPU Instancing, Multi-Light (up to 4), Multi-Preset HDRI IBL (Studio/Sunset/Night),
-// Albedo + Normal + ORM (Occlusion/Roughness/Metallic) + Emissive Textures, and 3x3 PCF Shadows.
-// Total textures = 5 (strictly within WebGL 2 16-texture budget).
+// Features: GPU Hardware Skinning (64 joints), GPU Instancing, Multi-Light (up to 4),
+// Split-Sum HDRI IBL (Prefiltered EnvMap + GGX BRDF LUT), Albedo + Normal + ORM + Emissive Textures,
+// and 3x3 PCF Shadows. Total textures = 7 (strictly within WebGL 2 16-texture budget).
 
 const PI: f32 = 3.14159265359;
+const IBL_HDR_SCALE: f32 = 4.0;
 
 struct CameraUniform {
     view_proj: mat4x4<f32>,
     light_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
+};
+
+struct SkinUniform {
+    joints: array<mat4x4<f32>, 64>,
 };
 
 struct GpuLight {
@@ -33,6 +38,10 @@ struct MaterialUniform {
 @group(0) @binding(1) var<uniform> u_lights: LightArrayUniform;
 @group(0) @binding(2) var t_shadow: texture_depth_2d;
 @group(0) @binding(3) var s_shadow: sampler_comparison;
+@group(0) @binding(4) var<uniform> u_skin: SkinUniform;
+@group(0) @binding(5) var t_env_prefilter: texture_2d<f32>;
+@group(0) @binding(6) var t_brdf_lut: texture_2d<f32>;
+@group(0) @binding(7) var s_ibl: sampler;
 
 @group(1) @binding(0) var<uniform> u_material: MaterialUniform;
 @group(1) @binding(1) var t_albedo: texture_2d<f32>;
@@ -45,13 +54,15 @@ struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) joints: vec4<u32>,
+    @location(4) weights: vec4<f32>,
 };
 
 struct InstanceInput {
-    @location(3) model_col0: vec4<f32>,
-    @location(4) model_col1: vec4<f32>,
-    @location(5) model_col2: vec4<f32>,
-    @location(6) model_col3: vec4<f32>,
+    @location(5) model_col0: vec4<f32>,
+    @location(6) model_col1: vec4<f32>,
+    @location(7) model_col2: vec4<f32>,
+    @location(8) model_col3: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -71,9 +82,23 @@ fn vs_main(in: VertexInput, inst: InstanceInput) -> VertexOutput {
         inst.model_col2,
         inst.model_col3,
     );
-    let world_position = model * vec4<f32>(in.position, 1.0);
+
+    var local_pos = vec4<f32>(in.position, 1.0);
+    var local_normal = vec4<f32>(in.normal, 0.0);
+    let w_sum = in.weights.x + in.weights.y + in.weights.z + in.weights.w;
+    if (w_sum > 0.0001) {
+        let w = in.weights / w_sum;
+        let skin_mat = u_skin.joints[min(in.joints.x, 63u)] * w.x
+            + u_skin.joints[min(in.joints.y, 63u)] * w.y
+            + u_skin.joints[min(in.joints.z, 63u)] * w.z
+            + u_skin.joints[min(in.joints.w, 63u)] * w.w;
+        local_pos = skin_mat * local_pos;
+        local_normal = skin_mat * local_normal;
+    }
+
+    let world_position = model * local_pos;
     out.world_pos = world_position.xyz;
-    out.world_normal = normalize((model * vec4<f32>(in.normal, 0.0)).xyz);
+    out.world_normal = normalize((model * local_normal).xyz);
     out.uv = in.uv;
     out.clip_position = u_camera.view_proj * world_position;
     out.light_clip_pos = u_camera.light_view_proj * world_position;
@@ -136,26 +161,15 @@ fn sample_shadow_pcf(light_clip_pos: vec4<f32>, bias: f32) -> f32 {
     return select(1.0, sum / 9.0, in_bounds);
 }
 
-fn sample_procedural_ibl(r: vec3<f32>, roughness: f32, preset: f32) -> vec3<f32> {
-    var sky = vec3<f32>(0.42, 0.62, 0.92);
-    var horizon = vec3<f32>(0.78, 0.82, 0.88);
-    var ground = vec3<f32>(0.14, 0.13, 0.16);
+fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
 
-    if (preset > 0.5 && preset < 1.5) {
-        // Sunset warm HDRI preset
-        sky = vec3<f32>(0.28, 0.22, 0.52);
-        horizon = vec3<f32>(1.15, 0.52, 0.24);
-        ground = vec3<f32>(0.16, 0.10, 0.08);
-    } else if (preset >= 1.5) {
-        // Night moonlight HDRI preset
-        sky = vec3<f32>(0.06, 0.11, 0.24);
-        horizon = vec3<f32>(0.14, 0.24, 0.38);
-        ground = vec3<f32>(0.03, 0.04, 0.06);
-    }
-
-    let t = clamp(r.y * 0.5 + 0.5, 0.0, 1.0);
-    let env_color = mix(ground, mix(horizon, sky, smoothstep(0.45, 1.0, t)), smoothstep(0.0, 0.55, t));
-    return env_color * mix(1.0, 0.55, roughness);
+fn dir_to_equirect_uv(d: vec3<f32>) -> vec2<f32> {
+    let dir = normalize(d);
+    let phi = atan2(dir.x, dir.z);
+    let theta = acos(clamp(dir.y, -1.0, 1.0));
+    return vec2<f32>(phi / (2.0 * PI) + 0.5, theta / PI);
 }
 
 @fragment
@@ -225,11 +239,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         lo = lo + (diffuse + spec) * radiance * ndotl * vis;
     }
 
-    let preset = u_lights.shadow_params.w;
     let reflect_dir = reflect(-v, n);
-    let f_ibl = fresnel_schlick(ndotv, f0);
-    let env_spec = sample_procedural_ibl(reflect_dir, roughness, preset) * f_ibl;
-    let env_diff = sample_procedural_ibl(n, 1.0, preset) * albedo * (1.0 - metallic) * 0.45;
+    let f_ibl = fresnel_schlick_roughness(ndotv, f0, roughness);
+    let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
+    let prefiltered = textureSampleLevel(t_env_prefilter, s_ibl, dir_to_equirect_uv(reflect_dir), roughness * 4.0).rgb * IBL_HDR_SCALE;
+    let irradiance = textureSampleLevel(t_env_prefilter, s_ibl, dir_to_equirect_uv(n), 4.0).rgb * IBL_HDR_SCALE;
+    let brdf = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(ndotv, roughness), 0.0).rg;
+    let env_spec = prefiltered * (f_ibl * brdf.x + brdf.y);
+    let env_diff = irradiance * albedo * kd_ibl * 0.65;
     let ibl = (env_diff + env_spec) * u_lights.shadow_params.z * ao;
 
     let ambient = albedo * u_lights.ambient_count.rgb * ao;

@@ -2,6 +2,7 @@ pub mod backend;
 pub mod compositor;
 pub mod error;
 pub mod headless;
+pub mod ibl;
 pub mod pipeline;
 pub mod renderer;
 pub mod uniforms;
@@ -9,7 +10,11 @@ pub mod uniforms;
 pub use backend::{BackendKind, BackendPreference, RenderConfig};
 pub use compositor::{CompositorConfig, CompositorPassKind, EnvironmentPreset};
 pub use error::RenderError;
-pub use headless::{render_offscreen_rgba, OffscreenFrame};
+pub use headless::{render_offscreen_rgba, render_offscreen_rgba_skinned, OffscreenFrame};
+pub use ibl::{
+    build_prefiltered_mips, generate_ggx_brdf_lut_rgba8, parse_radiance_hdr, synthesize_preset_hdr,
+    GpuIblResources, HdrImage,
+};
 pub use pipeline::{align_up, GpuMesh, GpuTexture, PbrRenderer};
 pub use renderer::{
     DrawCommand, FrameRenderStats, InstanceData, InstancedBatch, RenderQueue, WgpuContext,
@@ -17,5 +22,5 @@ pub use renderer::{
 };
 pub use uniforms::{
     CameraUniform, CompositorUniform, GpuLight, LightArrayUniform, MaterialUniform, ModelUniform,
-    MAX_LIGHTS,
+    SkinUniform, MAX_LIGHTS, MAX_SKIN_JOINTS,
 };

@@ -13,6 +13,7 @@
 | **Milestone 2** | Cook-Torrance GGX PBR、紋理與 KTX2、Shadow Map、glTF 階層與蒙皮、OGRE `.material`/`.mesh.xml`/`.scene` | 已完成 |
 | **Milestone 3** | 行動端 Surface 生命週期狀態機、Swift/Kotlin SDK、SPM `Package.swift`、iOS XCFramework 與 Android `.so` 交叉編譯 | 已完成 |
 | **Milestone 4** | Compositor 後處理（ACES / Bloom / FXAA）、GPU Instancing、Playground & Inspector、Release CI 與基準報告 | 已完成 |
+| **Phase 2 (v0.2.0)** | GPU 硬體骨骼蒙皮動畫、Split-Sum HDRI IBL + BRDF LUT、KTX2 硬體壓縮紋理、3D 射線拾取與行動端 API 對齊 | 已完成 |
 
 ---
 

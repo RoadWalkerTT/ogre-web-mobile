@@ -121,6 +121,11 @@ export class OgreRoot {
     return this;
   }
 
+  loadHdrEnvironment(hdrBytes: Uint8Array): this {
+    this.bridge.load_hdr_environment(hdrBytes);
+    return this;
+  }
+
   resize(width: number, height: number): void {
     this.bridge.resize(Math.max(1, Math.floor(width)), Math.max(1, Math.floor(height)));
   }

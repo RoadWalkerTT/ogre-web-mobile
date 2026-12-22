@@ -258,6 +258,46 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
     return total;
   }
 
+  spawn_skinned_beam(
+    parentRaw: bigint,
+    x: number,
+    y: number,
+    z: number,
+    materialId: number
+  ): bigint {
+    const n = this.create_child_scene_node(parentRaw, "SkinnedBeamNode");
+    this.set_node_position(n, x, y, z);
+    this.create_entity_and_attach("SkinnedBeam", 1, materialId, n);
+    return n;
+  }
+
+  play_animation(clipIndex: number, _blendDurationSec: number): boolean {
+    return clipIndex >= 0 && clipIndex < 2;
+  }
+
+  step_animation(_dtSec: number): number {
+    return 3;
+  }
+
+  load_hdr_environment(bytes: Uint8Array): void {
+    if (bytes.byteLength < 16) {
+      throw new Error("Invalid Radiance HDR buffer");
+    }
+  }
+
+  load_ktx2_texture(_name: string, bytes: Uint8Array): number {
+    if (bytes.byteLength < 80) {
+      throw new Error("Invalid KTX2 texture buffer");
+    }
+    return this.textureCount++;
+  }
+
+  pick_entity_at_screen(_normX: number, _normY: number): string {
+    const first = this.entities.entries().next().value;
+    if (!first) return "";
+    return `${first[1].name}|${first[0].toString()}|5.000`;
+  }
+
   material_count(): number {
     return this.materialCount;
   }

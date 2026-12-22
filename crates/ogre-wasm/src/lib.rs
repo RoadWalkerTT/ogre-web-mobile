@@ -1,10 +1,11 @@
 use ogre_assets::{
     load_gltf_from_slice, parse_ogre_binary_mesh, parse_ogre_dotscene, parse_ogre_material_script,
-    parse_ogre_mesh_xml, MeshData, PbrMaterial, TextureData, TextureFormat,
+    parse_ogre_mesh_xml, AnimationClip, AnimationPlayer, MeshData, PbrMaterial, Skeleton,
+    TextureData, TextureFormat,
 };
 use ogre_core::{
-    EntityHandle, EulerRot, Light, LightType, MaterialId, MeshId, NodeHandle, Quat, SceneManager,
-    Vec3,
+    Aabb, EntityHandle, EulerRot, Light, LightType, MaterialId, MeshId, NodeHandle, Quat,
+    SceneManager, Vec3,
 };
 use ogre_render::{
     BackendKind, BackendPreference, CompositorConfig, EnvironmentPreset, FrameRenderStats,
@@ -20,6 +21,9 @@ pub struct WasmOgreEngine {
     meshes: Vec<MeshData>,
     materials: Vec<PbrMaterial>,
     textures: Vec<TextureData>,
+    skeleton: Option<Skeleton>,
+    animations: Vec<AnimationClip>,
+    anim_player: AnimationPlayer,
     render_queue: RenderQueue,
     renderer: Option<PbrRenderer>,
     compositor: CompositorConfig,
@@ -130,6 +134,9 @@ impl WasmOgreEngine {
             meshes,
             materials,
             textures,
+            skeleton: None,
+            animations: Vec::new(),
+            anim_player: AnimationPlayer::default(),
             render_queue: RenderQueue::new(),
             renderer,
             compositor: CompositorConfig::default(),
@@ -486,7 +493,117 @@ impl WasmOgreEngine {
             node_handles.push(h);
         }
 
+        if let Some(skel) = asset.skeletons.into_iter().next() {
+            self.skeleton = Some(skel);
+            if !asset.animations.is_empty() {
+                self.animations = asset.animations;
+                self.anim_player.play(0, true);
+            }
+        }
+
         Ok(mesh_count)
+    }
+
+    /// Spawns a procedural 3-joint GPU-skinned articulated beam under `parent_raw` and activates
+    /// the `Wave` / `Twist` skeletal animation rig.
+    pub fn spawn_skinned_beam(
+        &mut self,
+        parent_raw: u64,
+        x: f32,
+        y: f32,
+        z: f32,
+        material_id: u32,
+    ) -> Result<u64, JsValue> {
+        let parent = NodeHandle::from_u64(parent_raw);
+        let mesh_id = self.meshes.len() as u32;
+        self.meshes
+            .push(MeshData::skinned_beam("ProceduralSkinnedBeam", 10));
+        let (skel, clips) = Skeleton::procedural_wave_rig();
+        self.skeleton = Some(skel);
+        self.animations = clips;
+        self.anim_player.play(0, true);
+
+        let node = self
+            .scene
+            .create_scene_node(parent, "SkinnedBeamNode")
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let _ = self
+            .scene
+            .nodes_mut()
+            .set_position(node, Vec3::new(x, y, z));
+        let bounds = Aabb::new(Vec3::new(-0.9, 0.0, -0.5), Vec3::new(0.9, 2.5, 0.5));
+        let entity = self.scene.create_entity_with_bounds(
+            "SkinnedBeam",
+            MeshId(mesh_id),
+            MaterialId(material_id),
+            bounds,
+        );
+        self.scene
+            .attach_entity_to_node(entity, node)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        Ok(node.to_u64())
+    }
+
+    /// Switches or cross-fades to skeletal animation clip `clip_index`.
+    pub fn play_animation(&mut self, clip_index: u32, blend_duration_sec: f32) -> bool {
+        let idx = clip_index as usize;
+        if idx >= self.animations.len() {
+            return false;
+        }
+        if blend_duration_sec > 0.0 {
+            self.anim_player.blend_to(idx, blend_duration_sec);
+        } else {
+            self.anim_player.play(idx, true);
+        }
+        true
+    }
+
+    /// Advances the active skeletal animation by `dt_sec` and uploads joint matrices to the GPU.
+    pub fn step_animation(&mut self, dt_sec: f32) -> u32 {
+        let Some(ref skel) = self.skeleton else {
+            return 0;
+        };
+        self.anim_player.advance(dt_sec, &self.animations);
+        let mats = self
+            .anim_player
+            .evaluate_skin_matrices(skel, &self.animations);
+        let count = mats.len() as u32;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.update_skin_matrices(&mats);
+        }
+        count
+    }
+
+    /// Uploads a custom Radiance `.hdr` Equirectangular image into the Split-Sum IBL pipeline.
+    pub fn load_hdr_environment(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        if let Some(renderer) = &mut self.renderer {
+            renderer
+                .load_hdr_environment(bytes)
+                .map_err(|err| JsValue::from_str(&err.to_string()))
+        } else {
+            ogre_render::parse_radiance_hdr(bytes)
+                .map(|_| ())
+                .map_err(|err| JsValue::from_str(&err.to_string()))
+        }
+    }
+
+    /// Decodes a KTX2 container buffer into the engine texture pool and returns its texture ID.
+    pub fn load_ktx2_texture(&mut self, name: String, bytes: &[u8]) -> Result<u32, JsValue> {
+        let tex = TextureData::from_ktx2_bytes(name, bytes)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let id = self.textures.len() as u32;
+        self.textures.push(tex);
+        Ok(id)
+    }
+
+    /// Casts a world-space picking ray from normalized screen coordinates (`[0, 1]`).
+    /// Returns `"<name>|<entityHandle>|<distance>"` on hit, or an empty string on miss.
+    pub fn pick_entity_at_screen(&mut self, norm_x: f32, norm_y: f32) -> String {
+        if let Some(hit) = self.scene.pick_entity_at_screen(norm_x, norm_y) {
+            format!("{}|{}|{:.3}", hit.name, hit.entity.to_u64(), hit.distance)
+        } else {
+            String::new()
+        }
     }
 
     /// Spawns a 3D grid of instanced cubes under `parent_raw` to demonstrate GPU Instancing batching.

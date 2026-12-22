@@ -119,6 +119,27 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                 .read_tex_coords(0)
                 .map(|coords| coords.into_f32().collect())
                 .unwrap_or_else(|| vec![[0.0, 0.0]; pos_vec.len()]);
+            let joints_vec: Vec<[u16; 4]> = reader
+                .read_joints(0)
+                .map(|j| j.into_u16().collect())
+                .unwrap_or_else(|| vec![[0; 4]; pos_vec.len()]);
+            let weights_vec: Vec<[f32; 4]> = reader
+                .read_weights(0)
+                .map(|w| {
+                    w.into_f32()
+                        .map(|mut arr| {
+                            let sum = arr[0] + arr[1] + arr[2] + arr[3];
+                            if sum > 1e-6 {
+                                arr[0] /= sum;
+                                arr[1] /= sum;
+                                arr[2] /= sum;
+                                arr[3] /= sum;
+                            }
+                            arr
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![[0.0; 4]; pos_vec.len()]);
 
             let vertices: Vec<Vertex> = pos_vec
                 .into_iter()
@@ -127,6 +148,8 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                     position,
                     normal: norm_vec.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
                     uv: uv_vec.get(i).copied().unwrap_or([0.0, 0.0]),
+                    joints: joints_vec.get(i).copied().unwrap_or([0; 4]),
+                    weights: weights_vec.get(i).copied().unwrap_or([0.0; 4]),
                 })
                 .collect();
 

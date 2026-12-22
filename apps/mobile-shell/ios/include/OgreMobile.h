@@ -72,6 +72,27 @@ void ogre_mobile_set_compositor(
     float bloom_intensity,
     bool fxaa_enabled
 );
+void ogre_mobile_set_environment(MobileEngineHandle* engine, uint32_t preset);
+int32_t ogre_mobile_load_hdr_environment(
+    MobileEngineHandle* engine,
+    const uint8_t* data,
+    size_t len
+);
+int32_t ogre_mobile_load_ktx2_texture(
+    MobileEngineHandle* engine,
+    const uint8_t* data,
+    size_t len
+);
+int32_t ogre_mobile_play_animation(
+    MobileEngineHandle* engine,
+    uint32_t clip_index,
+    float blend_duration_sec
+);
+uint64_t ogre_mobile_pick_screen_point(
+    MobileEngineHandle* engine,
+    float norm_x,
+    float norm_y
+);
 
 uint32_t ogre_mobile_render_frame(MobileEngineHandle* engine);
 void ogre_mobile_destroy(MobileEngineHandle* engine);

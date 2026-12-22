@@ -127,6 +127,9 @@ async function bootstrap() {
     .setScale(0.55, 0.55, 0.55);
   satelliteCube.attachNewEntity("SatelliteCube", 0, parsedCount >= 2 ? 2 : 0);
 
+  // GPU hardware-skinned articulated beam with real-time Wave / Twist animation
+  sceneManager.spawnSkinnedBeam(-2.15, -1.55, -0.35, parsedCount >= 2 ? 2 : 0);
+
   const updateInspectorTree = () => {
     if (sceneTreeEl) {
       sceneTreeEl.textContent = sceneManager.getSceneTreeText(28);
@@ -194,6 +197,38 @@ async function bootstrap() {
     if (statusMsg) statusMsg.textContent = `Loaded OGRE DotScene (${count} nodes).`;
   });
 
+  let activeClip = 0;
+  const animBtn = document.getElementById("btn-anim-blend");
+  animBtn?.addEventListener("click", () => {
+    activeClip = activeClip === 0 ? 1 : 0;
+    sceneManager.playAnimation(activeClip, 0.4);
+    const clipName = activeClip === 0 ? "Wave" : "Twist";
+    const nextName = activeClip === 0 ? "Twist" : "Wave";
+    animBtn.textContent = `Blend Anim (${nextName})`;
+    if (statusMsg) statusMsg.textContent = `Cross-fading GPU skeleton to ${clipName}.`;
+  });
+
+  // Click-to-pick 3D world raycasting (ignores drags > 5px)
+  let downPos: [number, number] | null = null;
+  canvas!.addEventListener("pointerdown", (e) => {
+    downPos = [e.clientX, e.clientY];
+  });
+  canvas!.addEventListener("pointerup", (e) => {
+    if (!downPos) return;
+    const dist = Math.hypot(e.clientX - downPos[0], e.clientY - downPos[1]);
+    downPos = null;
+    if (dist > 5) return;
+    const rect = canvas!.getBoundingClientRect();
+    const nx = (e.clientX - rect.left) / Math.max(rect.width, 1);
+    const ny = (e.clientY - rect.top) / Math.max(rect.height, 1);
+    const hit = sceneManager.pickEntityAtScreen(nx, ny);
+    if (statusMsg) {
+      statusMsg.textContent = hit
+        ? `Picked ${hit.name} (${hit.distance.toFixed(2)} m)`
+        : "Raycast miss (background).";
+    }
+  });
+
   document.getElementById("btn-reset-cam")?.addEventListener("click", () => {
     orbit.reset(0.55, 0.42, 6.2);
   });
@@ -214,18 +249,23 @@ async function bootstrap() {
     }
   });
 
-  // glTF / GLB file picker
+  // glTF / GLB / Radiance .hdr file picker
   const glbInput = document.getElementById("file-glb") as HTMLInputElement | null;
   glbInput?.addEventListener("change", async () => {
     const file = glbInput.files?.[0];
     if (!file) return;
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const meshCount = sceneManager.loadGltf(bytes);
-      updateInspectorTree();
-      if (statusMsg) statusMsg.textContent = `Loaded ${file.name} (${meshCount} meshes).`;
+      if (file.name.toLowerCase().endsWith(".hdr")) {
+        root.loadHdrEnvironment(bytes);
+        if (statusMsg) statusMsg.textContent = `Uploaded custom HDRI (${file.name}).`;
+      } else {
+        const meshCount = sceneManager.loadGltf(bytes);
+        updateInspectorTree();
+        if (statusMsg) statusMsg.textContent = `Loaded ${file.name} (${meshCount} meshes).`;
+      }
     } catch (e) {
-      if (statusMsg) statusMsg.textContent = `glTF load error: ${String(e)}`;
+      if (statusMsg) statusMsg.textContent = `Asset load error: ${String(e)}`;
     }
   });
 
@@ -240,6 +280,7 @@ async function bootstrap() {
     elapsed += dt;
     pivotNode.setRotationEuler(0.18, elapsed * 0.65, 0);
     satelliteCube.setRotationEuler(elapsed * 1.4, elapsed * 1.1, 0);
+    sceneManager.stepAnimation(dt);
 
     if (hudMetrics) {
       const instantFps = dt > 0.0001 ? 1 / dt : 60;

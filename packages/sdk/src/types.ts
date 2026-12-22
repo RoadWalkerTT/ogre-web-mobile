@@ -116,6 +116,18 @@ export interface WasmEngineBridge {
     spacing: number,
     materialId: number
   ): number;
+  spawn_skinned_beam(
+    parentRaw: bigint,
+    x: number,
+    y: number,
+    z: number,
+    materialId: number
+  ): bigint;
+  play_animation(clipIndex: number, blendDurationSec: number): boolean;
+  step_animation(dtSec: number): number;
+  load_hdr_environment(bytes: Uint8Array): void;
+  load_ktx2_texture(name: string, bytes: Uint8Array): number;
+  pick_entity_at_screen(normX: number, normY: number): string;
   material_count(): number;
   resize(width: number, height: number): void;
   step_frame(): number;
@@ -124,6 +136,12 @@ export interface WasmEngineBridge {
   last_draw_calls(): number;
   last_instance_count(): number;
   last_culled_count(): number;
+}
+
+export interface RayPickHit {
+  readonly name: string;
+  readonly entityHandle: bigint;
+  readonly distance: number;
 }
 
 export interface FrameStats {

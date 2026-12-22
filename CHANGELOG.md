@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.2.0 (2026-12-22)
+
+### GPU 骨骼蒙皮與動畫管線
+* 擴充 `Vertex`（56 bytes，含 `JOINTS_0` `Uint16x4` 與 `WEIGHTS_0` `Float32x4`），[gltf_loader.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/gltf_loader.rs) 完整提取並正規化 glTF 蒙皮權重。
+* 新增 `AnimationPlayer`（支援循環播放、倍速與雙片段 Cross-Fade 混合）與 3 關節程序測試骨架（`MeshData::skinned_beam` + `Skeleton::procedural_wave_rig`）。
+* [pbr.wgsl](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-render/src/shaders/pbr.wgsl) 與 [shadow.wgsl](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-render/src/shaders/shadow.wgsl) 接入 64 關節 `SkinUniform`（4096 bytes，相容 WebGL 2），動畫角色與即時陰影同步變形，並通過 Metal 離屏 GPU 像素回歸測試。
+
+### 真實 Split-Sum HDRI IBL 與 KTX2 硬體壓縮紋理
+* 新增 [ibl.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-render/src/ibl.rs)：零外部依賴 Radiance `.hdr` 解析器、5 層 Mipmap 粗糙度預濾波環境貼圖與 64x64 GGX BRDF 積分 LUT，取代程序半球近似。
+* 擴充 [texture.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/texture.rs) 與 `GpuTexture::from_texture_data`：支援 KTX2 Level-Index 解析與 BC7 / ETC2 / ASTC 硬體壓縮區塊直傳 GPU（依裝置能力自動降級）。
+
+### 3D 射線拾取與行動端 API 對齊
+* 於 `ogre-core` 新增 `Ray`、`Camera::screen_point_to_ray` 與 `SceneManager::pick_entity_at_screen`（AABB Slab 交點拾取）。
+* 於 `ogre-mobile`（C-ABI、Android JNI、Swift 與 Kotlin）全面對齊 `ogre_mobile_set_environment`、`ogre_mobile_load_hdr_environment`、`ogre_mobile_load_ktx2_texture`、`ogre_mobile_play_animation`、`ogre_mobile_pick_screen_point` 與完整 glTF 場景節點實例化。
+* 更新 `@ogre-wm/sdk` 與 Web Playground，新增動畫 Cross-Fade 切換、`.hdr` 上傳與畫布點擊 3D 物件拾取，純 WebGPU WASM 壓縮體積維持 227.9 KB gzip（低於 400 KB 門檻）。
+
 ## v0.1.0 (2026-12-22)
 
 ### 核心引擎與渲染
