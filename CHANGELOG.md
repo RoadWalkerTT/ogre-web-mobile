@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.0 (2026-12-22)
+
+### 行動端互動 HUD 與多 ABI `.aar` 函式庫
+* iOS [OgreMetalView.swift](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/apps/mobile-shell/ios/OgreMetalView.swift) 與 [OgreDemoApp.swift](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/apps/mobile-shell/ios/OgreDemoApp/OgreDemoApp.swift) 新增即時 FPS / Draw Call 回報、點擊射線拾取（`UITapGestureRecognizer`）、HDRI 環境分段切換器與動畫 Cross-Fade 按鈕。
+* Android 拆分可重用函式庫模組 `:ogre-sdk`（`com.android.library`），[build-android.sh](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/scripts/build-android.sh) 同步編譯 `arm64-v8a`（16 KB 分頁對齊）與 `armeabi-v7a`，可透過 `./gradlew :ogre-sdk:assembleRelease` 產出標準多 ABI `.aar`；[MainActivity.kt](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/apps/mobile-shell/android/app/src/main/java/org/ogrewm/mobile/MainActivity.kt) 補齊即時互動 HUD。
+
+### Web 框架封裝與套件發佈預演
+* `@ogre-wm/sdk` 新增無額外執行期依賴之 React（`mountOgreForReact`）與 Vue 3（`mountOgreForVue` / `createOgreVueDirective`）封裝，補齊 `files` / `exports` 清單並通過 `npm pack --dry-run` 驗證。
+
 ## v0.2.0 (2026-12-22)
 
 ### GPU 骨骼蒙皮與動畫管線

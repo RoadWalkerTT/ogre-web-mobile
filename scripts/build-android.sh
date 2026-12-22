@@ -4,14 +4,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${ROOT_DIR}/apps/mobile-shell/android/jniLibs"
 
-rustup target add aarch64-linux-android
+rustup target add aarch64-linux-android armv7-linux-androideabi
 
 if command -v cargo-ndk >/dev/null 2>&1; then
-  rustup target add armv7-linux-androideabi x86_64-linux-android
   cargo ndk \
     -t arm64-v8a \
     -t armeabi-v7a \
-    -t x86_64 \
     -o "${OUT_DIR}" \
     build --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release
   exit 0
@@ -37,16 +35,17 @@ if [ "$(uname -s)" = "Linux" ]; then
 fi
 
 TOOLCHAIN_BIN="${NDK_DIR}/toolchains/llvm/prebuilt/${HOST_TAG}/bin"
-LINKER="${TOOLCHAIN_BIN}/aarch64-linux-android28-clang"
+LINKER_ARM64="${TOOLCHAIN_BIN}/aarch64-linux-android28-clang"
+LINKER_ARMV7="${TOOLCHAIN_BIN}/armv7a-linux-androideabi28-clang"
 AR_BIN="${TOOLCHAIN_BIN}/llvm-ar"
 
-if [ ! -x "${LINKER}" ]; then
-  echo "Error: Expected NDK clang linker at ${LINKER}" >&2
+if [ ! -x "${LINKER_ARM64}" ] || [ ! -x "${LINKER_ARMV7}" ]; then
+  echo "Error: Expected NDK clang linkers in ${TOOLCHAIN_BIN}" >&2
   exit 1
 fi
 
 echo "==> Building 16KB-aligned arm64-v8a libogre_mobile.so using NDK at ${NDK_DIR}..."
-CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${LINKER}" \
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${LINKER_ARM64}" \
 CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="${AR_BIN}" \
 CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
 cargo build \
@@ -57,4 +56,17 @@ cargo build \
 
 mkdir -p "${OUT_DIR}/arm64-v8a"
 cp "${ROOT_DIR}/target/aarch64-linux-android/release/libogre_mobile.so" "${OUT_DIR}/arm64-v8a/libogre_mobile.so"
-ls -lh "${OUT_DIR}/arm64-v8a/libogre_mobile.so"
+
+echo "==> Building armeabi-v7a libogre_mobile.so..."
+CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="${LINKER_ARMV7}" \
+CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR="${AR_BIN}" \
+cargo build \
+  --manifest-path "${ROOT_DIR}/Cargo.toml" \
+  -p ogre-mobile \
+  --release \
+  --target armv7-linux-androideabi
+
+mkdir -p "${OUT_DIR}/armeabi-v7a"
+cp "${ROOT_DIR}/target/armv7-linux-androideabi/release/libogre_mobile.so" "${OUT_DIR}/armeabi-v7a/libogre_mobile.so"
+
+ls -lh "${OUT_DIR}/arm64-v8a/libogre_mobile.so" "${OUT_DIR}/armeabi-v7a/libogre_mobile.so"

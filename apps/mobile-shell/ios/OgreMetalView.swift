@@ -120,6 +120,16 @@ public final class OgreMetalView: UIView {
     private var displayLink: CADisplayLink?
     private var lastPanPoint: CGPoint = .zero
     private var gesturesConfigured = false
+    private var pendingEnvPreset: UInt32 = 0
+    private var pendingAnimClip: UInt32 = 0
+    private var lastTickTimestamp: CFTimeInterval = 0
+    private var smoothedFps: Double = 60.0
+    private var frameCounter: UInt32 = 0
+
+    /// Invoked periodically with `(fps, drawCalls)` on the main thread.
+    public var onFrameStats: ((Double, UInt32) -> Void)?
+    /// Invoked on single tap with the 64-bit picked entity handle (`0` on miss).
+    public var onEntityPicked: ((UInt64) -> Void)?
 
     public override class var layerClass: AnyClass {
         CAMetalLayer.self
@@ -149,6 +159,8 @@ public final class OgreMetalView: UIView {
 
         let eng = OgreMobileEngine(width: width, height: height, dprCap: 2.0)
         guard eng.attach(view: self, width: width, height: height) else { return }
+        eng.setEnvironmentPreset(pendingEnvPreset)
+        eng.playAnimation(clipIndex: pendingAnimClip, blendDurationSec: 0.0)
         self.engine = eng
 
         if !gesturesConfigured {
@@ -165,8 +177,20 @@ public final class OgreMetalView: UIView {
     private func setupGestures() {
         let pan = UIPanGestureRecognizer(target: self, action: #selector(onPan(_:)))
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(onPinch(_:)))
+        let tap = UITapGestureRecognizer(target: self, action: #selector(onTap(_:)))
         addGestureRecognizer(pan)
         addGestureRecognizer(pinch)
+        addGestureRecognizer(tap)
+    }
+
+    public func setEnvironmentPreset(_ preset: UInt32) {
+        pendingEnvPreset = preset
+        engine?.setEnvironmentPreset(preset)
+    }
+
+    public func playAnimation(clipIndex: UInt32, blendDurationSec: Float = 0.35) {
+        pendingAnimClip = clipIndex
+        engine?.playAnimation(clipIndex: clipIndex, blendDurationSec: blendDurationSec)
     }
 
     private func registerLifecycleObservers() {
@@ -219,6 +243,15 @@ public final class OgreMetalView: UIView {
         engine?.orbitCamera(deltaYaw: 0, deltaPitch: 0, zoomDelta: zoomDelta)
     }
 
+    @objc private func onTap(_ gesture: UITapGestureRecognizer) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let loc = gesture.location(in: self)
+        let nx = Float(loc.x / bounds.width)
+        let ny = Float(loc.y / bounds.height)
+        let hit = engine?.pickScreenPoint(normX: nx, normY: ny) ?? 0
+        onEntityPicked?(hit)
+    }
+
     @objc private func onAppWillResignActive() {
         engine?.pause()
     }
@@ -227,8 +260,19 @@ public final class OgreMetalView: UIView {
         engine?.resume()
     }
 
-    @objc private func onTick() {
-        engine?.renderOneFrame()
+    @objc private func onTick(_ link: CADisplayLink) {
+        let drawCalls = engine?.renderOneFrame() ?? 0
+        if lastTickTimestamp > 0 {
+            let dt = link.timestamp - lastTickTimestamp
+            if dt > 0.0001 {
+                smoothedFps = smoothedFps * 0.9 + (1.0 / dt) * 0.1
+            }
+        }
+        lastTickTimestamp = link.timestamp
+        frameCounter &+= 1
+        if frameCounter % 15 == 0 {
+            onFrameStats?(smoothedFps, drawCalls)
+        }
     }
 
     public func stopEngine() {

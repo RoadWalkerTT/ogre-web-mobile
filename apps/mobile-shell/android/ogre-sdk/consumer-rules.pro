@@ -1,0 +1,1 @@
+-keep class org.ogrewm.mobile.OgreSurfaceView { *; }
