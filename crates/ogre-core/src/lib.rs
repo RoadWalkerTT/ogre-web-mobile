@@ -9,7 +9,7 @@ pub mod scene_manager;
 pub mod scene_node;
 
 pub use camera::{Camera, CameraHandle, ProjectionType};
-pub use entity::{Entity, EntityHandle, MaterialId, MeshId};
+pub use entity::{Entity, EntityHandle, LodLevel, MaterialId, MeshId};
 pub use error::CoreError;
 pub use frustum::{Aabb, Frustum, Ray};
 pub use handle::Handle;

@@ -22,6 +22,9 @@ wasm-pack build "${ROOT_DIR}/crates/ogre-wasm" \
   --out-dir "${ROOT_DIR}/packages/sdk/wasm-webgl" \
   -- --features webgl
 
+# Remove wasm-pack generated .gitignore so `npm pack` includes compiled WASM bundles.
+rm -f "${ROOT_DIR}/packages/sdk/wasm-webgpu/.gitignore" "${ROOT_DIR}/packages/sdk/wasm-webgl/.gitignore"
+
 echo "==> WASM Bundle Sizes:"
 for pkg in wasm-webgpu wasm-webgl; do
   WASM_FILE="${ROOT_DIR}/packages/sdk/${pkg}/ogre_wasm_bg.wasm"

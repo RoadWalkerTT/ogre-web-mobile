@@ -15,12 +15,14 @@ pub use ibl::{
     build_prefiltered_mips, generate_ggx_brdf_lut_rgba8, parse_radiance_hdr, synthesize_preset_hdr,
     GpuIblResources, HdrImage,
 };
-pub use pipeline::{align_up, GpuMesh, GpuTexture, PbrRenderer};
+pub use pipeline::{align_up, GpuMesh, GpuResourceStats, GpuTexture, PbrRenderer};
 pub use renderer::{
     DrawCommand, FrameRenderStats, InstanceData, InstancedBatch, RenderQueue, WgpuContext,
     PBR_WGSL_SOURCE, POSTPROCESS_WGSL_SOURCE, SHADOW_WGSL_SOURCE,
 };
 pub use uniforms::{
-    CameraUniform, CompositorUniform, GpuLight, LightArrayUniform, MaterialUniform, ModelUniform,
-    SkinUniform, MAX_LIGHTS, MAX_SKIN_JOINTS,
+    compute_csm_light_vps, compute_directional_light_vp, CameraUniform, CompositorUniform,
+    GpuLight, LightArrayUniform, MaterialUniform, ModelUniform, ShadowCascadeUniform, SkinUniform,
+    MAX_LIGHTS, MAX_SKIN_JOINTS, SHADOW_ATLAS_HEIGHT, SHADOW_ATLAS_WIDTH, SHADOW_CASCADE_COUNT,
+    SHADOW_TILE_SIZE,
 };

@@ -1,5 +1,5 @@
 use crate::camera::{Camera, CameraHandle, ProjectionType};
-use crate::entity::{Entity, EntityHandle, MaterialId, MeshId};
+use crate::entity::{Entity, EntityHandle, LodLevel, MaterialId, MeshId};
 use crate::error::CoreError;
 use crate::frustum::{Aabb, Frustum, Ray};
 use crate::light::{Light, LightHandle};
@@ -124,6 +124,7 @@ impl SceneManager {
             mesh_id,
             material_id,
             local_bounds,
+            lod_levels: Vec::new(),
             attached_node: None,
             visible: true,
             cast_shadows: true,
@@ -141,6 +142,26 @@ impl SceneManager {
         if idx < self.entities.len() && self.entity_generations[idx] == entity.generation() {
             if let Some(ent) = &mut self.entities[idx] {
                 ent.material_id = material_id;
+                return Ok(());
+            }
+        }
+        Err(CoreError::InvalidEntityHandle {
+            index: entity.index(),
+            generation: entity.generation(),
+        })
+    }
+
+    /// Configures automatic distance-based LOD mesh levels (sorted ascending by `max_distance`).
+    pub fn set_entity_lods(
+        &mut self,
+        entity: EntityHandle,
+        mut levels: Vec<LodLevel>,
+    ) -> Result<(), CoreError> {
+        levels.sort_by(|a, b| a.max_distance.total_cmp(&b.max_distance));
+        let idx = entity.index() as usize;
+        if idx < self.entities.len() && self.entity_generations[idx] == entity.generation() {
+            if let Some(ent) = &mut self.entities[idx] {
+                ent.lod_levels = levels;
                 return Ok(());
             }
         }
@@ -294,11 +315,13 @@ impl SceneManager {
         out
     }
 
-    /// Extracts frustum-culled draw payloads against the active camera and records culling stats.
+    /// Extracts frustum-culled draw payloads against the active camera, resolves automatic LODs,
+    /// and records culling stats.
     pub fn collect_visible_renderables(&mut self) -> Vec<RenderableInstance> {
+        let active_cam = self.active_camera();
+        let cam_pos = active_cam.map(|c| c.position);
         let frustum = if self.frustum_culling_enabled {
-            self.active_camera()
-                .map(|cam| Frustum::from_view_projection(cam.view_projection_matrix()))
+            active_cam.map(|cam| Frustum::from_view_projection(cam.view_projection_matrix()))
         } else {
             None
         };
@@ -330,9 +353,27 @@ impl SceneManager {
                 }
             }
 
+            let resolved_mesh = if !entity.lod_levels.is_empty() {
+                if let Some(cp) = cam_pos {
+                    let world_pos = world_matrix.transform_point3(Vec3::ZERO);
+                    let dist = cp.distance(world_pos);
+                    entity
+                        .lod_levels
+                        .iter()
+                        .find(|lvl| dist <= lvl.max_distance)
+                        .or_else(|| entity.lod_levels.last())
+                        .map(|lvl| lvl.mesh_id)
+                        .unwrap_or(entity.mesh_id)
+                } else {
+                    entity.mesh_id
+                }
+            } else {
+                entity.mesh_id
+            };
+
             out.push(RenderableInstance {
                 entity: EntityHandle::new(idx as u32, self.entity_generations[idx]),
-                mesh_id: entity.mesh_id,
+                mesh_id: resolved_mesh,
                 material_id: entity.material_id,
                 world_matrix,
                 cast_shadows: entity.cast_shadows,
@@ -470,5 +511,43 @@ mod tests {
 
         // Far corner should miss both cubes.
         assert!(sm.pick_entity_at_screen(0.02, 0.02).is_none());
+    }
+
+    #[test]
+    fn lod_levels_switch_mesh_by_camera_distance() {
+        let mut sm = SceneManager::new("LodTest");
+        sm.create_camera("Cam", 1.0);
+        let root = sm.root_scene_node();
+        let node = sm.create_scene_node(root, "LodProp").unwrap();
+        let entity = sm.create_entity("Prop", MeshId(0), MaterialId(0));
+        sm.attach_entity_to_node(entity, node).unwrap();
+        sm.set_entity_lods(
+            entity,
+            vec![
+                LodLevel {
+                    max_distance: 10.0,
+                    mesh_id: MeshId(0),
+                },
+                LodLevel {
+                    max_distance: 30.0,
+                    mesh_id: MeshId(1),
+                },
+                LodLevel {
+                    max_distance: 100.0,
+                    mesh_id: MeshId(2),
+                },
+            ],
+        )
+        .unwrap();
+
+        sm.update_scene_graph();
+        // Default camera at (0, 2, 6) -> distance ~6.32 -> LOD 0
+        assert_eq!(sm.collect_visible_renderables()[0].mesh_id, MeshId(0));
+
+        sm.active_camera_mut().unwrap().position = Vec3::new(0.0, 2.0, 20.0);
+        assert_eq!(sm.collect_visible_renderables()[0].mesh_id, MeshId(1));
+
+        sm.active_camera_mut().unwrap().position = Vec3::new(0.0, 2.0, 60.0);
+        assert_eq!(sm.collect_visible_renderables()[0].mesh_id, MeshId(2));
     }
 }

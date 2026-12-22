@@ -1,17 +1,15 @@
-// OgreWM Directional Shadow Map Depth Shader (WGSL)
-// Shares the same Skinned Vertex + Instance buffer layout as pbr.wgsl so animated skeletons cast shadows.
+// OgreWM Cascaded Shadow Map (CSM) Depth Shader (WGSL)
+// Renders each cascade tile via dynamic-offset ShadowCascadeUniform + GPU skinning.
 
-struct CameraUniform {
-    view_proj: mat4x4<f32>,
+struct ShadowCascadeUniform {
     light_view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
 };
 
 struct SkinUniform {
     joints: array<mat4x4<f32>, 64>,
 };
 
-@group(0) @binding(0) var<uniform> u_camera: CameraUniform;
+@group(0) @binding(0) var<uniform> u_cascade: ShadowCascadeUniform;
 @group(0) @binding(1) var<uniform> u_skin: SkinUniform;
 
 struct VertexInput {
@@ -50,5 +48,5 @@ fn vs_shadow(in: VertexInput, inst: InstanceInput) -> @builtin(position) vec4<f3
     }
 
     let world_pos = model * local_pos;
-    return u_camera.light_view_proj * world_pos;
+    return u_cascade.light_view_proj * world_pos;
 }

@@ -7,21 +7,29 @@ use crate::renderer::{
     SHADOW_WGSL_SOURCE,
 };
 use crate::uniforms::{
-    compute_directional_light_vp, CameraUniform, CompositorUniform, LightArrayUniform,
-    MaterialUniform, SkinUniform,
+    compute_csm_light_vps, CameraUniform, CompositorUniform, LightArrayUniform, MaterialUniform,
+    ShadowCascadeUniform, SkinUniform, SHADOW_ATLAS_HEIGHT, SHADOW_ATLAS_WIDTH,
+    SHADOW_CASCADE_COUNT, SHADOW_TILE_SIZE,
 };
 use ogre_assets::{AlphaMode, MeshData, PbrMaterial, TextureData, TextureFormat, Vertex};
 use ogre_core::{Camera, Mat4, SceneManager};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::num::NonZeroU64;
 use wgpu::util::DeviceExt;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const SHADOW_MAP_SIZE: u32 = 1024;
 const INITIAL_BATCH_CAPACITY: usize = 64;
 const INITIAL_INSTANCE_CAPACITY: usize = 256;
+
+/// Live GPU memory residency telemetry for resource lifecycle auditing & GC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GpuResourceStats {
+    pub mesh_count: usize,
+    pub texture_count: usize,
+    pub material_bind_group_count: usize,
+}
 
 type MaterialTextureKey = (Option<u32>, Option<u32>, Option<u32>, Option<u32>);
 
@@ -249,11 +257,14 @@ pub struct PbrRenderer {
     // Pipelines
     shadow_pipeline: wgpu::RenderPipeline,
     pbr_pipeline: wgpu::RenderPipeline,
+    pbr_double_sided_pipeline: wgpu::RenderPipeline,
     pbr_transparent_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
 
     // Frame uniforms & IBL (Group 0)
     camera_buffer: wgpu::Buffer,
+    shadow_cascade_buffer: wgpu::Buffer,
+    shadow_cascade_stride: u64,
     light_buffer: wgpu::Buffer,
     skin_buffer: wgpu::Buffer,
     ibl: GpuIblResources,
@@ -506,10 +517,19 @@ impl PbrRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
+        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(256));
+        let shadow_cascade_stride = align_up(size_of::<ShadowCascadeUniform>() as u64, alignment);
+        let shadow_cascade_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("OgreWM CSM Cascade Uniforms"),
+            size: shadow_cascade_stride * (SHADOW_CASCADE_COUNT as u64),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let default_compositor = CompositorConfig::default();
         let ibl = GpuIblResources::new(&device, &queue, default_compositor.environment);
 
-        // Shadow pass bind group layout (camera uniform + skinning palette)
+        // Shadow pass bind group layout (dynamic cascade uniform + skinning palette)
         let shadow_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("OgreWM Shadow BindGroupLayout"),
@@ -519,8 +539,10 @@ impl PbrRenderer {
                         visibility: wgpu::ShaderStages::VERTEX,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: NonZeroU64::new(size_of::<CameraUniform>() as u64),
+                            has_dynamic_offset: true,
+                            min_binding_size: NonZeroU64::new(
+                                size_of::<ShadowCascadeUniform>() as u64
+                            ),
                         },
                         count: None,
                     },
@@ -543,7 +565,11 @@ impl PbrRenderer {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: camera_buffer.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &shadow_cascade_buffer,
+                        offset: 0,
+                        size: NonZeroU64::new(size_of::<ShadowCascadeUniform>() as u64),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -735,7 +761,6 @@ impl PbrRenderer {
                 ],
             });
 
-        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(256));
         let material_stride = align_up(size_of::<MaterialUniform>() as u64, alignment);
         let material_buffer =
             create_material_buffer(&device, material_stride, INITIAL_BATCH_CAPACITY);
@@ -891,6 +916,44 @@ impl PbrRenderer {
             cache: None,
         });
 
+        let pbr_double_sided_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("OgreWM PBR Double-Sided Pipeline"),
+                layout: Some(&pbr_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &pbr_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[vertex_layout.clone(), instance_layout.clone()],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &pbr_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: scene_color_format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+
         let pbr_transparent_pipeline =
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("OgreWM PBR Transparent Pipeline"),
@@ -1037,9 +1100,12 @@ impl PbrRenderer {
             shadow_view,
             shadow_pipeline,
             pbr_pipeline,
+            pbr_double_sided_pipeline,
             pbr_transparent_pipeline,
             post_pipeline,
             camera_buffer,
+            shadow_cascade_buffer,
+            shadow_cascade_stride,
             light_buffer,
             skin_buffer,
             ibl,
@@ -1132,10 +1198,59 @@ impl PbrRenderer {
         self.gpu_meshes.insert(mesh_id, gpu_mesh);
     }
 
+    /// Evaluates weighted morph targets on `base` and re-uploads the deformed mesh to `mesh_id`.
+    pub fn update_morphed_mesh(&mut self, mesh_id: u32, base: &MeshData, weights: &[f32]) {
+        let morphed = base.evaluate_morphed(weights);
+        self.upload_mesh(mesh_id, &morphed);
+    }
+
     pub fn upload_texture(&mut self, texture_id: u32, texture: &TextureData) {
         let gpu_tex = GpuTexture::from_texture_data(&self.device, &self.queue, texture);
         self.gpu_textures.insert(texture_id, gpu_tex);
         self.material_bind_group_cache.clear();
+    }
+
+    /// Releases a GPU mesh buffer from VRAM. Returns `true` if the mesh was resident.
+    pub fn unload_mesh(&mut self, mesh_id: u32) -> bool {
+        self.gpu_meshes.remove(&mesh_id).is_some()
+    }
+
+    /// Releases a GPU texture from VRAM and invalidates cached material bind groups.
+    pub fn unload_texture(&mut self, texture_id: u32) -> bool {
+        let removed = self.gpu_textures.remove(&texture_id).is_some();
+        if removed {
+            self.material_bind_group_cache.clear();
+        }
+        removed
+    }
+
+    /// Garbage-collects GPU meshes and textures not referenced in the active sets.
+    /// Returns `(meshes_freed, textures_freed)`.
+    pub fn gc_unused_resources(
+        &mut self,
+        active_meshes: &HashSet<u32>,
+        active_textures: &HashSet<u32>,
+    ) -> (usize, usize) {
+        let before_m = self.gpu_meshes.len();
+        self.gpu_meshes.retain(|id, _| active_meshes.contains(id));
+        let freed_m = before_m - self.gpu_meshes.len();
+
+        let before_t = self.gpu_textures.len();
+        self.gpu_textures
+            .retain(|id, _| active_textures.contains(id));
+        let freed_t = before_t - self.gpu_textures.len();
+        if freed_t > 0 {
+            self.material_bind_group_cache.clear();
+        }
+        (freed_m, freed_t)
+    }
+
+    pub fn resource_stats(&self) -> GpuResourceStats {
+        GpuResourceStats {
+            mesh_count: self.gpu_meshes.len(),
+            texture_count: self.gpu_textures.len(),
+            material_bind_group_count: self.material_bind_group_cache.len(),
+        }
     }
 
     fn ensure_meshes_uploaded(&mut self, meshes: &[MeshData]) {
@@ -1262,8 +1377,9 @@ impl PbrRenderer {
             self.surface_config.width as f32 / self.surface_config.height as f32,
         );
         let active_camera = scene.active_camera().unwrap_or(&fallback_cam);
-        let light_vp = compute_directional_light_vp(scene.lights().first());
-        let cam_uniform = CameraUniform::from_camera(active_camera, light_vp);
+        let (cascade_vps, cascade_splits) =
+            compute_csm_light_vps(active_camera, scene.lights().first());
+        let cam_uniform = CameraUniform::from_camera(active_camera, cascade_vps, cascade_splits);
         let light_uniform =
             LightArrayUniform::from_scene(scene.lights(), scene.ambient_light(), &self.compositor);
         let post_uniform = CompositorUniform::from_config(
@@ -1273,6 +1389,16 @@ impl PbrRenderer {
             self.surface_config.format.is_srgb(),
         );
 
+        let mut cascade_staging =
+            vec![0u8; (self.shadow_cascade_stride as usize) * SHADOW_CASCADE_COUNT];
+        for (i, vp) in cascade_vps.iter().enumerate() {
+            let cu = ShadowCascadeUniform::from_matrix(*vp);
+            let b = bytemuck::bytes_of(&cu);
+            let off = i * (self.shadow_cascade_stride as usize);
+            cascade_staging[off..off + b.len()].copy_from_slice(b);
+        }
+        self.queue
+            .write_buffer(&self.shadow_cascade_buffer, 0, &cascade_staging);
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
         self.queue
@@ -1292,6 +1418,7 @@ impl PbrRenderer {
         let mat_stride = self.material_stride as usize;
         let mut batch_keys: Vec<MaterialTextureKey> = Vec::with_capacity(batches.len());
         let mut opaque_slots: Vec<usize> = Vec::with_capacity(batches.len());
+        let mut double_sided_slots: Vec<usize> = Vec::new();
         let mut transparent_slots: Vec<(usize, f32)> = Vec::new();
         let cam_pos = active_camera.position;
 
@@ -1331,6 +1458,8 @@ impl PbrRenderer {
                     })
                     .unwrap_or(ogre_core::Vec3::ZERO);
                 transparent_slots.push((slot, cam_pos.distance_squared(first_pos)));
+            } else if mat_ref.double_sided {
+                double_sided_slots.push(slot);
             } else {
                 opaque_slots.push(slot);
             }
@@ -1365,10 +1494,10 @@ impl PbrRenderer {
                 label: Some("OgreWM Compositor Frame Encoder"),
             });
 
-        // Pass 1: Directional Shadow Map
+        // Pass 1: 3-Cascade Directional Shadow Map Atlas (1536x512, single render pass via viewports)
         if self.compositor.shadows_enabled && !batches.is_empty() {
             let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("OgreWM Shadow RenderPass"),
+                label: Some("OgreWM CSM Shadow RenderPass"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.shadow_view,
@@ -1383,18 +1512,34 @@ impl PbrRenderer {
             });
 
             shadow_pass.set_pipeline(&self.shadow_pipeline);
-            shadow_pass.set_bind_group(0, &self.shadow_bind_group, &[]);
             shadow_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
 
-            for batch in batches {
-                let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
-                    continue;
-                };
-                shadow_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
-                shadow_pass
-                    .set_index_buffer(gpu_mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                let end = batch.first_instance + batch.instance_count;
-                shadow_pass.draw_indexed(0..gpu_mesh.index_count, 0, batch.first_instance..end);
+            for cascade_idx in 0..SHADOW_CASCADE_COUNT {
+                let tile_x = (cascade_idx as u32) * SHADOW_TILE_SIZE;
+                shadow_pass.set_viewport(
+                    tile_x as f32,
+                    0.0,
+                    SHADOW_TILE_SIZE as f32,
+                    SHADOW_TILE_SIZE as f32,
+                    0.0,
+                    1.0,
+                );
+                shadow_pass.set_scissor_rect(tile_x, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
+                let dyn_off = (cascade_idx as u32) * (self.shadow_cascade_stride as u32);
+                shadow_pass.set_bind_group(0, &self.shadow_bind_group, &[dyn_off]);
+
+                for batch in batches {
+                    let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
+                        continue;
+                    };
+                    shadow_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
+                    shadow_pass.set_index_buffer(
+                        gpu_mesh.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    let end = batch.first_instance + batch.instance_count;
+                    shadow_pass.draw_indexed(0..gpu_mesh.index_count, 0, batch.first_instance..end);
+                }
             }
         }
 
@@ -1446,6 +1591,31 @@ impl PbrRenderer {
                 let end = batch.first_instance + batch.instance_count;
                 scene_pass.draw_indexed(0..gpu_mesh.index_count, 0, batch.first_instance..end);
                 draw_calls += 1;
+            }
+
+            // 2a-ii. Double-sided opaque PBR batches (cull_mode: None)
+            if !double_sided_slots.is_empty() {
+                scene_pass.set_pipeline(&self.pbr_double_sided_pipeline);
+                scene_pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                for &slot in &double_sided_slots {
+                    let batch = &batches[slot];
+                    let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
+                        continue;
+                    };
+                    let Some(mat_bg) = self.material_bind_group_cache.get(&batch_keys[slot]) else {
+                        continue;
+                    };
+                    let mat_offset = (slot as u32) * (self.material_stride as u32);
+                    scene_pass.set_bind_group(1, mat_bg, &[mat_offset]);
+                    scene_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
+                    scene_pass.set_index_buffer(
+                        gpu_mesh.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    let end = batch.first_instance + batch.instance_count;
+                    scene_pass.draw_indexed(0..gpu_mesh.index_count, 0, batch.first_instance..end);
+                    draw_calls += 1;
+                }
             }
 
             // 2b. Back-to-front Transparent PBR batches (depth write OFF, alpha blending ON)
@@ -1555,10 +1725,10 @@ fn create_depth_texture(
 
 fn create_shadow_texture(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("OgreWM Directional Shadow Map"),
+        label: Some("OgreWM 3-Cascade CSM Shadow Atlas"),
         size: wgpu::Extent3d {
-            width: SHADOW_MAP_SIZE,
-            height: SHADOW_MAP_SIZE,
+            width: SHADOW_ATLAS_WIDTH,
+            height: SHADOW_ATLAS_HEIGHT,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,

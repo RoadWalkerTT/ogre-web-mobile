@@ -8,8 +8,9 @@ use crate::renderer::{
     SHADOW_WGSL_SOURCE,
 };
 use crate::uniforms::{
-    compute_directional_light_vp, CameraUniform, CompositorUniform, LightArrayUniform,
-    MaterialUniform, SkinUniform,
+    compute_csm_light_vps, CameraUniform, CompositorUniform, LightArrayUniform, MaterialUniform,
+    ShadowCascadeUniform, SkinUniform, SHADOW_ATLAS_HEIGHT, SHADOW_ATLAS_WIDTH,
+    SHADOW_CASCADE_COUNT, SHADOW_TILE_SIZE,
 };
 use ogre_assets::{MeshData, PbrMaterial, TextureData, Vertex};
 use ogre_core::{Camera, Mat4, SceneManager};
@@ -142,9 +143,9 @@ pub async fn render_offscreen_rgba_skinned(
     let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
     let shadow_tex = make_tex(
-        "OffscreenShadow",
-        1024,
-        1024,
+        "OffscreenShadowCsm",
+        SHADOW_ATLAS_WIDTH,
+        SHADOW_ATLAS_HEIGHT,
         shadow_format,
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
     );
@@ -190,10 +191,27 @@ pub async fn render_offscreen_rgba_skinned(
 
     let fallback_cam = Camera::new_perspective("OffscreenFallback", w as f32 / h as f32);
     let active_cam = scene.active_camera().unwrap_or(&fallback_cam);
-    let light_vp = compute_directional_light_vp(scene.lights().first());
-    let cam_u = CameraUniform::from_camera(active_cam, light_vp);
+    let (cascade_vps, cascade_splits) = compute_csm_light_vps(active_cam, scene.lights().first());
+    let cam_u = CameraUniform::from_camera(active_cam, cascade_vps, cascade_splits);
     let light_u = LightArrayUniform::from_scene(scene.lights(), scene.ambient_light(), &compositor);
     let post_u = CompositorUniform::from_config(&compositor, w, h, out_format.is_srgb());
+
+    let align = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(256));
+    let cascade_stride = align_up(size_of::<ShadowCascadeUniform>() as u64, align);
+    let cascade_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("CsmBuf"),
+        size: cascade_stride * (SHADOW_CASCADE_COUNT as u64),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut cascade_staging = vec![0u8; (cascade_stride as usize) * SHADOW_CASCADE_COUNT];
+    for (i, vp) in cascade_vps.iter().enumerate() {
+        let cu = ShadowCascadeUniform::from_matrix(*vp);
+        let b = bytemuck::bytes_of(&cu);
+        let off = i * (cascade_stride as usize);
+        cascade_staging[off..off + b.len()].copy_from_slice(b);
+    }
+    queue.write_buffer(&cascade_buf, 0, &cascade_staging);
 
     let cam_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("CamBuf"),
@@ -230,7 +248,6 @@ pub async fn render_offscreen_rgba_skinned(
     let batches = rq.batches();
     let instances = rq.instances();
 
-    let align = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(256));
     let mat_stride = align_up(size_of::<MaterialUniform>() as u64, align);
     let mat_cap = batches.len().max(1);
     let mat_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -271,8 +288,8 @@ pub async fn render_offscreen_rgba_skinned(
                 visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(size_of::<CameraUniform>() as u64),
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(size_of::<ShadowCascadeUniform>() as u64),
                 },
                 count: None,
             },
@@ -294,7 +311,11 @@ pub async fn render_offscreen_rgba_skinned(
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: cam_buf.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &cascade_buf,
+                    offset: 0,
+                    size: NonZeroU64::new(size_of::<ShadowCascadeUniform>() as u64),
+                }),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
@@ -789,17 +810,30 @@ pub async fn render_offscreen_rgba_skinned(
             occlusion_query_set: None,
         });
         sp.set_pipeline(&shadow_pipe);
-        sp.set_bind_group(0, &shadow_bg, &[]);
         sp.set_vertex_buffer(1, inst_buf.slice(..));
-        for batch in batches {
-            if let Some(gm) = gpu_meshes.get(&batch.mesh_id.0) {
-                sp.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
-                sp.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                sp.draw_indexed(
-                    0..gm.index_count,
-                    0,
-                    batch.first_instance..(batch.first_instance + batch.instance_count),
-                );
+        for cascade_idx in 0..SHADOW_CASCADE_COUNT {
+            let tile_x = (cascade_idx as u32) * SHADOW_TILE_SIZE;
+            sp.set_viewport(
+                tile_x as f32,
+                0.0,
+                SHADOW_TILE_SIZE as f32,
+                SHADOW_TILE_SIZE as f32,
+                0.0,
+                1.0,
+            );
+            sp.set_scissor_rect(tile_x, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
+            let dyn_off = (cascade_idx as u32) * (cascade_stride as u32);
+            sp.set_bind_group(0, &shadow_bg, &[dyn_off]);
+            for batch in batches {
+                if let Some(gm) = gpu_meshes.get(&batch.mesh_id.0) {
+                    sp.set_vertex_buffer(0, gm.vertex_buffer.slice(..));
+                    sp.set_index_buffer(gm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    sp.draw_indexed(
+                        0..gm.index_count,
+                        0,
+                        batch.first_instance..(batch.first_instance + batch.instance_count),
+                    );
+                }
             }
         }
     }
@@ -1099,6 +1133,79 @@ mod tests {
         assert!(
             diff_pixels > 40,
             "expected GPU skeletal bending to visibly deform the beam (changed pixels: {diff_pixels})"
+        );
+    }
+
+    #[test]
+    fn gpu_v04_csm_clearcoat_and_morph_regression() {
+        let mut sm = SceneManager::new("V04Regression");
+        sm.create_camera("Cam", 1.0);
+        if let Some(cam) = sm.active_camera_mut() {
+            cam.position = Vec3::new(0.0, 0.8, 3.6);
+            cam.target = Vec3::ZERO;
+        }
+        sm.create_light(Light::directional(
+            "Sun",
+            Vec3::new(-0.2, -0.5, -0.8),
+            Vec3::ONE,
+            2.6,
+        ));
+        let root = sm.root_scene_node();
+        let node = sm.create_scene_node(root, "MorphProp").unwrap();
+        let ent = sm.create_entity("Cube", MeshId(0), MaterialId(0));
+        sm.attach_entity_to_node(ent, node).unwrap();
+
+        let base_mesh = MeshData::morphed_cube("MorphCube");
+        let morphed_mesh = base_mesh.evaluate_morphed(&[1.0]);
+
+        let matte_mat = vec![PbrMaterial {
+            name: "Matte".to_string(),
+            base_color: [0.25, 0.25, 0.35, 1.0],
+            roughness: 0.85,
+            clearcoat: 0.0,
+            ..PbrMaterial::default()
+        }];
+        let clearcoat_mat = vec![PbrMaterial {
+            name: "CarPaint".to_string(),
+            base_color: [0.25, 0.25, 0.35, 1.0],
+            roughness: 0.85,
+            clearcoat: 1.0,
+            clearcoat_roughness: 0.08,
+            ..PbrMaterial::default()
+        }];
+
+        let cfg = RenderConfig {
+            width: 64,
+            height: 64,
+            clear_color: [0.02, 0.02, 0.04, 1.0],
+            ..RenderConfig::default()
+        };
+
+        let Ok(matte_frame) = pollster::block_on(render_offscreen_rgba(
+            &cfg,
+            &mut sm,
+            &[base_mesh],
+            &matte_mat,
+            &[],
+            CompositorConfig::default(),
+        )) else {
+            return;
+        };
+        let coat_frame = pollster::block_on(render_offscreen_rgba(
+            &cfg,
+            &mut sm,
+            &[morphed_mesh],
+            &clearcoat_mat,
+            &[],
+            CompositorConfig::default(),
+        ))
+        .unwrap();
+
+        assert!(
+            coat_frame.mean_luma() > matte_frame.mean_luma() + 1.0,
+            "expected clearcoat + morphed larger silhouette to increase luminance ({} vs {})",
+            coat_frame.mean_luma(),
+            matte_frame.mean_luma()
         );
     }
 }

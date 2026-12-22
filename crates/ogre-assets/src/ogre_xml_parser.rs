@@ -49,6 +49,7 @@ pub fn parse_ogre_mesh_xml(xml: &str) -> Result<Vec<MeshData>, AssetError> {
                 name: current_name.clone(),
                 vertices: std::mem::take(&mut vertices),
                 indices: std::mem::take(&mut indices),
+                morph_targets: Vec::new(),
             });
             in_submesh = false;
         } else if in_submesh && trimmed.starts_with("face ") {
