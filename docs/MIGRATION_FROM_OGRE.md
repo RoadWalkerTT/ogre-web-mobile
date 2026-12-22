@@ -25,14 +25,14 @@
 
 | 資產格式 | 解析器模組 | 支援程度與行為說明 |
 | :--- | :--- | :--- |
-| **glTF 2.0（`.glb` / 內嵌 `.gltf`）** | [gltf_loader.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/gltf_loader.rs) | 一等公民格式：完整節點階層、PBR 材質、`KHR_materials_clearcoat`、Morph Targets、多骨架蒙皮動畫，以及零 WASM 膨脹之內嵌貼圖原生解碼橋接（`loadGltfWithTextures`） |
-| **OGRE `.material`** | [ogre_material_parser.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/ogre_material_parser.rs) | 採用統一詞法器 [ogre_lexer.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/ogre_lexer.rs)，同時支援多行與單行 `{ ... }` 語法；轉譯 `diffuse`、`specular`、`emissive`、`clearcoat`、`cull_hardware none`、`scene_blend`、`alpha_rejection`、`depth_write` 與 `texture_unit` |
-| **OGRE `.mesh.xml` 與二進位 `.mesh`** | [ogre_xml_parser.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/ogre_xml_parser.rs) / [ogre_binary_mesh.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/ogre_binary_mesh.rs) | 支援經典 `MeshSerializer_v1.100` 區塊與 XML 子網格幾何、法線與 UV |
-| **OGRE DotScene（`.scene`）** | [ogre_xml_parser.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/ogre_xml_parser.rs) | 支援巢狀 `<node>` 位置 / 旋轉 / 縮放與 `<entity>` 材質名稱對映 |
-| **OGRE `.skeleton.xml` 與二進位 `.skeleton`** | [ogre_skeleton.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/ogre_skeleton.rs) | 支援骨骼階層重建、逆綁定矩陣計算與關鍵幀動畫載入 |
-| **OGRE `.particle`** | [ogre_particle.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/ogre_particle.rs) | 支援 `particle_system`、`quota`、`emitter` 與 `affector`（`LinearForce`）腳本，同時相容多行與單行語法 |
-| **OGRE `.compositor`** | [ogre_compositor.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/ogre_compositor.rs) | 支援 `shadows`、`tone_mapping`、`fxaa`、`exposure`、`bloom_intensity`、`ibl_intensity` 與 `environment` 宣告 |
-| **KTX2（`.ktx2`）與 Radiance HDR（`.hdr`）** | [texture.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/texture.rs) / [ibl.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-render/src/ibl.rs) | 支援 KTX2 Level-Index 與 BC7 / ETC2 / ASTC 硬體壓縮直傳；支援未壓縮與 RLE Radiance `.hdr` 動態預濾波環境貼圖 |
+| **glTF 2.0（`.glb` / 內嵌 `.gltf`）** | [gltf_loader.rs](../crates/ogre-assets/src/gltf_loader.rs) | 一等公民格式：完整節點階層、PBR 材質、`KHR_materials_clearcoat`、Morph Targets、多骨架蒙皮動畫，以及零 WASM 膨脹之內嵌貼圖原生解碼橋接（`loadGltfWithTextures`） |
+| **OGRE `.material`** | [ogre_material_parser.rs](../crates/ogre-assets/src/ogre_material_parser.rs) | 採用統一詞法器 [ogre_lexer.rs](../crates/ogre-assets/src/ogre_lexer.rs)，同時支援多行與單行 `{ ... }` 語法；轉譯 `diffuse`、`specular`、`emissive`、`clearcoat`、`cull_hardware none`、`scene_blend`、`alpha_rejection`、`depth_write` 與 `texture_unit` |
+| **OGRE `.mesh.xml` 與二進位 `.mesh`** | [ogre_xml_parser.rs](../crates/ogre-assets/src/ogre_xml_parser.rs) / [ogre_binary_mesh.rs](../crates/ogre-assets/src/ogre_binary_mesh.rs) | 支援經典 `MeshSerializer_v1.100` 區塊與 XML 子網格幾何、法線與 UV |
+| **OGRE DotScene（`.scene`）** | [ogre_xml_parser.rs](../crates/ogre-assets/src/ogre_xml_parser.rs) | 支援巢狀 `<node>` 位置 / 旋轉 / 縮放與 `<entity>` 材質名稱對映 |
+| **OGRE `.skeleton.xml` 與二進位 `.skeleton`** | [ogre_skeleton.rs](../crates/ogre-assets/src/ogre_skeleton.rs) | 支援骨骼階層重建、逆綁定矩陣計算與關鍵幀動畫載入 |
+| **OGRE `.particle`** | [ogre_particle.rs](../crates/ogre-assets/src/ogre_particle.rs) | 支援 `particle_system`、`quota`、`emitter` 與 `affector`（`LinearForce`）腳本，同時相容多行與單行語法 |
+| **OGRE `.compositor`** | [ogre_compositor.rs](../crates/ogre-assets/src/ogre_compositor.rs) | 支援 `shadows`、`tone_mapping`、`fxaa`、`exposure`、`bloom_intensity`、`ibl_intensity` 與 `environment` 宣告 |
+| **KTX2（`.ktx2`）與 Radiance HDR（`.hdr`）** | [texture.rs](../crates/ogre-assets/src/texture.rs) / [ibl.rs](../crates/ogre-render/src/ibl.rs) | 支援 KTX2 Level-Index 與 BC7 / ETC2 / ASTC 硬體壓縮直傳；支援未壓縮與 RLE Radiance `.hdr` 動態預濾波環境貼圖 |
 
 ---
 

@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+readme = "../../README.md"
+keywords = ["ogre", "3d", "scene-graph", "dod", "gamedev"]
+categories = ["game-engines", "rendering::engine"]
 description = "Data-oriented scene graph and math core with classic OGRE ergonomics"
 
 [features]

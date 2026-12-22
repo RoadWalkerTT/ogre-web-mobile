@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+readme = "../../README.md"
+keywords = ["ogre", "wgpu", "webgpu", "pbr", "rendering"]
+categories = ["game-engines", "rendering::engine"]
 description = "Unified wgpu PBR renderer targeting WebGPU, WebGL 2, Metal, and Vulkan"
 
 [features]
@@ -15,8 +18,8 @@ webgl = ["wgpu/webgl"]
 bytemuck.workspace = true
 glam.workspace = true
 log.workspace = true
-ogre-assets = { version = "0.9.0", path = "../ogre-assets" }
-ogre-core = { version = "0.9.0", path = "../ogre-core" }
+ogre-assets = { version = "1.0.0", path = "../ogre-assets" }
+ogre-core = { version = "1.0.0", path = "../ogre-core" }
 thiserror.workspace = true
 wgpu.workspace = true
 

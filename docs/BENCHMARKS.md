@@ -1,4 +1,4 @@
-# OgreWM 實測效能與產物體積基準報告（v0.8.0）
+# OgreWM 實測效能與產物體積基準報告（v1.0.0）
 
 本報告記錄於本機環境（macOS Apple Silicon `aarch64-apple-darwin`、Rust 1.100.1、`wasm-pack` 0.15.2、Vite 6.4.6、Android NDK 27.1）於 `--release` 模式實際量測之壓力基準與三端建置產物體積。
 
@@ -6,7 +6,7 @@
 
 ## 一、 v0.8.0 綜合壓力基準（Release）
 
-測試程式：[bench_v08_stress.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-render/examples/bench_v08_stress.rs)（`cargo run --release -p ogre-render --example bench_v08_stress`）
+測試程式：[bench_v08_stress.rs](../crates/ogre-render/examples/bench_v08_stress.rs)（`cargo run --release -p ogre-render --example bench_v08_stress`）
 
 | 壓力項目 | 測試規模與條件 | 實測耗時 | 關鍵吞吐 / 狀態 |
 | :--- | :--- | ---: | :--- |
@@ -16,7 +16,7 @@
 | **3D 射線拾取查詢** | 1,000 個場景實體 AABB Slab 相交（500 次查詢） | **16.31 us / 次** | 命中率 486 / 500，單次點擊拾取低於 0.02 ms |
 | **Metal 實機離屏全管線渲染** | `640 x 360`，3-CSM + 4 獨立骨架 + Clearcoat + Double-Sided + Morph + 讀回 | **224.56 ms**（冷啟動含裝置初始化） | 平均亮度 `121.26`，驗證多通道著色器與動態偏移無異常 |
 
-### 基準對照：純 DOD 節點縮放線性度（[bench_dod.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-render/examples/bench_dod.rs)）
+### 基準對照：純 DOD 節點縮放線性度（[bench_dod.rs](../crates/ogre-render/examples/bench_dod.rs)）
 
 | 節點與實體總數 | 材質種類 | 世界矩陣更新（ms） | 裁剪 + 批次合併（ms） | 單幀 CPU 總耗時（ms） | 可見實體 | 裁剪實體 | 最終 Draw Calls |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -26,13 +26,13 @@
 
 ---
 
-## 二、 跨平台建置產物體積與實機幀率（v0.8.0）
+## 二、 跨平台建置產物體積與實機幀率（v1.0.0）
 
 | 平台與產物 | 未壓縮大小 | gzip 壓縮大小 | 實機 / 模擬器實測備註 |
 | :--- | ---: | ---: | :--- |
-| Web 主套件（`wasm-webgpu/ogre_wasm_bg.wasm`） | 617.8 KB | **251.4 KB** | 純 WebGPU 薄層，遠低於 400 KB 預算門檻；Playwright WebGPU **60 FPS** |
-| Web 降級套件（`wasm-webgl/ogre_wasm_bg.wasm`） | 2,047.8 KB | 791.3 KB | 含 `wgpu-core` + `naga`，按需載入；Playwright WebGL 2 **60 FPS** |
-| Web Playground 應用 JS（`index.js`） | 24.8 KB | 8.1 KB | Vite 6.4.6 生產建置（183 ms），含即時 Inspector 與 OGRE 腳本編輯器 |
+| Web 主套件（`wasm-webgpu/ogre_wasm_bg.wasm`） | 619.2 KB | **252.0 KB** | 純 WebGPU 薄層，遠低於 400 KB 預算門檻；Playwright WebGPU **60 FPS** |
+| Web 降級套件（`wasm-webgl/ogre_wasm_bg.wasm`） | 2,049.7 KB | 791.7 KB | 含 `wgpu-core` + `naga`，按需載入；Playwright WebGL 2 **60 FPS** |
+| Web Playground 應用 JS（`index.js`） | 24.8 KB | 8.1 KB | Vite 6.4.6 生產建置（189 ms），含即時 Inspector 與 OGRE 腳本編輯器 |
 | iOS 原生套件（`OgreMobile.xcframework`） | 雙架構靜態函式庫 | N/A | `aarch64-apple-ios` + `aarch64-apple-ios-sim`，iOS 模擬器 Metal 即時渲染通過 |
 | Android 多 ABI 函式庫（`ogre-sdk-release.aar`） | 4.1 MB | N/A | 含 `arm64-v8a`（16 KB 分頁對齊）+ `armeabi-v7a`，Android Emulator Vulkan 即時渲染通過 |
 

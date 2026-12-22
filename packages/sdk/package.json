@@ -1,6 +1,6 @@
 {
   "name": "@ogre-wm/sdk",
-  "version": "0.9.0",
+  "version": "1.0.0",
   "description": "Cross-platform OGRE-style 3D rendering SDK powered by Rust wgpu WebAssembly (WebGPU & WebGL 2)",
   "license": "MIT",
   "keywords": [
@@ -15,8 +15,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/ogre-wm/ogre-web-mobile.git",
+    "url": "https://github.com/RoadWalkerTT/ogre-web-mobile.git",
     "directory": "packages/sdk"
+  },
+  "homepage": "https://github.com/RoadWalkerTT/ogre-web-mobile#readme",
+  "bugs": {
+    "url": "https://github.com/RoadWalkerTT/ogre-web-mobile/issues"
   },
   "type": "module",
   "files": [

@@ -72,7 +72,7 @@ struct OgreDemoApp: App {
                 .ignoresSafeArea()
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("OgreWM iOS Metal v0.9")
+                    Text("OgreWM iOS Metal v1.0")
                         .font(.headline)
                     Text("FPS: \(fps)  |  Draw Calls: \(drawCalls)")
                         .font(.system(.caption, design: .monospaced))

@@ -1,4 +1,4 @@
-# OgreWM API 參考手冊（v0.8.0）
+# OgreWM API 參考手冊（v1.0.0）
 
 本文件彙整 Web TypeScript SDK（`@ogre-wm/sdk`）、框架封裝 / Web Worker / WebXR 模組，以及行動端原生 FFI（iOS Swift / Android Kotlin）的公開介面。
 
@@ -46,11 +46,11 @@
 ## 二、 行動端原生介面（`ogre-mobile`）
 
 ### 1. iOS（Swift / SPM `OgreMobile`）
-透過根目錄 [Package.swift](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/Package.swift) 與 C 標頭 [OgreMobile.h](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/apps/mobile-shell/ios/OgreMobile.h) 提供 `OgreMetalView` 與 `OgreMobileEngine`（Metal 後端）：
+透過根目錄 [Package.swift](../Package.swift) 與 C 標頭 [OgreMobile.h](../apps/mobile-shell/ios/OgreMobile.h) 提供 `OgreMetalView` 與 `OgreMobileEngine`（Metal 後端）：
 * 生命週期與視口：`attach(view:width:height:)`、`pause()`、`resume()`、`detachSurface()`、`resize(logicalWidth:logicalHeight:dpr:)`。
 * 相機與互動：`orbitCamera(deltaYaw:deltaPitch:zoomDelta:)`、`pickScreenPoint(normX:normY:)`、`onFrameStats`、`onEntityPicked`。
 * 資產與渲染：`loadGltf(data:)`、`pendingImageCount()`、`replaceTextureRgba(...)`、`loadOgreMaterial(script:)`、`loadOgreCompositor(script:)`、`loadOgreParticle(script:x:y:z:materialId:)`、`loadHdrEnvironment(data:)`、`loadKtx2Texture(data:)`、`setEnvironmentPreset(_:)`、`playAnimation(clipIndex:blendDurationSec:)`、`setDebugDraw(wireframeAabb:lightGizmos:)`、`gcGpuResources()`。
 
 ### 2. Android（Kotlin / JNI `:ogre-sdk` 多 ABI `.aar`）
-透過 `org.ogrewm.mobile.OgreSurfaceView`（[OgreSurfaceView.kt](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt)）經由 [android_jni.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-mobile/src/android_jni.rs) 綁定 `ANativeWindow*` 與單一後端順序探測（Vulkan 優先、OpenGL ES 3.0 降級）：
+透過 `org.ogrewm.mobile.OgreSurfaceView`（[OgreSurfaceView.kt](../apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt)）經由 [android_jni.rs](../crates/ogre-mobile/src/android_jni.rs) 綁定 `ANativeWindow*` 與單一後端順序探測（Vulkan 優先、OpenGL ES 3.0 降級）：
 * 完整對齊上述生命週期（`onActivityPause` / `onActivityResume` / `releaseEngine`）、觸控與拾取（`onEntityPicked` / `pickScreenPoint`）、環境與動畫（`setEnvironmentPreset` / `playAnimation`）、glTF 與貼圖替換（`loadGltf` / `pendingImageCount` / `replaceTextureRgba` / `loadHdrEnvironment` / `loadKtx2Texture`）、OGRE 腳本（`loadOgreMaterial` / `loadOgreCompositor` / `loadOgreParticle`），以及 `setDebugDraw` 與 `gcGpuResources`。

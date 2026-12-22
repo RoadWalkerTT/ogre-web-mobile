@@ -1,0 +1,36 @@
+name: Bug Report
+description: Report a rendering, asset parsing, or cross-platform bug in OgreWM
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform & Backend
+      options:
+        - Web (WebGPU)
+        - Web (WebGL 2)
+        - iOS (Metal)
+        - Android (Vulkan)
+        - Android (OpenGL ES 3.0)
+        - Native Rust Core
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: OgreWM Version
+      placeholder: "v1.0.0"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Minimal code, asset format, or command to reproduce the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Console / GPU Validation / Crash Logs
+      render: text
