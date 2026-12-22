@@ -1,7 +1,10 @@
 package org.ogrewm.mobile
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.view.GestureDetector
+import java.nio.ByteBuffer
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
@@ -111,6 +114,49 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         return if (enginePtr != 0L) nativeLoadGltf(enginePtr, bytes) else -1
     }
 
+    /**
+     * Loads a `.glb` asset and automatically decodes all embedded PNG/JPEG/WebP textures via
+     * Android `BitmapFactory`, uploading RGBA8 pixels with each texture's exact sRGB/linear format.
+     */
+    fun loadGltfWithTextures(bytes: ByteArray): Int {
+        if (enginePtr == 0L) return -1
+        val meshCount = nativeLoadGltf(enginePtr, bytes)
+        if (meshCount < 0) return meshCount
+        val pending = nativePendingImageCount(enginePtr)
+        if (pending > 0) {
+            try {
+                for (i in 0 until pending) {
+                    val texId = nativePendingImageTexId(enginePtr, i)
+                    val srgb = nativePendingImageIsSrgb(enginePtr, i) != 0
+                    val encoded = nativePendingImageBytes(enginePtr, i)
+                    if (texId < 0 || encoded.isEmpty()) continue
+                    val decoded = BitmapFactory.decodeByteArray(encoded, 0, encoded.size) ?: continue
+                    val rgbaBitmap = if (decoded.config == Bitmap.Config.ARGB_8888) {
+                        decoded
+                    } else {
+                        decoded.copy(Bitmap.Config.ARGB_8888, false).also { decoded.recycle() }
+                    }
+                    try {
+                        val buf = ByteBuffer.allocate(rgbaBitmap.byteCount)
+                        rgbaBitmap.copyPixelsToBuffer(buf)
+                        replaceTextureRgba(
+                            texId,
+                            rgbaBitmap.width,
+                            rgbaBitmap.height,
+                            buf.array(),
+                            srgb
+                        )
+                    } finally {
+                        rgbaBitmap.recycle()
+                    }
+                }
+            } finally {
+                nativeClearPendingImages(enginePtr)
+            }
+        }
+        return meshCount
+    }
+
     fun loadHdrEnvironment(bytes: ByteArray): Int {
         return if (enginePtr != 0L) nativeLoadHdrEnvironment(enginePtr, bytes) else -1
     }
@@ -211,6 +257,10 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private external fun nativeLoadKtx2Texture(enginePtr: Long, data: ByteArray): Int
     private external fun nativeLoadOgreMaterial(enginePtr: Long, script: String): Int
     private external fun nativePendingImageCount(enginePtr: Long): Int
+    private external fun nativePendingImageTexId(enginePtr: Long, index: Int): Int
+    private external fun nativePendingImageIsSrgb(enginePtr: Long, index: Int): Int
+    private external fun nativePendingImageBytes(enginePtr: Long, index: Int): ByteArray
+    private external fun nativeClearPendingImages(enginePtr: Long)
     private external fun nativeReplaceTextureRgba(
         enginePtr: Long,
         textureId: Int,

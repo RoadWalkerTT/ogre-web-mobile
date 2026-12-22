@@ -30,7 +30,7 @@ pub struct MobileEngineHandle {
     meshes: Vec<MeshData>,
     materials: Vec<PbrMaterial>,
     textures: Vec<TextureData>,
-    pending_embedded_images: Vec<(u32, String, Vec<u8>)>,
+    pending_embedded_images: Vec<(u32, String, bool, Vec<u8>)>,
     queue: RenderQueue,
     renderer: Option<PbrRenderer>,
     lifecycle: SurfaceLifecycleState,
@@ -695,7 +695,7 @@ pub unsafe extern "C" fn ogre_mobile_load_gltf(
             let tex_base = handle.textures.len() as u32;
             let count = asset.meshes.len() as i32;
 
-            // Reserve 1x1 white placeholder texture slots for embedded glTF images so platform
+            // Reserve 1x1 placeholder texture slots for embedded glTF images so platform
             // decoders (UIImage / BitmapFactory) can hydrate them via `ogre_mobile_replace_texture_rgba`.
             for (img_idx, img) in asset.images.into_iter().enumerate() {
                 let tex_id = tex_base + img_idx as u32;
@@ -703,12 +703,16 @@ pub unsafe extern "C" fn ogre_mobile_load_gltf(
                     name: img.name,
                     width: 1,
                     height: 1,
-                    format: TextureFormat::Rgba8UnormSrgb,
+                    format: if img.srgb {
+                        TextureFormat::Rgba8UnormSrgb
+                    } else {
+                        TextureFormat::Rgba8Unorm
+                    },
                     bytes: vec![255, 255, 255, 255],
                 });
                 handle
                     .pending_embedded_images
-                    .push((tex_id, img.mime_type, img.bytes));
+                    .push((tex_id, img.mime_type, img.srgb, img.bytes));
             }
 
             if tex_base > 0 {
@@ -958,6 +962,113 @@ pub unsafe extern "C" fn ogre_mobile_pending_image_count(engine: *const MobileEn
     // SAFETY: Validated non-null pointer owned by caller.
     let handle = unsafe { &*engine };
     handle.pending_embedded_images.len() as u32
+}
+
+/// Returns the reserved GPU texture ID for pending embedded image `index` (`-1` if out of range).
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_pending_image_tex_id(
+    engine: *const MobileEngineHandle,
+    index: u32,
+) -> i32 {
+    if engine.is_null() {
+        return -1;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &*engine };
+    handle
+        .pending_embedded_images
+        .get(index as usize)
+        .map(|(tex_id, _, _, _)| *tex_id as i32)
+        .unwrap_or(-1)
+}
+
+/// Returns whether pending embedded image `index` should be uploaded as sRGB (`true`) or linear (`false`).
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_pending_image_is_srgb(
+    engine: *const MobileEngineHandle,
+    index: u32,
+) -> bool {
+    if engine.is_null() {
+        return true;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &*engine };
+    handle
+        .pending_embedded_images
+        .get(index as usize)
+        .map(|(_, _, srgb, _)| *srgb)
+        .unwrap_or(true)
+}
+
+/// Returns the encoded byte length of pending embedded image `index` (`0` if out of range).
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_pending_image_len(
+    engine: *const MobileEngineHandle,
+    index: u32,
+) -> usize {
+    if engine.is_null() {
+        return 0;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &*engine };
+    handle
+        .pending_embedded_images
+        .get(index as usize)
+        .map(|(_, _, _, bytes)| bytes.len())
+        .unwrap_or(0)
+}
+
+/// Copies the encoded bytes of pending embedded image `index` into caller-provided `out_buf`.
+/// Returns number of bytes copied (`0` on error or insufficient capacity).
+///
+/// # Safety
+/// - `engine` must be valid, and `out_buf` must be writable for `out_cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_copy_pending_image_bytes(
+    engine: *const MobileEngineHandle,
+    index: u32,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> usize {
+    if engine.is_null() || out_buf.is_null() || out_cap == 0 {
+        return 0;
+    }
+    // SAFETY: Validated pointers per FFI contract.
+    let handle = unsafe { &*engine };
+    let Some((_, _, _, bytes)) = handle.pending_embedded_images.get(index as usize) else {
+        return 0;
+    };
+    if out_cap < bytes.len() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `out_buf` has at least `bytes.len()` writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+    }
+    bytes.len()
+}
+
+/// Clears the pending embedded glTF image queue after native hydration.
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_clear_pending_images(engine: *mut MobileEngineHandle) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    handle.pending_embedded_images.clear();
 }
 
 /// Replaces a reserved texture slot with native-decoded RGBA8 pixels and uploads it to the GPU.
@@ -1274,6 +1385,94 @@ mod tests {
             );
             assert!(ogre_mobile_render_frame(engine) >= 2);
             assert_eq!(ogre_mobile_gc_gpu_resources(engine), 0);
+            ogre_mobile_destroy(engine);
+        }
+    }
+
+    #[test]
+    fn v09_mobile_gltf_pending_image_decode_bridge() {
+        let positions: [f32; 9] = [0.0, 0.5, 0.0, -0.5, -0.5, 0.0, 0.5, -0.5, 0.0];
+        let payload_albedo: [u8; 4] = [1, 2, 3, 4];
+        let payload_normal: [u8; 4] = [5, 6, 7, 8];
+        let mut bin = Vec::new();
+        for p in positions {
+            bin.extend_from_slice(&p.to_le_bytes());
+        }
+        bin.extend_from_slice(&payload_albedo);
+        bin.extend_from_slice(&payload_normal);
+        let json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "scene": 0, "scenes": [{{"nodes": [0]}}],
+                "nodes": [{{"name": "TexturedTri", "mesh": 0}}],
+                "images": [
+                    {{"mimeType": "image/png", "bufferView": 1}},
+                    {{"mimeType": "image/png", "bufferView": 2}}
+                ],
+                "textures": [{{"source": 0}}, {{"source": 1}}],
+                "materials": [{{
+                    "pbrMetallicRoughness": {{"baseColorTexture": {{"index": 0}}}},
+                    "normalTexture": {{"index": 1}}
+                }}],
+                "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "material": 0}}]}}],
+                "buffers": [{{"byteLength": {}}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+                    {{"buffer": 0, "byteOffset": 36, "byteLength": 4}},
+                    {{"buffer": 0, "byteOffset": 40, "byteLength": 4}}
+                ],
+                "accessors": [{{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.5, -0.5, 0.0], "max": [0.5, 0.5, 0.0]}}]
+            }}"#,
+            bin.len()
+        );
+        let mut jp = json.into_bytes();
+        while jp.len() % 4 != 0 {
+            jp.push(b' ');
+        }
+        let total = 12 + 8 + jp.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(jp.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&jp);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let engine = ogre_mobile_create(640, 480);
+        // SAFETY: Test owns `engine` and buffers exclusively.
+        unsafe {
+            assert_eq!(ogre_mobile_load_gltf(engine, glb.as_ptr(), glb.len()), 1);
+            assert_eq!(ogre_mobile_pending_image_count(engine), 2);
+            let tex0 = ogre_mobile_pending_image_tex_id(engine, 0);
+            let tex1 = ogre_mobile_pending_image_tex_id(engine, 1);
+            assert!(tex0 >= 2 && tex1 == tex0 + 1);
+            assert!(ogre_mobile_pending_image_is_srgb(engine, 0));
+            assert!(!ogre_mobile_pending_image_is_srgb(engine, 1));
+            assert_eq!(ogre_mobile_pending_image_len(engine, 0), 4);
+            let mut out = [0u8; 4];
+            assert_eq!(
+                ogre_mobile_copy_pending_image_bytes(engine, 0, out.as_mut_ptr(), 4),
+                4
+            );
+            assert_eq!(out, payload_albedo);
+            let rgba = [255u8, 0, 0, 255];
+            assert_eq!(
+                ogre_mobile_replace_texture_rgba(
+                    engine,
+                    tex0 as u32,
+                    1,
+                    1,
+                    rgba.as_ptr(),
+                    rgba.len(),
+                    true
+                ),
+                0
+            );
+            ogre_mobile_clear_pending_images(engine);
+            assert_eq!(ogre_mobile_pending_image_count(engine), 0);
             ogre_mobile_destroy(engine);
         }
     }

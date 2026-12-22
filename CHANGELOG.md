@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.9.0 (2026-12-23)
+
+### glTF 紋理色彩空間正確性與行動端解碼閉環
+* 修正 [gltf_loader.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-assets/src/gltf_loader.rs)：改以 `texture().source().index()` 精確對映 `images[]` 索引，並依材質槽位區分色彩空間（Albedo / Emissive 為 sRGB，Normal / Metallic-Roughness / Occlusion 為 Linear），同步修正 Web [scene-manager.ts](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/packages/sdk/src/scene-manager.ts) `loadGltfWithTextures` 傳入正確 `srgb` 旗標。
+* 補齊 `crates/ogre-mobile`（C-ABI 與 Android JNI）讀取待解碼影像中繼資料與位元組介面，並於 Swift（[OgreMetalView.swift](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/apps/mobile-shell/ios/OgreMetalView.swift) `CGContext`）與 Kotlin（[OgreSurfaceView.kt](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt) `BitmapFactory`）實作 `loadGltfWithTextures`。
+
+### 複合 `.glb` 與 OffscreenCanvas Worker 自動化測試
+* 新增含真實內嵌 PNG Albedo（sRGB）+ Normal（Linear）+ `KHR_materials_clearcoat` 之 `.glb` 單元測試與瀏覽器上傳端對端驗證（[verify-web-e2e.py](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/scripts/verify-web-e2e.py)）。
+* 新增 [engine.test.ts](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/packages/sdk/src/engine.test.ts) `attachOgreWorkerHost` 完整生命週期單元測試與瀏覽器 `OffscreenCanvas` API 驗證。
+
+### CI / Release 工作流與三端發佈封裝硬化
+* 修正 [ci.yml](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/.github/workflows/ci.yml) 與 [release.yml](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/.github/workflows/release.yml)：補齊 Ubuntu `mesa-vulkan-drivers`（Lavapipe）、`cargo doc --workspace --no-deps`、macOS Metal GPU 測試、`armv7-linux-androideabi` 雙 ABI 與 Gradle `:ogre-sdk:assembleRelease` `.aar` 打包，以及 `crates.io` 發佈順序等待。
+* 為 workspace 內部 crate 相依加上同步版號並由 [sync-version.sh](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/scripts/sync-version.sh) 自動維護；補齊 `@ogre-wm/sdk` 套件中繼資料與 `LICENSE`，並排除 tarball 內 `dist/**/*.test.*` 測試檔案。
+
 ## v0.8.0 (2026-12-23)
 
 ### 綜合壓力基準實測

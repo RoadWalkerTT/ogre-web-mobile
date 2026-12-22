@@ -94,6 +94,16 @@ uint64_t ogre_mobile_pick_screen_point(
     float norm_y
 );
 uint32_t ogre_mobile_pending_image_count(const MobileEngineHandle* engine);
+int32_t ogre_mobile_pending_image_tex_id(const MobileEngineHandle* engine, uint32_t index);
+bool ogre_mobile_pending_image_is_srgb(const MobileEngineHandle* engine, uint32_t index);
+size_t ogre_mobile_pending_image_len(const MobileEngineHandle* engine, uint32_t index);
+size_t ogre_mobile_copy_pending_image_bytes(
+    const MobileEngineHandle* engine,
+    uint32_t index,
+    uint8_t* out_buf,
+    size_t out_cap
+);
+void ogre_mobile_clear_pending_images(MobileEngineHandle* engine);
 int32_t ogre_mobile_replace_texture_rgba(
     MobileEngineHandle* engine,
     uint32_t texture_id,

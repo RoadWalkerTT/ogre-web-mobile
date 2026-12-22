@@ -20,6 +20,7 @@
 | **v0.6.0** | 多骨架動態偏移 GPU 蒙皮、glTF 內嵌紋理自動解碼橋接 + `KHR_materials_clearcoat`、`cast_shadows` 過濾與 CSM 級聯平滑混合 | 已完成（v0.6.0 本機提交） |
 | **v0.7.0** | OGRE 統一語法詞法器、行動端 v0.5/v0.6 API 全對齊與除錯 HUD、`OffscreenCanvas` Worker 實機引擎與版本同步腳本 | 已完成（v0.7.0 本機提交） |
 | **v0.8.0** | 綜合壓力基準測試、完整文件同步、`MIGRATION_FROM_OGRE.md` 與三端實機最終稽核 | 已完成（v0.8.0 本機提交） |
+| **v0.9.0** | Release Candidate 硬化：glTF sRGB / Linear 修正、行動端貼圖解碼閉環、複合 `.glb` 與 Worker E2E、CI / Release 與套件封裝修復 | 已完成（v0.9.0 本機提交） |
 | **v1.0.0** | SemVer API 凍結、大型複雜 glTF 場景壓力基準、GitHub 公開倉庫首推、CI / Pages / Release 上線與三端套件庫上架 | 規劃中（唯一對外推送節點） |
 
 > 專案策略約束：所有 `v0.1.0` 至 `v0.9.x` 開發與三端驗證均在本機 Git 倉庫完成並以本機 Tag 封版，待 `v1.0.0` 全部驗收通過後再統一推送至 GitHub 與公開發佈。
@@ -87,6 +88,11 @@
 1. 新增 [bench_v08_stress.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-render/examples/bench_v08_stress.rs) 完成 50,000 節點 LOD、16 骨架、10,000 粒子、1,000 實體射線拾取與 Metal 離屏全管線實測。
 2. 新增 [MIGRATION_FROM_OGRE.md](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/docs/MIGRATION_FROM_OGRE.md) 並全面同步 `README.md`、`docs/API.md`、`docs/ARCHITECTURE.md`、`docs/BENCHMARKS.md` 與 `CHANGELOG.md`。
 3. 通過 Rust、雙 WASM、TypeScript、`npm pack`、WebGPU / WebGL 2 E2E、iOS Simulator Metal 與 Android Emulator Vulkan 三端實機稽核。
+
+### v0.9.0：Release Candidate 硬化與 CI / 封裝就緒（已完成）
+1. 修正 glTF 內嵌紋理索引與 sRGB / Linear 色彩空間分類，並補齊 iOS CoreGraphics 與 Android BitmapFactory `loadGltfWithTextures` 解碼閉環。
+2. 補齊含真實內嵌 PNG 與 Clearcoat 之複合 `.glb` 瀏覽器 E2E 上傳測試，以及 `attachOgreWorkerHost` 生命週期單元測試。
+3. 修復 CI / Release 工作流（Lavapipe、雙 ABI Android `.aar`、crate 內部版本相依、`cargo doc` 零警告與乾淨 `npm pack` tarball）。
 
 ### v1.0.0：API 凍結、真機壓力基準與 GitHub 首次公開推送
 1. 凍結 SemVer 公開 API（Rust crates、`@ogre-wm/sdk`、C-ABI / Swift / Kotlin）。

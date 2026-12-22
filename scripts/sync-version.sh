@@ -42,6 +42,17 @@ if count != 1:
     raise SystemExit("Failed to update [workspace.package] version in Cargo.toml")
 cargo_path.write_text(cargo_updated, encoding="utf-8")
 
+# 1b. Workspace internal crate path+version dependencies
+for rel in ("crates/ogre-render/Cargo.toml", "crates/ogre-wasm/Cargo.toml", "crates/ogre-mobile/Cargo.toml"):
+    p = root / rel
+    text = p.read_text(encoding="utf-8")
+    text = re.sub(
+        r'(ogre-(?:core|assets|render) = \{ version = ")([^"]+)(", path = "\.\./ogre-(?:core|assets|render)" \})',
+        rf'\g<1>{version}\g<3>',
+        text,
+    )
+    p.write_text(text, encoding="utf-8")
+
 # 2. package.json files
 for rel in ("package.json", "packages/sdk/package.json", "apps/web-demo/package.json"):
     p = root / rel
