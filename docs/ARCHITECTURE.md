@@ -1,91 +1,87 @@
-# OgreWM 系統架構設計書
+# OgreWM 系統架構設計書（v0.8.0）
 
-## 一、 設計目標與非目標
+## 一、 設計目標與邊界
 
 ### 1. 核心目標
-1. **單一核心覆蓋 Web 與 Mobile**：以 Rust 搭配 `wgpu` 實作唯一渲染與場景引擎核心，消除雙套程式碼維護成本。
-2. **熟悉且低門檻的 OGRE 開發模型**：在 TypeScript 層提供經典 OGRE 物件導向 API（`OgreRoot`、`SceneManager`、`SceneNode`、`Entity`、`Camera`、`Light`）。
-3. **現代 DOD 與 PBR 內部管線**：內部借鏡 Ogre-Next 設計，將轉換矩陣與渲染實例儲存於連續記憶體（SoA），減少 CPU 快取失誤與跨 WASM 邊界呼叫次數。
-4. **資產平滑遷移**：優先支援 glTF 2.0，並提供 OGRE `.material` 腳本解析轉譯器，降低既有 OGRE 資產遷移成本。
+1. **單一核心覆蓋 Web 與 Mobile**：以 Rust 搭配 `wgpu` 實作唯一渲染與場景引擎核心，統一輸出 WebGPU、WebGL 2、iOS Metal 與 Android Vulkan / GLES 3.0。
+2. **熟悉且低門檻的 OGRE 開發模型**：在 TypeScript / Swift / Kotlin 層維持經典 OGRE 概念（`OgreRoot`、`SceneManager`、`SceneNode`、`Entity`、`Camera`、`Light`）。
+3. **現代 DOD 與 PBR 內部管線**：內部借鏡 Ogre-Next，將轉換矩陣、視錐裁剪、距離 LOD、GPU Instancing 與粒子模擬置於 SoA 連續記憶體，消除 GC 停頓與跨邊界往返開銷。
+4. **資產平滑遷移**：以 glTF 2.0 與 KTX2 為一等公民，同時透過統一大括號詞法器相容經典 OGRE `.material`、`.mesh`、`.scene`、`.skeleton`、`.particle` 與 `.compositor`。
 
-### 2. 非目標（第一階段明確排除）
+### 2. 明確排除項目
 1. 不支援固定功能管線（Fixed-Function Pipeline）與 Direct3D 9 / OpenGL ES 2.0。
-2. 不內建物理引擎、音訊引擎與 UI 系統（維持 OGRE「專注渲染引擎」的邊界定位）。
-3. 不追求 100% 二進位 ABI 相容於 C++ `OGRECave/ogre`。
+2. 維持引擎輕量化邊界：不內建重量級物理引擎（僅提供解耦 `PhysicsWorld` Trait 與零依賴內建 `SimplePhysicsWorld`）與 UI 框架。
+3. 不追求二進位 C++ ABI 相容於 `OGRECave/ogre`。
 
 ---
 
 ## 二、 分層架構圖
 
 ```text
-+-------------------------------------------------------------------+
-|                      應用程式與開發者介面層                         |
-|  Web: @ogre-wm/sdk (TypeScript OOP API)                           |
-|  iOS: Swift OgreMetalView   |   Android: Kotlin OgreSurfaceView   |
-+-----------------------------+-------------------------------------+
-                              |
-            wasm-bindgen (JS) | C-ABI / UniFFI (Native)
-                              v
-+-------------------------------------------------------------------+
-|                        平台橋接層                                  |
-|         crates/ogre-wasm       |        crates/ogre-mobile        |
-+--------------------------------+----------------------------------+
-                                 |
-                                 v
-+-------------------------------------------------------------------+
-|                        Rust 引擎核心層                             |
-|                                                                   |
-|  +------------------+  +------------------+  +-----------------+  |
-|  |   crates/        |  |   crates/        |  |   crates/       |  |
-|  |   ogre-core      |  |   ogre-assets    |  |   ogre-render   |  |
-|  |                  |  |                  |  |                 |  |
-|  | - GenerationId   |  | - glTF 2.0 Loader|  | - wgpu Backend  |  |
-|  | - Transform SoA  |  | - .material AST  |  | - RenderQueue   |  |
-|  | - SceneManager   |  | - PBR Material   |  | - WGSL PBR      |  |
-|  | - Camera/Light   |  | - MeshData       |  | - WebGL2 Fallback| |
-|  +------------------+  +------------------+  +-----------------+  |
-+-------------------------------------------------------------------+
-                                 |
-                                 v
-+-------------------------------------------------------------------+
-|                       底層圖形 API（由 wgpu 轉譯）                  |
-|   WebGPU (Web) | WebGL 2 (Web 降級) | Metal (iOS) | Vulkan (Android)|
-+-------------------------------------------------------------------+
++-------------------------------------------------------------------------+
+|                        應用程式與開發者介面層                             |
+|  Web: @ogre-wm/sdk (TS OOP / React & Vue / Worker Client+Host / WebXR)  |
+|  iOS: Swift OgreMetalView (SPM)  |  Android: Kotlin OgreSurfaceView AAR |
++----------------------------------+--------------------------------------+
+                                   |
+        wasm-bindgen (Canvas /     |  C-ABI (iOS) / JNI ANativeWindow
+        OffscreenCanvas Worker)    |  (Android arm64-v8a 16KB + armeabi-v7a)
+                                   v
++-------------------------------------------------------------------------+
+|                            平台橋接層                                    |
+|            crates/ogre-wasm       |       crates/ogre-mobile            |
++-----------------------------------+-------------------------------------+
+                                    |
+                                    v
++-------------------------------------------------------------------------+
+|                           Rust 引擎核心層                                |
+|                                                                         |
+|  +--------------------+  +--------------------+  +-------------------+  |
+|  | crates/ogre-core   |  | crates/ogre-assets |  | crates/ogre-render|  |
+|  |                    |  |                    |  |                   |  |
+|  | - 64-bit Handle    |  | - glTF 2.0 + Clear |  | - 3-Cascade CSM   |  |
+|  | - Transform SoA    |  | - KTX2 Level-Index |  | - Multi-Skin Pool |  |
+|  | - Frustum + LOD    |  | - Unified Lexer    |  | - Split-Sum IBL   |  |
+|  | - 3D Raycast Pick  |  | - OGRE .material/  |  | - Clearcoat/Morph |  |
+|  | - PhysicsWorld     |  |   .mesh/.skeleton/ |  | - Debug LineList  |  |
+|  |   Trait & Solver   |  |   .particle/.comp  |  | - ACES/Bloom/FXAA |  |
+|  +--------------------+  +--------------------+  +-------------------+  |
++-------------------------------------------------------------------------+
+                                    |
+                                    v
++-------------------------------------------------------------------------+
+|                      底層圖形 API（由 wgpu 轉譯）                         |
+|  WebGPU (Web) | WebGL 2 (Web 降級) | Metal (iOS) | Vulkan/GLES (Android)|
++-------------------------------------------------------------------------+
 ```
 
 ---
 
-## 三、 核心模組職責與資料流
+## 三、 核心模組與渲染管線設計
 
-### 1. `ogre-core`：世代索引與 SoA 場景圖
-1. **Handle 設計**：所有 `SceneNode`、`Entity`、`Camera`、`Light` 對外皆以輕量 64-bit `Handle`（32-bit `index` + 32-bit `generation`）識別，避免跨 WASM / FFI 邊界傳遞原始指標，同時杜絕懸垂參照（Use-After-Free）。
-2. **SoA 轉換儲存（`TransformStorage`）**：
-   * 平行陣列儲存 `local_positions`、`local_rotations`、`local_scales`、`world_matrices`、`parents`、`dirty_flags`。
-   * 每幀呼叫 `SceneManager::update_scene_graph()` 時，依拓樸順序批次計算髒節點（Dirty Node）的世界矩陣，與 Ogre-Next DOD 思路一致。
-3. **經典 OGRE 語意對映**：
-   * `SceneManager::root_scene_node()` 永遠對應索引 `0` 之根節點。
-   * 支援父子節點掛載（`create_child_scene_node`）、相對位移（`translate`）、旋轉（`rotate`）、縮放（`scale`）與物件附加（`attach_entity`）。
+### 1. `ogre-core`：世代索引、SoA 場景圖、LOD 與射線拾取
+1. **64-bit 世代 Handle**：所有 `SceneNode`、`Entity`、`Camera`、`Light` 以 32-bit `index` + 32-bit `generation` 識別，徹底杜絕跨語言邊界之 Use-After-Free。
+2. **SoA 轉換儲存與批次裁剪**：每幀依拓樸順序批次計算髒節點世界矩陣，再以 Gribb-Hartmann 六平面視錐裁剪與相機距離 LOD（`LodLevel`）抽出可視實例。
+3. **3D 射線拾取與解耦物理**：提供 `Camera::screen_point_to_ray` 與 AABB Slab 相交測試；`PhysicsWorld` Trait 允許外部替換任意物理引擎並透過 `sync_to_scene` 寫回節點轉換。
 
-### 2. `ogre-assets`：統一資產中立表示（IR）
-1. 所有外部資產載入後均正規化為統一的 `MeshData`（標準化交錯頂點：位置、法線、UV、切線）與 `PbrMaterial`（對齊 glTF 2.0 Metallic-Roughness 與 Ogre-Next `HlmsPbs` 語意）。
-2. **glTF 2.0 載入器**：解析 `.glb` / `.gltf` 緩衝與材質參數。
-3. **OGRE `.material` 解析轉譯器**：將經典 OGRE `material -> technique -> pass` 中的 `diffuse`、`specular`、`emissive`、`ambient` 參數轉換為近似 PBR `base_color`、`roughness` 與 `emissive_factor`。
+### 2. `ogre-assets`：統一資產中立表示與 OGRE 詞法器
+1. **零軟體影像解碼器設計**：`gltf_loader.rs` 提取 `KHR_materials_clearcoat`、Morph Targets、多骨架與內嵌影像原始位元組，將 PNG / JPEG / WebP 解碼委派至平台原生介面（Web `createImageBitmap`、iOS `UIImage`、Android `BitmapFactory`），避免 WASM 體積膨脹。
+2. **統一大括號詞法器（`ogre_lexer.rs`）**：以單一串流詞法器驅動 `.material`、`.particle` 與 `.compositor` 解析器，同時支援傳統多行與單行 `{ ... }` 語法。
 
-### 3. `ogre-render`：零邏輯耦合渲染管線
-1. **資料提取階段（Extract）**：每幀從 `SceneManager` 的連續記憶體緩衝提取可視 `DrawItem` 清單（包含 `world_matrix`、`mesh_handle`、`material_handle`），並依材質與距離排序。
-2. **後端降級矩陣**：
-   * Web 環境：優先初始化 `wgpu::Backends::BROWSER_WEBGPU`；若瀏覽器不支援 WebGPU，自動降級至 `wgpu::Backends::GL`（WebGL 2）並套用 `wgpu::Limits::downlevel_webgl2_defaults()`。
-   * iOS 環境：強制鎖定 `wgpu::Backends::METAL`。
-   * Android 環境：優先 `wgpu::Backends::VULKAN`，舊裝置降級至 `wgpu::Backends::GL`（OpenGL ES 3.0）。
-
-### 4. `@ogre-wm/sdk`（TypeScript 層）
-1. 封裝 `wasm-bindgen` 產生的扁平 Handle 呼叫，還原為 Web 開發者熟悉的經典 OGRE 物件介面（`root.createSceneManager()`、`node.createChildSceneNode()`、`node.setPosition(x, y, z)`）。
-2. 提供 Mock / Software Fallback 模式或完整型別契約，方便在尚未編譯 WASM 前進行單元測試與介面驗證。
+### 3. `ogre-render`：多通道 PBR 與後處理管線
+1. **Pass 1：3 級聯 CSM 陰影圖集（`1536 x 512` `Depth32Float`）**：於單一 `RenderPass` 內透過動態偏移 `ShadowCascadeUniform` 與 `set_viewport` 繪製 3 個級聯，略過 `cast_shadows == false` 批次，並於片元著色器執行 3x3 PCF 與 15% 級聯邊界平滑混合。
+2. **Pass 2：Cook-Torrance GGX PBR、多骨架蒙皮與除錯疊層**：
+   * `u_skin` 採動態偏移多骨架調色盤緩衝（槽位 `0` 為單位矩陣，槽位 `1..N` 為獨立角色骨架，自動倍增擴容），批次器依 `(material_id, mesh_id, skin_index, cast_shadows)` 分群減少狀態切換。
+   * 支援非均勻縮放法線矩陣（`cofactor_mat3` Inverse-Transpose）、PBR Clearcoat、Double-Sided 專用管線、Split-Sum HDRI IBL（5 層預濾波貼圖 + 64x64 GGX BRDF LUT），以及透明物件由遠至近排序 Pass 與世界空間 `LineList` 除錯疊層。
+3. **Pass 3：Compositor 後處理**：將 HDR 離屏紋理（`Rgba16Float`，WebGL 2 自動降級 `Rgba8Unorm`）經由 Bloom、FXAA 與 ACES Filmic Tone Mapping 輸出至目標 Surface。
+4. **顯存生命週期管理**：提供 `unload_mesh`、`unload_texture` 與 `gc_unused_resources` 主動回收未引用 VRAM。
 
 ---
 
-## 四、 跨邊界效能與風險控管
+## 四、 跨平台效能與穩定性控管
 
-1. **減少 WASM 邊界往返**：批次轉換更新與矩陣乘法全數留於 Rust 執行，JS 端僅在狀態變更時發送數值指令，不在熱迴圈內逐一讀取矩陣。
-2. **WASM 體積預算**：Release 模式啟用 `opt-level = "z"`、`lto = true` 與 `wasm-opt -Oz`，將核心 gzip 體積控制在目標門檻（1 MB 以內）以保障行動端瀏覽器載入速度。
-3. **WebGL 2 限制防呆**：WGSL 著色器遵守 WebGL 2 統一緩衝對齊規則（16-byte alignment）與最多 16 組紋理取樣限制，避免 Naga 轉譯 GLSL 時發生執行期失敗。
+1. **雙 WASM 套件與體積卡關**：`wasm-webgpu`（純 WebGPU）維持於 400 KB gzip 門檻內，無 WebGPU 瀏覽器才按需載入 `wasm-webgl`。
+2. **Web Worker 渲染隔離**：透過 `PbrRenderer::from_offscreen_canvas` 與 `attachOgreWorkerHost`，將場景更新與 GPU 命令編碼移出主 UI 執行緒。
+3. **行動端安全狀態機**：
+   * iOS 透過 `SurfaceLifecycleState` 於 `willResignActive` 立即阻斷 Metal 提交，防止背景崩潰。
+   * Android 強制單一後端順序探測（`VulkanOnly -> WebGl2Fallback`），防止 `ANativeWindow` 同時連接 Vulkan 與 EGL 觸發 `VK_ERROR_NATIVE_WINDOW_IN_USE_KHR`，並以 `16 KB` 分頁對齊連結 `arm64-v8a` 滿足 Android 15+ 規範。

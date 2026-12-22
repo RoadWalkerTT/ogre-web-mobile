@@ -189,7 +189,7 @@ fn sample_cascade_tile(world_pos: vec3<f32>, cascade_idx: u32, bias: f32) -> f32
                 clamp(base_atlas_uv.x + offset.x, tile_u_min + texel.x, tile_u_max - texel.x),
                 clamp(base_atlas_uv.y + offset.y, texel.y, 1.0 - texel.y),
             );
-            sum = sum + textureSampleCompare(t_shadow, s_shadow, uv_clamped, clamp(depth, 0.0, 1.0));
+            sum = sum + textureSampleCompareLevel(t_shadow, s_shadow, uv_clamped, clamp(depth, 0.0, 1.0));
         }
     }
 

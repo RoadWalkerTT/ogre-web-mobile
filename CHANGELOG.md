@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.8.0 (2026-12-23)
+
+### 綜合壓力基準實測
+* 新增 [bench_v08_stress.rs](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-render/examples/bench_v08_stress.rs)：於 Release 模式完成五大壓力實測：
+  * 50,000 節點 + 3 階距離 LOD + 視錐裁剪 + GPU Instancing：**1.357 ms / 幀**（24 Draw Calls）。
+  * 16 獨立骨架 x 16 關節（256 根骨骼）動畫求值：**0.010 ms / 幀**。
+  * 10,000 顆活躍 DOD 粒子積分與矩陣打包：**0.061 ms / 幀**。
+  * 1,000 實體 3D 射線拾取：**16.31 us / 次**。
+  * Metal 離屏全管線（`640 x 360`，3-CSM + 4 獨立骨架 + Clearcoat + Double-Sided + Morph）實機驗證通過。
+
+### WebGPU WGSL 嚴格一致性修復與自動化防護
+* 修正 [pbr.wgsl](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/crates/ogre-render/src/shaders/pbr.wgsl) 的 CSM 陰影取樣由隱式導數 `textureSampleCompare` 改為顯式零層取樣 `textureSampleCompareLevel`，通過 Chrome Dawn 嚴格 WGSL Uniformity Analysis 驗證並消除非一致控制流編譯錯誤。
+* 強化 [verify-web-e2e.py](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/scripts/verify-web-e2e.py) 監控瀏覽器 `WGSL` / `GPUValidationError` 警告，防止著色器驗證錯誤於靜默狀態下漏過 CI。
+
+### 完整文件同步、OGRE 遷移指南與三端實機最終稽核
+* 新增 [MIGRATION_FROM_OGRE.md](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/docs/MIGRATION_FROM_OGRE.md)，完整對照 Classic OGRE / Ogre-Next 與 OgreWM 類別、資產格式相容範圍與三端生命週期差異。
+* 全面同步 [README.md](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/README.md)、[API.md](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/docs/API.md)、[ARCHITECTURE.md](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/docs/ARCHITECTURE.md)、[BENCHMARKS.md](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/docs/BENCHMARKS.md) 與 [ROADMAP.md](file:///Users/eddylam/.gemini/antigravity/scratch/ogre-web-mobile/docs/ROADMAP.md)。
+* 透過 `./scripts/sync-version.sh 0.8.0` 同步全工作區版本號至 `0.8.0`（Android `versionCode = 800`），完成 Rust、雙 WASM、TypeScript、`npm pack`、WebGPU / WebGL 2 E2E、iOS Simulator Metal 與 Android Emulator Vulkan 三端實機與截圖稽核。
+
 ## v0.7.0 (2026-12-23)
 
 ### OGRE 統一語法詞法器

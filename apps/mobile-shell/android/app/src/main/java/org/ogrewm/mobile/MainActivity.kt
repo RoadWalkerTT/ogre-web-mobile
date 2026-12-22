@@ -51,7 +51,7 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
         }
 
         val title = TextView(this).apply {
-            text = "OgreWM Android Vulkan v0.7"
+            text = "OgreWM Android Vulkan v0.8"
             setTextColor(Color.WHITE)
             textSize = 15f
             setTypeface(null, Typeface.BOLD)
@@ -68,16 +68,24 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
             textSize = 11f
         }
 
-        val btnRow = LinearLayout(this).apply {
+        val envRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 12, 0, 0)
+        }
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 10, 0, 0)
         }
         fun makeBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
             text = label
             isAllCaps = false
             textSize = 11f
             setTextColor(Color.WHITE)
-            setPadding(18, 8, 18, 8)
+            setPadding(22, 8, 22, 8)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
             background = GradientDrawable().apply {
                 setColor(Color.argb(215, 37, 99, 235))
                 cornerRadius = 14f
@@ -91,7 +99,7 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = 10 }
-            btnRow.addView(makeBtn(name) { ogreView.setEnvironmentPreset(idx) }, lp)
+            envRow.addView(makeBtn(name) { ogreView.setEnvironmentPreset(idx) }, lp)
         }
 
         val animBtn = makeBtn("Blend: Twist") {
@@ -99,7 +107,7 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
             ogreView.playAnimation(animClip, 0.35f)
             pickLabel.text = if (animClip == 0) "Anim -> Wave" else "Anim -> Twist"
         }
-        btnRow.addView(
+        actionRow.addView(
             animBtn,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -113,7 +121,7 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
             ogreView.setDebugDraw(debugDrawEnabled, debugDrawEnabled)
             debugBtn.text = if (debugDrawEnabled) "AABB: ON" else "AABB: OFF"
         }
-        btnRow.addView(
+        actionRow.addView(
             debugBtn,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -124,7 +132,8 @@ class MainActivity : Activity(), Choreographer.FrameCallback {
         hud.addView(title)
         hud.addView(statsLabel)
         hud.addView(pickLabel)
-        hud.addView(btnRow)
+        hud.addView(envRow)
+        hud.addView(actionRow)
 
         val hudLp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
