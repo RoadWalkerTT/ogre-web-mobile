@@ -29,7 +29,15 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --workspace --no-deps
-      - run: cargo test --locked --workspace --all-features
+      - name: Run CPU crate tests
+        run: cargo test --locked -p ogre-core -p ogre-assets -p ogre-mobile -p ogre-wasm --all-features
+      - name: Run ogre-render GPU tests serially on Lavapipe (required, no silent skip)
+        env:
+          RUST_BACKTRACE: "1"
+          OGRE_REQUIRE_GPU_TESTS: "1"
+        run: |
+          cargo test --locked -p ogre-render --all-features -- --test-threads=1 --nocapture
+          cargo test --locked -p ogre-render --all-features -- --test-threads=1
       - name: Install wasm-pack v0.15.2 (SHA-256 verified)
         run: |
           curl -fsSL -o /tmp/wasm-pack.tar.gz \
@@ -80,7 +88,11 @@ jobs:
         with:
           toolchain: "1.100.1"
           targets: aarch64-apple-ios, aarch64-apple-ios-sim
-      - run: cargo test --locked -p ogre-render
+      - name: Run macOS Metal GPU regression tests (required, serial + adapter log)
+        env:
+          RUST_BACKTRACE: "1"
+          OGRE_REQUIRE_GPU_TESTS: "1"
+        run: cargo test --locked -p ogre-render -- --test-threads=1 --nocapture
       - run: ./scripts/build-ios.sh
 
   android-ndk:

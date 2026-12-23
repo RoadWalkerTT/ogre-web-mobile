@@ -5,6 +5,7 @@ import {
   createOgreVueDirective,
   InMemoryEngineBridge,
   mountOgreForReact,
+  mountOgreForVue,
   OgreOffscreenWorkerClient,
   supportsOffscreenCanvas,
   WebXrController,
@@ -521,7 +522,7 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
     assert.ok(hit.entityHandle > 0n);
   });
 
-  it("replaces a tainted WebGPU canvas with a fresh canvas on late auto fallback, while strict webgpu never falls back", async () => {
+  it("replaces a tainted WebGPU canvas on late auto fallback, reuses an untouched detached canvas on pre-surface failure, and never falls back on strict webgpu", async () => {
     const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
     Object.defineProperty(globalThis, "navigator", {
       configurable: true,
@@ -534,6 +535,7 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
     try {
       const initialCanvas = { width: 640, height: 360, id: "initial" } as unknown as HTMLCanvasElement;
       const freshCanvas = { width: 640, height: 360, id: "fresh" } as unknown as HTMLCanvasElement;
+      const tainted = new Set<HTMLCanvasElement>();
       let fallbackCanvasRequested = 0;
       let webglReceivedCanvas: HTMLCanvasElement | null = null;
 
@@ -552,7 +554,9 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
               return new InMemoryEngineBridge("GpuFail", 640, 360);
             } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
             {
-              create_with_canvas: async () => {
+              create_with_canvas: async (c: HTMLCanvasElement) => {
+                // Simulate acquiring a WebGPU context before failing (untagged error, like browser injection).
+                tainted.add(c);
                 throw new Error("simulated post-context WebGPU device init failure");
               },
             }
@@ -566,6 +570,9 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
             } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
             {
               create_with_canvas: async (c: HTMLCanvasElement) => {
+                if (tainted.has(c)) {
+                  throw new Error("canvas already locked to WebGPU context");
+                }
                 webglReceivedCanvas = c;
                 const b = new InMemoryEngineBridge("GlOk", 640, 360);
                 b.backend_name = () => "webgl2";
@@ -580,6 +587,53 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
       assert.strictEqual(webglReceivedCanvas, freshCanvas);
       assert.strictEqual(root.canvas, freshCanvas);
       assert.equal(root.backend, "webgl2");
+
+      // Untouched detached canvas (WebGPU fails BEFORE acquiring context) must reuse the same
+      // canvas directly without requiring DOM attachment or createFallbackCanvas.
+      const detachedCanvas = { width: 640, height: 360, id: "detached" } as unknown as HTMLCanvasElement;
+      let detachedFallbackCalled = false;
+      let detachedWebglCanvas: HTMLCanvasElement | null = null;
+      const detachedRoot = await OgreRoot.create({
+        canvas: detachedCanvas,
+        preferredBackend: "auto",
+        createFallbackCanvas: () => {
+          detachedFallbackCalled = true;
+          return freshCanvas;
+        },
+        loadWebGpuWasm: async () => ({
+          default: async () => undefined,
+          WasmOgreEngine: Object.assign(
+            function () {
+              return new InMemoryEngineBridge("GpuPreFail", 640, 360);
+            } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+            {
+              create_with_canvas: async () => {
+                throw new Error("[pre_surface] adapter request failed before canvas touch");
+              },
+            }
+          ),
+        }),
+        loadWebGlWasm: async () => ({
+          default: async () => undefined,
+          WasmOgreEngine: Object.assign(
+            function () {
+              return new InMemoryEngineBridge("GlDetachedOk", 640, 360);
+            } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+            {
+              create_with_canvas: async (c: HTMLCanvasElement) => {
+                detachedWebglCanvas = c;
+                const b = new InMemoryEngineBridge("GlDetachedOk", 640, 360);
+                b.backend_name = () => "webgl2";
+                return b;
+              },
+            }
+          ),
+        }),
+      });
+      assert.equal(detachedFallbackCalled, false);
+      assert.strictEqual(detachedWebglCanvas, detachedCanvas);
+      assert.strictEqual(detachedRoot.canvas, detachedCanvas);
+      assert.equal(detachedRoot.backend, "webgl2");
 
       // Strict "webgpu" must reject without calling createFallbackCanvas or loadWebGlWasm.
       let strictFallbackCalled = false;
@@ -629,6 +683,7 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
     const clientListeners: ((ev: MessageEvent<OgreWorkerOutboundMessage>) => void)[] = [];
     let hostListener: ((ev: { data: OgreWorkerInboundMessage }) => void) | null = null;
     const seenCanvases: OffscreenCanvas[] = [];
+    const taintedOffscreen = new Set<OffscreenCanvas>();
 
     const hostScope: WorkerScopeLike = {
       postMessage: (msg) => {
@@ -656,7 +711,8 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
             create_with_canvas: async () => new InMemoryEngineBridge("unused", 640, 360),
             create_with_offscreen_canvas: async (c: OffscreenCanvas) => {
               seenCanvases.push(c);
-              throw new Error("WebGPU surface config failed after acquiring context");
+              taintedOffscreen.add(c);
+              throw new Error("[post_surface] WebGPU surface config failed after acquiring context");
             },
           }
         ),
@@ -670,6 +726,9 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
           {
             create_with_canvas: async () => new InMemoryEngineBridge("unused", 640, 360),
             create_with_offscreen_canvas: async (c: OffscreenCanvas) => {
+              if (taintedOffscreen.has(c)) {
+                throw new Error("OffscreenCanvas already locked to WebGPU context");
+              }
               seenCanvases.push(c);
               const b = new InMemoryEngineBridge("WorkerGlOk", 640, 360);
               b.backend_name = () => "webgl2";
@@ -870,18 +929,31 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
     );
     assert.deepEqual(errors3, [-1]);
 
-    // 4) Decoded pixel budget exceeded rejects cleanly and closes bitmap.
+    // 4) Unknown-format decoded bitmap exceeding pixel budget rejects cleanly and closes bitmap.
     const origCreateBitmap = (globalThis as Record<string, unknown>).createImageBitmap;
     const origOffscreen = (globalThis as Record<string, unknown>).OffscreenCanvas;
     let bitmapClosed = false;
+    let decodeCalls = 0;
+    const makePngHeader = (w: number, h: number) => {
+      const buf = new Uint8Array(24);
+      buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+      buf.set([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52], 8);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(16, w, false);
+      dv.setUint32(20, h, false);
+      return buf;
+    };
     try {
-      (globalThis as Record<string, unknown>).createImageBitmap = async () => ({
-        width: 8,
-        height: 8,
-        close: () => {
-          bitmapClosed = true;
-        },
-      });
+      (globalThis as Record<string, unknown>).createImageBitmap = async () => {
+        decodeCalls++;
+        return {
+          width: 8,
+          height: 8,
+          close: () => {
+            bitmapClosed = true;
+          },
+        };
+      };
       (globalThis as Record<string, unknown>).OffscreenCanvas = class FakeCanvas {
         getContext() {
           return {
@@ -891,8 +963,8 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
         }
       };
       pendingCount = 1;
-      pendingMeta = "2|image/png|1";
-      pendingBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+      pendingMeta = "2|image/x-custom|1";
+      pendingBytes = new Uint8Array([1, 2, 3, 4]);
       await assert.rejects(
         () =>
           sm.loadGltfWithTextures(new Uint8Array([1, 2, 3]), undefined, {
@@ -902,22 +974,14 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
         /exceeds decoded pixel budget/
       );
       assert.equal(bitmapClosed, true);
+      assert.equal(decodeCalls, 1);
 
-      // 5) Forged PNG header declaring 16384x16384 MUST reject BEFORE createImageBitmap is ever called.
-      let decodeCalls = 0;
-      (globalThis as Record<string, unknown>).createImageBitmap = async () => {
-        decodeCalls++;
-        return { width: 1, height: 1, close: () => {} };
-      };
-      const bombPng = new Uint8Array(24);
-      bombPng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
-      bombPng.set([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52], 8);
-      const dv = new DataView(bombPng.buffer);
-      dv.setUint32(16, 16_384, false);
-      dv.setUint32(20, 16_384, false);
+      // 5) Forged PNG header declaring 16384x16384, single-edge > maxTextureDimension (8192x1),
+      //    and truncated/corrupt image/png header ALL reject BEFORE createImageBitmap is ever called.
+      decodeCalls = 0;
       pendingCount = 1;
       pendingMeta = "3|image/png|1";
-      pendingBytes = bombPng;
+      pendingBytes = makePngHeader(16_384, 16_384);
       await assert.rejects(
         () =>
           sm.loadGltfWithTextures(new Uint8Array([1, 2, 3]), undefined, {
@@ -926,6 +990,56 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
         /exceeds decoded pixel budget before decode/
       );
       assert.equal(decodeCalls, 0, "PNG decompression bomb must reject before createImageBitmap");
+
+      pendingCount = 1;
+      pendingMeta = "4|image/png|1";
+      pendingBytes = makePngHeader(8_192, 1);
+      await assert.rejects(
+        () =>
+          sm.loadGltfWithTextures(new Uint8Array([1, 2, 3]), undefined, {
+            strictTextures: true,
+            maxTextureDimension: 4096,
+          }),
+        /exceeds decoded pixel budget before decode/
+      );
+      assert.equal(decodeCalls, 0, "oversized single dimension must reject before createImageBitmap");
+
+      pendingCount = 1;
+      pendingMeta = "5|image/png|1";
+      pendingBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+      await assert.rejects(
+        () =>
+          sm.loadGltfWithTextures(new Uint8Array([1, 2, 3]), undefined, {
+            strictTextures: true,
+          }),
+        /Corrupt or truncated image header/
+      );
+      assert.equal(decodeCalls, 0, "corrupt PNG header must fail closed before createImageBitmap");
+
+      // 6) Shared cumulative decoded texture residency budget across sequential imports.
+      (globalThis as Record<string, unknown>).createImageBitmap = async () => ({
+        width: 4,
+        height: 4,
+        close: () => {},
+      });
+      pendingCount = 1;
+      pendingMeta = "2|image/png|1";
+      pendingBytes = makePngHeader(4, 4); // 64 decoded bytes
+      await sm.loadGltfWithTextures(new Uint8Array([1, 2, 3]), undefined, {
+        strictTextures: true,
+        maxTotalDecodedTextureBytes: 96,
+      });
+      pendingCount = 1;
+      pendingMeta = "3|image/png|1";
+      pendingBytes = makePngHeader(4, 4); // 64 + 64 = 128 > 96 -> rejected across imports!
+      await assert.rejects(
+        () =>
+          sm.loadGltfWithTextures(new Uint8Array([1, 2, 3]), undefined, {
+            strictTextures: true,
+            maxTotalDecodedTextureBytes: 96,
+          }),
+        /exceeds decoded pixel budget before decode/
+      );
     } finally {
       if (origCreateBitmap === undefined) {
         delete (globalThis as Record<string, unknown>).createImageBitmap;
@@ -937,6 +1051,236 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
       } else {
         (globalThis as Record<string, unknown>).OffscreenCanvas = origOffscreen;
       }
+    }
+  });
+
+  it("rebinds React and Vue adapters (pick, orbit, resize, teardown, and DOM restore) to replacement fallback canvas", async () => {
+    type Listener = (ev: Record<string, unknown>) => void;
+    interface FakeCanvasNode {
+      id: string;
+      className: string;
+      style: { cssText: string };
+      width: number;
+      height: number;
+      clientWidth: number;
+      clientHeight: number;
+      parentNode: FakeParentNode | null;
+      listeners: Map<string, Set<Listener>>;
+      addEventListener: (type: string, cb: Listener) => void;
+      removeEventListener: (type: string, cb: Listener) => void;
+      dispatch: (type: string, ev: Record<string, unknown>) => void;
+      getBoundingClientRect: () => { left: number; top: number; width: number; height: number };
+      setPointerCapture: () => void;
+    }
+    interface FakeParentNode {
+      child: FakeCanvasNode;
+      replaceChild: (fresh: FakeCanvasNode, old: FakeCanvasNode) => FakeCanvasNode;
+    }
+
+    const makeFakeCanvas = (id: string, parent: FakeParentNode | null): FakeCanvasNode => {
+      const listeners = new Map<string, Set<Listener>>();
+      const node: FakeCanvasNode = {
+        id,
+        className: "ogre-viewport",
+        style: { cssText: "" },
+        width: 640,
+        height: 360,
+        clientWidth: 640,
+        clientHeight: 360,
+        parentNode: parent,
+        listeners,
+        addEventListener(type, cb) {
+          let set = listeners.get(type);
+          if (!set) {
+            set = new Set();
+            listeners.set(type, set);
+          }
+          set.add(cb);
+        },
+        removeEventListener(type, cb) {
+          listeners.get(type)?.delete(cb);
+        },
+        dispatch(type, ev) {
+          for (const cb of [...(listeners.get(type) ?? [])]) {
+            cb(ev);
+          }
+        },
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: node.clientWidth, height: node.clientHeight }),
+        setPointerCapture: () => {},
+      };
+      return node;
+    };
+
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const origDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const origRo = Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver");
+    const origRaf = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
+    const origCaf = Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame");
+
+    let createdFreshCount = 0;
+    const observedTargets: FakeCanvasNode[] = [];
+    const roCallbacks: (() => void)[] = [];
+
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { gpu: { requestAdapter: async () => ({}) } },
+    });
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: {
+        createElement: (tag: string) => {
+          assert.equal(tag, "canvas");
+          createdFreshCount += 1;
+          return makeFakeCanvas(`fresh-${createdFreshCount}`, null);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, "ResizeObserver", {
+      configurable: true,
+      value: class FakeResizeObserver {
+        cb: () => void;
+        constructor(cb: () => void) {
+          this.cb = cb;
+          roCallbacks.push(cb);
+        }
+        observe(el: FakeCanvasNode) {
+          observedTargets.push(el);
+        }
+        disconnect() {}
+      },
+    });
+    Object.defineProperty(globalThis, "requestAnimationFrame", {
+      configurable: true,
+      value: () => 1,
+    });
+    Object.defineProperty(globalThis, "cancelAnimationFrame", {
+      configurable: true,
+      value: () => {},
+    });
+
+    try {
+      const runAdapterScenario = async (kind: "react" | "vue") => {
+        const parent: FakeParentNode = {
+          child: null as unknown as FakeCanvasNode,
+          replaceChild(fresh, old) {
+            assert.strictEqual(parent.child, old);
+            old.parentNode = null;
+            fresh.parentNode = parent;
+            parent.child = fresh;
+            return old;
+          },
+        };
+        const initial = makeFakeCanvas(`${kind}-initial`, parent);
+        parent.child = initial;
+
+        const tainted = new Set<unknown>();
+        const replacedPairs: [HTMLCanvasElement, HTMLCanvasElement][] = [];
+        let picks = 0;
+        let lastResized: [number, number] | null = null;
+        let lastBridge: InMemoryEngineBridge | null = null;
+
+        const mountFn = kind === "react" ? mountOgreForReact : mountOgreForVue;
+        const session = mountFn(initial as unknown as HTMLCanvasElement, {
+          preferredBackend: "auto",
+          onCanvasReplaced: (fresh, old) => replacedPairs.push([fresh, old]),
+          onPick: (hit) => {
+            if (hit) picks += 1;
+          },
+          loadWebGpuWasm: async () => ({
+            default: async () => undefined,
+            WasmOgreEngine: Object.assign(
+              function () {
+                return new InMemoryEngineBridge("Fail", 640, 360);
+              } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+              {
+                create_with_canvas: async (c: HTMLCanvasElement) => {
+                  tainted.add(c);
+                  throw new Error("WebGPU late device failure after context acquisition");
+                },
+              }
+            ),
+          }),
+          loadWebGlWasm: async () => ({
+            default: async () => undefined,
+            WasmOgreEngine: Object.assign(
+              function () {
+                return new InMemoryEngineBridge("GlAdapter", 640, 360);
+              } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+              {
+                create_with_canvas: async (c: HTMLCanvasElement) => {
+                  if (tainted.has(c)) {
+                    throw new Error("canvas locked in WebGPU mode");
+                  }
+                  const b = new InMemoryEngineBridge("GlAdapter", 640, 360);
+                  b.backend_name = () => "webgl2";
+                  b.resize = (w, h) => {
+                    lastResized = [w, h];
+                  };
+                  const n = b.create_child_scene_node(b.root_scene_node(), "Target");
+                  b.create_entity_and_attach("TargetCube", 0, 0, n);
+                  lastBridge = b;
+                  return b;
+                },
+              }
+            ),
+          }),
+        });
+
+        const root = await session.ready;
+        assert.ok(root !== null);
+        assert.equal(root.backend, "webgl2");
+        assert.equal(replacedPairs.length, 1);
+        const active = session.canvas as unknown as FakeCanvasNode;
+        assert.notStrictEqual(active, initial);
+        assert.strictEqual(parent.child, active);
+        assert.strictEqual(initial.parentNode, null);
+        assert.strictEqual(observedTargets[observedTargets.length - 1], active);
+
+        // Old detached canvas MUST NOT receive pick events; active replacement canvas MUST!
+        initial.dispatch("pointerdown", { clientX: 320, clientY: 180, pointerId: 1 });
+        initial.dispatch("pointerup", { clientX: 320, clientY: 180, pointerId: 1 });
+        assert.equal(picks, 0, `${kind}: detached old canvas must not trigger onPick`);
+
+        active.dispatch("pointerdown", { clientX: 320, clientY: 180, pointerId: 2 });
+        active.dispatch("pointerup", { clientX: 320, clientY: 180, pointerId: 2 });
+        assert.equal(picks, 1, `${kind}: active fallback canvas must trigger onPick`);
+
+        // Orbit drag on active canvas updates camera position.
+        const camBefore = lastBridge!.getCameraState().position.slice();
+        active.dispatch("pointerdown", { clientX: 100, clientY: 100, pointerId: 3 });
+        active.dispatch("pointermove", { clientX: 200, clientY: 140, pointerId: 3 });
+        active.dispatch("pointerup", { clientX: 200, clientY: 140, pointerId: 3 });
+        assert.notDeepEqual(lastBridge!.getCameraState().position, camBefore);
+
+        // ResizeObserver targets active canvas and propagates dimensions to root.resize.
+        active.clientWidth = 800;
+        active.clientHeight = 500;
+        roCallbacks[roCallbacks.length - 1]!();
+        assert.deepEqual(lastResized, [800, 500]);
+
+        // Dispose detaches listeners from active canvas AND restores original node under default DOM swap
+        // so React / Vue framework unmount reconciliation succeeds cleanly.
+        session.dispose();
+        assert.strictEqual(parent.child, initial);
+        assert.strictEqual(initial.parentNode, parent);
+        active.dispatch("pointerdown", { clientX: 320, clientY: 180, pointerId: 4 });
+        active.dispatch("pointerup", { clientX: 320, clientY: 180, pointerId: 4 });
+        assert.equal(picks, 1, `${kind}: disposed active canvas must not fire onPick`);
+      };
+
+      await runAdapterScenario("react");
+      await runAdapterScenario("vue");
+    } finally {
+      if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+      else delete (globalThis as Record<string, unknown>).navigator;
+      if (origDoc) Object.defineProperty(globalThis, "document", origDoc);
+      else delete (globalThis as Record<string, unknown>).document;
+      if (origRo) Object.defineProperty(globalThis, "ResizeObserver", origRo);
+      else delete (globalThis as Record<string, unknown>).ResizeObserver;
+      if (origRaf) Object.defineProperty(globalThis, "requestAnimationFrame", origRaf);
+      else delete (globalThis as Record<string, unknown>).requestAnimationFrame;
+      if (origCaf) Object.defineProperty(globalThis, "cancelAnimationFrame", origCaf);
+      else delete (globalThis as Record<string, unknown>).cancelAnimationFrame;
     }
   });
 });

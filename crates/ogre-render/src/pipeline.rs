@@ -422,13 +422,16 @@ impl PbrRenderer {
 
         if chosen_backends == wgpu::Backends::BROWSER_WEBGPU {
             let (adapter, device, queue, backend) =
-                Self::request_adapter_and_device(&instance, None, config).await?;
+                Self::request_adapter_and_device(&instance, None, config)
+                    .await
+                    .map_err(|err| RenderError::SurfaceError(format!("[pre_surface] {err}")))?;
             let surface = instance
                 .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
-                .map_err(|err| RenderError::SurfaceError(err.to_string()))?;
+                .map_err(|err| RenderError::SurfaceError(format!("[post_surface] {err}")))?;
             return Self::from_surface_with_device(
                 instance, surface, adapter, device, queue, backend, config,
-            );
+            )
+            .map_err(|err| RenderError::SurfaceError(format!("[post_surface] {err}")));
         }
 
         let surface = instance
@@ -480,13 +483,16 @@ impl PbrRenderer {
 
         if chosen_backends == wgpu::Backends::BROWSER_WEBGPU {
             let (adapter, device, queue, backend) =
-                Self::request_adapter_and_device(&instance, None, config).await?;
+                Self::request_adapter_and_device(&instance, None, config)
+                    .await
+                    .map_err(|err| RenderError::SurfaceError(format!("[pre_surface] {err}")))?;
             let surface = instance
                 .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas))
-                .map_err(|err| RenderError::SurfaceError(err.to_string()))?;
+                .map_err(|err| RenderError::SurfaceError(format!("[post_surface] {err}")))?;
             return Self::from_surface_with_device(
                 instance, surface, adapter, device, queue, backend, config,
-            );
+            )
+            .map_err(|err| RenderError::SurfaceError(format!("[post_surface] {err}")));
         }
 
         let surface = instance
@@ -2258,10 +2264,20 @@ mod tests {
     #[test]
     fn compiles_all_wgsl_shaders_on_real_gpu_device() {
         let cfg = RenderConfig::default();
-        let Ok(ctx) = pollster::block_on(WgpuContext::initialize(&cfg, None)) else {
-            // Headless CI runner without GPU adapter skips device compilation gracefully.
-            return;
+        let ctx = match pollster::block_on(WgpuContext::initialize(&cfg, None)) {
+            Ok(c) => c,
+            Err(err) => {
+                if std::env::var_os("OGRE_REQUIRE_GPU_TESTS").is_some() {
+                    panic!("OGRE_REQUIRE_GPU_TESTS=1 set, but GPU init failed: {err}");
+                }
+                return;
+            }
         };
+        let info = ctx.adapter.get_info();
+        eprintln!(
+            "[ogre-render WGSL] adapter='{}' backend={:?} device_type={:?}",
+            info.name, info.backend, info.device_type
+        );
 
         ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
 
@@ -2301,8 +2317,14 @@ mod tests {
     #[test]
     fn gpu_texture_handles_truncated_and_oversized_inputs_without_validation_error() {
         let cfg = RenderConfig::default();
-        let Ok(ctx) = pollster::block_on(WgpuContext::initialize(&cfg, None)) else {
-            return;
+        let ctx = match pollster::block_on(WgpuContext::initialize(&cfg, None)) {
+            Ok(c) => c,
+            Err(err) => {
+                if std::env::var_os("OGRE_REQUIRE_GPU_TESTS").is_some() {
+                    panic!("OGRE_REQUIRE_GPU_TESTS=1 set, but GPU init failed: {err}");
+                }
+                return;
+            }
         };
 
         ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);

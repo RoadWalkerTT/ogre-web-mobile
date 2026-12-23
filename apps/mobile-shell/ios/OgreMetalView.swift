@@ -16,6 +16,7 @@ import OgreMobileFFI
 public final class OgreMobileEngine {
     private let lock = NSLock()
     private var handle: OpaquePointer?
+    private var residentDecodedTextureBytes: Int = 0
 
     private struct PendingImageItem {
         let texId: UInt32
@@ -83,10 +84,14 @@ public final class OgreMobileEngine {
     /// preserving each texture's sRGB vs. linear color space before uploading to Metal.
     ///
     /// Atomically drains and clears the native pending-image queue under `lock` so concurrent calls
-    /// or `destroy()` cannot race on shared native state.
+    /// or `destroy()` cannot race on shared native state. Enforces per-dimension (4096), per-texture
+    /// pixel (4096x4096), and engine-wide cumulative decoded texture residency (128 MiB) limits
+    /// before allocating full pixel buffers. Set `strictTextures: true` to return `-2` if any
+    /// embedded image fails decoding or exceeds limits (`-1` indicates handle destruction mid-decode).
     @discardableResult
-    public func loadGltfWithTextures(data: Data) -> Int32 {
+    public func loadGltfWithTextures(data: Data, strictTextures: Bool = false) -> Int32 {
         var batch: [PendingImageItem] = []
+        var hadInvalidPending = false
         let meshCount: Int32 = withHandle(-1) { h in
             let loaded = data.withUnsafeBytes { rawBuf -> Int32 in
                 guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
@@ -100,7 +105,10 @@ public final class OgreMobileEngine {
                     let texId = ogre_mobile_pending_image_tex_id(h, idx)
                     let srgb = ogre_mobile_pending_image_is_srgb(h, idx)
                     let byteLen = ogre_mobile_pending_image_len(h, idx)
-                    guard texId >= 0, byteLen > 0 else { continue }
+                    guard texId >= 0, byteLen > 0 else {
+                        hadInvalidPending = true
+                        continue
+                    }
                     var encoded = Data(count: byteLen)
                     let copied = encoded.withUnsafeMutableBytes { rawBuf -> Int in
                         guard let dst = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
@@ -108,6 +116,8 @@ public final class OgreMobileEngine {
                     }
                     if copied == byteLen {
                         batch.append(PendingImageItem(texId: UInt32(texId), srgb: srgb, encoded: encoded))
+                    } else {
+                        hadInvalidPending = true
                     }
                 }
             }
@@ -115,14 +125,21 @@ public final class OgreMobileEngine {
         }
         guard meshCount >= 0 else { return meshCount }
 
+        let maxDimension = 4096
         let maxPixels = 4096 * 4096
         let maxTotalDecodedBytes = 128 * 1024 * 1024
-        var totalDecodedBytes = 0
+        var hadDecodeFailure = hadInvalidPending
 
         for item in batch {
             guard let source = CGImageSourceCreateWithData(item.encoded as CFData, nil) else {
+                hadDecodeFailure = true
                 continue
             }
+            let currentResident = { () -> Int in
+                lock.lock()
+                defer { lock.unlock() }
+                return residentDecodedTextureBytes
+            }()
             if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                let preW = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
                let preH = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
@@ -130,20 +147,29 @@ public final class OgreMobileEngine {
                 let (prePixels, pixOv) = preW.multipliedReportingOverflow(by: preH)
                 let (preBytes, bytesOv) = prePixels.multipliedReportingOverflow(by: 4)
                 if pixOv || bytesOv ||
+                    preW > maxDimension || preH > maxDimension ||
                     prePixels > maxPixels ||
-                    totalDecodedBytes + preBytes > maxTotalDecodedBytes {
+                    currentResident + preBytes > maxTotalDecodedBytes {
+                    hadDecodeFailure = true
                     continue
                 }
             }
-            guard let cgImg = CGImageSourceCreateImageAtIndex(source, 0, nil) else { continue }
+            guard let cgImg = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                hadDecodeFailure = true
+                continue
+            }
             let width = cgImg.width
             let height = cgImg.height
             let (pixels, pixOv) = width.multipliedReportingOverflow(by: height)
             let (decodedBytes, bytesOv) = pixels.multipliedReportingOverflow(by: 4)
             guard width > 0, height > 0,
+                  width <= maxDimension, height <= maxDimension,
                   !pixOv, !bytesOv,
                   pixels <= maxPixels,
-                  totalDecodedBytes + decodedBytes <= maxTotalDecodedBytes else { continue }
+                  currentResident + decodedBytes <= maxTotalDecodedBytes else {
+                hadDecodeFailure = true
+                continue
+            }
             var rgba = Data(count: decodedBytes)
             let colorSpace = CGColorSpaceCreateDeviceRGB()
             let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
@@ -188,8 +214,19 @@ public final class OgreMobileEngine {
                     // Engine handle was destroyed mid-decode; report aborted load rather than success.
                     return -1
                 }
-                totalDecodedBytes += decodedBytes
+                if status != 0 {
+                    hadDecodeFailure = true
+                    continue
+                }
+                lock.lock()
+                residentDecodedTextureBytes += decodedBytes
+                lock.unlock()
+            } else {
+                hadDecodeFailure = true
             }
+        }
+        if strictTextures && hadDecodeFailure {
+            return -2
         }
         return meshCount
     }

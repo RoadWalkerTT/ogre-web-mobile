@@ -5,6 +5,11 @@ import type { EngineOptions, FrameStats, RayPickHit } from "../types.js";
 export interface OgreMountOptions extends Omit<EngineOptions, "canvas"> {
   orbit?: OrbitCameraOptions | false;
   dprCap?: number;
+  /**
+   * Invoked when `"auto"` late WebGPU fallback replaces the initial `<canvas>` with a fresh element.
+   * Frameworks should sync refs/state here or pass `createFallbackCanvas` for framework-owned replacement.
+   */
+  onCanvasReplaced?: (newCanvas: HTMLCanvasElement, oldCanvas: HTMLCanvasElement) => void;
   onReady?: (root: OgreRoot) => void;
   onFrame?: (stats: FrameStats, deltaSec: number) => void;
   onPick?: (hit: RayPickHit | null) => void;
@@ -13,17 +18,28 @@ export interface OgreMountOptions extends Omit<EngineOptions, "canvas"> {
 
 export interface MountedOgreSession {
   readonly ready: Promise<OgreRoot | null>;
+  /** Currently active `<canvas>` element (updated automatically when fallback replaces the initial canvas). */
+  readonly canvas: HTMLCanvasElement;
   dispose(): void;
 }
 
 /**
  * Framework-agnostic canvas mount controller designed for React `useEffect` (StrictMode-safe).
  *
+ * When `"auto"` WebGPU fallback swaps in a fresh `<canvas>`, all sizing, orbit controls,
+ * pointer ray-picking, `ResizeObserver`, and teardown automatically bind to the active canvas.
+ * If the default DOM replacement was used (no custom `createFallbackCanvas`), `dispose()` restores
+ * the original `<canvas>` node so React / Vue unmount reconciliation never throws `NotFoundError`.
+ *
  * Example in React 18/19:
  * ```tsx
  * useEffect(() => {
  *   if (!canvasRef.current) return;
- *   const session = mountOgreForReact(canvasRef.current, { onReady, onFrame });
+ *   const session = mountOgreForReact(canvasRef.current, {
+ *     onCanvasReplaced: (fresh) => { canvasRef.current = fresh; },
+ *     onReady,
+ *     onFrame,
+ *   });
  *   return () => session.dispose();
  * }, []);
  * ```
@@ -33,6 +49,8 @@ export function mountOgreForReact(
   options: OgreMountOptions = {}
 ): MountedOgreSession {
   let disposed = false;
+  let activeCanvas = canvas;
+  let replacedByDefaultDomSwap = false;
   let root: OgreRoot | null = null;
   let orbit: OrbitCameraController | null = null;
   let resizeObserver: ResizeObserver | null = null;
@@ -41,10 +59,16 @@ export function mountOgreForReact(
   const dprCap = Math.max(1, Math.min(options.dprCap ?? 2, 3));
   const syncSize = () => {
     const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, dprCap) : 1;
-    const w = Math.max(1, Math.floor((canvas.clientWidth || canvas.width || 640) * dpr));
-    const h = Math.max(1, Math.floor((canvas.clientHeight || canvas.height || 360) * dpr));
-    canvas.width = w;
-    canvas.height = h;
+    const w = Math.max(
+      1,
+      Math.floor((activeCanvas.clientWidth || activeCanvas.width || 640) * dpr)
+    );
+    const h = Math.max(
+      1,
+      Math.floor((activeCanvas.clientHeight || activeCanvas.height || 360) * dpr)
+    );
+    activeCanvas.width = w;
+    activeCanvas.height = h;
     root?.resize(w, h);
   };
 
@@ -56,31 +80,57 @@ export function mountOgreForReact(
     const dist = Math.hypot(e.clientX - downPos[0], e.clientY - downPos[1]);
     downPos = null;
     if (dist > 5) return;
-    const rect = canvas.getBoundingClientRect();
+    const rect = activeCanvas.getBoundingClientRect();
     const nx = (e.clientX - rect.left) / Math.max(rect.width, 1);
     const ny = (e.clientY - rect.top) / Math.max(rect.height, 1);
     options.onPick(root.getSceneManager().pickEntityAtScreen(nx, ny));
+  };
+
+  const restoreDefaultDomReplacementIfNeeded = () => {
+    if (
+      replacedByDefaultDomSwap &&
+      activeCanvas !== canvas &&
+      activeCanvas.parentNode
+    ) {
+      try {
+        activeCanvas.parentNode.replaceChild(canvas, activeCanvas);
+      } catch {
+        // Parent may already have been detached by host teardown.
+      }
+      activeCanvas = canvas;
+      replacedByDefaultDomSwap = false;
+    }
   };
 
   const ready = (async (): Promise<OgreRoot | null> => {
     try {
       syncSize();
       const created = await OgreRoot.create({ ...options, canvas });
+      const resolvedCanvas = created.canvas ?? canvas;
+      if (resolvedCanvas !== activeCanvas) {
+        activeCanvas = resolvedCanvas;
+        replacedByDefaultDomSwap = !options.createFallbackCanvas;
+      }
       if (disposed) {
         created.dispose();
+        restoreDefaultDomReplacementIfNeeded();
         return null;
       }
-      root = created;
-      if (options.orbit !== false && typeof canvas.addEventListener === "function") {
-        orbit = new OrbitCameraController(created, canvas, options.orbit ?? {});
+      if (activeCanvas !== canvas) {
+        options.onCanvasReplaced?.(activeCanvas, canvas);
       }
-      if (options.onPick && typeof canvas.addEventListener === "function") {
-        canvas.addEventListener("pointerdown", onPointerDown);
-        canvas.addEventListener("pointerup", onPointerUp);
+      root = created;
+      syncSize();
+      if (options.orbit !== false && typeof activeCanvas.addEventListener === "function") {
+        orbit = new OrbitCameraController(created, activeCanvas, options.orbit ?? {});
+      }
+      if (options.onPick && typeof activeCanvas.addEventListener === "function") {
+        activeCanvas.addEventListener("pointerdown", onPointerDown);
+        activeCanvas.addEventListener("pointerup", onPointerUp);
       }
       if (typeof ResizeObserver !== "undefined") {
         resizeObserver = new ResizeObserver(syncSize);
-        resizeObserver.observe(canvas);
+        resizeObserver.observe(activeCanvas);
       }
       options.onReady?.(created);
       created.startRenderingLoop((stats, dt) => {
@@ -99,11 +149,18 @@ export function mountOgreForReact(
 
   return {
     ready,
+    get canvas() {
+      return activeCanvas;
+    },
     dispose() {
       disposed = true;
       resizeObserver?.disconnect();
       resizeObserver = null;
-      if (typeof canvas.removeEventListener === "function") {
+      if (typeof activeCanvas.removeEventListener === "function") {
+        activeCanvas.removeEventListener("pointerdown", onPointerDown);
+        activeCanvas.removeEventListener("pointerup", onPointerUp);
+      }
+      if (activeCanvas !== canvas && typeof canvas.removeEventListener === "function") {
         canvas.removeEventListener("pointerdown", onPointerDown);
         canvas.removeEventListener("pointerup", onPointerUp);
       }
@@ -111,6 +168,7 @@ export function mountOgreForReact(
       orbit = null;
       root?.dispose();
       root = null;
+      restoreDefaultDomReplacementIfNeeded();
     },
   };
 }

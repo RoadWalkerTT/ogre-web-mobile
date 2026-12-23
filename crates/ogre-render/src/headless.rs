@@ -108,6 +108,14 @@ pub async fn render_offscreen_rgba_multi_skin(
         preference: config.preference,
     };
     let ctx = WgpuContext::initialize(&cfg, None).await?;
+    #[cfg(test)]
+    {
+        let info = ctx.adapter.get_info();
+        eprintln!(
+            "[ogre-render GPU] adapter='{}' backend={:?} device_type={:?} driver='{}'",
+            info.name, info.backend, info.device_type, info.driver
+        );
+    }
     let device = &ctx.device;
     let queue = &ctx.queue;
 
@@ -1065,15 +1073,21 @@ mod tests {
             ..RenderConfig::default()
         };
 
-        let Ok(blue_frame) = pollster::block_on(render_offscreen_rgba(
+        let blue_frame = match pollster::block_on(render_offscreen_rgba(
             &offscreen_cfg,
             &mut sm,
             &meshes,
             &blue_mat,
             &[],
             CompositorConfig::default(),
-        )) else {
-            return; // Headless CI without GPU adapter skips gracefully.
+        )) {
+            Ok(f) => f,
+            Err(err) => {
+                if std::env::var_os("OGRE_REQUIRE_GPU_TESTS").is_some() {
+                    panic!("OGRE_REQUIRE_GPU_TESTS=1 set, but GPU render failed: {err}");
+                }
+                return;
+            }
         };
 
         let center_blue = blue_frame.pixel(32, 32);
@@ -1155,7 +1169,7 @@ mod tests {
             ..RenderConfig::default()
         };
 
-        let Ok(rest_frame) = pollster::block_on(render_offscreen_rgba_skinned(
+        let rest_frame = match pollster::block_on(render_offscreen_rgba_skinned(
             &cfg,
             &mut sm,
             &meshes,
@@ -1163,8 +1177,14 @@ mod tests {
             &[],
             CompositorConfig::default(),
             &rest_mats,
-        )) else {
-            return;
+        )) {
+            Ok(f) => f,
+            Err(err) => {
+                if std::env::var_os("OGRE_REQUIRE_GPU_TESTS").is_some() {
+                    panic!("OGRE_REQUIRE_GPU_TESTS=1 set, but GPU skinning render failed: {err}");
+                }
+                return;
+            }
         };
         let bent_frame = pollster::block_on(render_offscreen_rgba_skinned(
             &cfg,
@@ -1236,15 +1256,21 @@ mod tests {
             ..RenderConfig::default()
         };
 
-        let Ok(matte_frame) = pollster::block_on(render_offscreen_rgba(
+        let matte_frame = match pollster::block_on(render_offscreen_rgba(
             &cfg,
             &mut sm,
             &[base_mesh],
             &matte_mat,
             &[],
             CompositorConfig::default(),
-        )) else {
-            return;
+        )) {
+            Ok(f) => f,
+            Err(err) => {
+                if std::env::var_os("OGRE_REQUIRE_GPU_TESTS").is_some() {
+                    panic!("OGRE_REQUIRE_GPU_TESTS=1 set, but GPU clearcoat/morph render failed: {err}");
+                }
+                return;
+            }
         };
         let coat_frame = pollster::block_on(render_offscreen_rgba(
             &cfg,
@@ -1315,7 +1341,7 @@ mod tests {
             ..RenderConfig::default()
         };
 
-        let Ok(same_pose_frame) = pollster::block_on(render_offscreen_rgba_multi_skin(
+        let same_pose_frame = match pollster::block_on(render_offscreen_rgba_multi_skin(
             &cfg,
             &mut sm,
             &meshes,
@@ -1323,8 +1349,14 @@ mod tests {
             &[],
             CompositorConfig::default(),
             &[pose_left.clone(), pose_left.clone()],
-        )) else {
-            return;
+        )) {
+            Ok(f) => f,
+            Err(err) => {
+                if std::env::var_os("OGRE_REQUIRE_GPU_TESTS").is_some() {
+                    panic!("OGRE_REQUIRE_GPU_TESTS=1 set, but GPU multi-skin render failed: {err}");
+                }
+                return;
+            }
         };
         let split_pose_frame = pollster::block_on(render_offscreen_rgba_multi_skin(
             &cfg,

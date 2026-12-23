@@ -37,6 +37,7 @@ export type {
   EnvironmentPresetName,
   FrameStats,
   GltfTextureLoadOptions,
+  GltfTextureLoadResult,
   GraphicsBackend,
   RayPickHit,
   Vec3Tuple,

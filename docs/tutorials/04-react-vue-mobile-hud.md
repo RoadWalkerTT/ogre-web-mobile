@@ -16,6 +16,9 @@ export function OgreViewport() {
     const session = mountOgreForReact(canvasRef.current, {
       loadWebGpuWasm: () => import("@ogre-wm/sdk/wasm-webgpu"),
       loadWebGlWasm: () => import("@ogre-wm/sdk/wasm-webgl"),
+      onCanvasReplaced: (fresh) => {
+        canvasRef.current = fresh;
+      },
       onPick: (hit) => console.log("Picked:", hit?.name),
     });
     return () => session.dispose();
@@ -24,6 +27,8 @@ export function OgreViewport() {
   return <canvas ref={canvasRef} style={{ width: "100%", height: "100%" }} />;
 }
 ```
+
+> 若 WebGPU 於後期降級為 WebGL 2 並替換新畫布，轉接器會自動將軌道相機、射線拾取、`ResizeObserver` 與清除程序全數改綁至 `session.canvas`，並於 `dispose()` 還原預設 DOM 替換以避免框架卸載衝突；亦可使用 `createFallbackCanvas` 交由框架端接管畫布生命週期。
 
 ## 二、 Vue 3 整合
 
@@ -39,6 +44,9 @@ onMounted(() => {
     session = mountOgreForVue(canvasEl.value, {
       loadWebGpuWasm: () => import("@ogre-wm/sdk/wasm-webgpu"),
       loadWebGlWasm: () => import("@ogre-wm/sdk/wasm-webgl"),
+      onCanvasReplaced: (fresh) => {
+        canvasEl.value = fresh;
+      },
     });
   }
 });

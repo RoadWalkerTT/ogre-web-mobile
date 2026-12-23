@@ -187,14 +187,14 @@ export function attachOgreWorkerHost(
           msg.canvas.width = Math.max(1, msg.width);
           msg.canvas.height = Math.max(1, msg.height);
 
-          let webgpuCanvasTouched = false;
+          let webgpuStage: "none" | "pre_surface" | "unknown" | "post_surface" = "none";
           let lastErr: unknown;
 
           for (const step of plan) {
             if (state !== "initializing" || myGen !== initGeneration) {
               return;
             }
-            if (step.backend === "webgl2" && webgpuCanvasTouched) {
+            if (step.backend === "webgl2" && webgpuStage === "post_surface") {
               // OffscreenCanvas context mode cannot switch from WebGPU to WebGL 2 in place;
               // reset to idle and request a fresh transferred OffscreenCanvas from main thread.
               state = "idle";
@@ -220,9 +220,6 @@ export function attachOgreWorkerHost(
                   "Compiled WASM module does not export create_with_offscreen_canvas"
                 );
               }
-              if (step.backend === "webgpu") {
-                webgpuCanvasTouched = true;
-              }
               const created = await factory(
                 msg.canvas,
                 options.sceneName ?? "WorkerOffscreenScene",
@@ -236,6 +233,28 @@ export function attachOgreWorkerHost(
               break;
             } catch (err) {
               lastErr = err;
+              if (step.backend === "webgpu") {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                if (errMsg.includes("[post_surface]")) {
+                  webgpuStage = "post_surface";
+                } else if (errMsg.includes("[pre_surface]")) {
+                  webgpuStage = "pre_surface";
+                } else {
+                  webgpuStage = "unknown";
+                }
+              } else if (step.backend === "webgl2" && webgpuStage === "unknown") {
+                // Reusing the original OffscreenCanvas for WebGL 2 failed after an untagged WebGPU
+                // failure (e.g. context already locked in WebGPU mode); request a fresh canvas.
+                if (state === "initializing" && myGen === initGeneration) {
+                  state = "idle";
+                  scope.postMessage({
+                    type: "fallback_required",
+                    backend: "webgl2",
+                    reason: err instanceof Error ? err.message : String(err),
+                  });
+                }
+                return;
+              }
             }
           }
 

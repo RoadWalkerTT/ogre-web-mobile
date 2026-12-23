@@ -104,6 +104,25 @@ impl SceneManager {
         self.nodes.create_child(parent, name)
     }
 
+    /// Destroys `root` and all descendant nodes iteratively, removing every entity attached to
+    /// those nodes while leaving sibling subtrees intact.
+    pub fn destroy_node_subtree(&mut self, root: NodeHandle) -> Result<usize, CoreError> {
+        let destroyed = self.nodes.destroy_subtree(root)?;
+        let destroyed_set: std::collections::HashSet<NodeHandle> =
+            destroyed.iter().copied().collect();
+        for (idx, slot) in self.entities.iter_mut().enumerate() {
+            let should_remove = slot
+                .as_ref()
+                .and_then(|e| e.attached_node)
+                .is_some_and(|n| destroyed_set.contains(&n));
+            if should_remove {
+                *slot = None;
+                self.entity_generations[idx] = self.entity_generations[idx].wrapping_add(1);
+            }
+        }
+        Ok(destroyed.len())
+    }
+
     pub fn create_entity(
         &mut self,
         name: impl Into<String>,
@@ -611,5 +630,29 @@ mod tests {
 
         sm.active_camera_mut().unwrap().position = Vec3::new(0.0, 2.0, 60.0);
         assert_eq!(sm.collect_visible_renderables()[0].mesh_id, MeshId(2));
+    }
+
+    #[test]
+    fn destroy_node_subtree_removes_attached_entities_and_keeps_siblings() {
+        let mut sm = SceneManager::new("RollbackTest");
+        let root = sm.root_scene_node();
+        let keep_node = sm.create_scene_node(root, "Keep").unwrap();
+        let keep_ent = sm.create_entity("KeepEnt", MeshId(0), MaterialId(0));
+        sm.attach_entity_to_node(keep_ent, keep_node).unwrap();
+
+        let drop_parent = sm.create_scene_node(root, "DropParent").unwrap();
+        let drop_child = sm.create_scene_node(drop_parent, "DropChild").unwrap();
+        let drop_ent = sm.create_entity("DropEnt", MeshId(1), MaterialId(0));
+        sm.attach_entity_to_node(drop_ent, drop_child).unwrap();
+
+        sm.update_scene_graph();
+        assert_eq!(sm.collect_renderables().len(), 2);
+
+        let removed = sm.destroy_node_subtree(drop_parent).unwrap();
+        assert_eq!(removed, 2);
+        sm.update_scene_graph();
+        let remaining = sm.collect_renderables();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].entity, keep_ent);
     }
 }

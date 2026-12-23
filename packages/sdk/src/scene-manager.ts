@@ -1,5 +1,10 @@
 import { SceneNode } from "./scene-node.js";
-import type { GltfTextureLoadOptions, RayPickHit, WasmEngineBridge } from "./types.js";
+import type {
+  GltfTextureLoadOptions,
+  GltfTextureLoadResult,
+  RayPickHit,
+  WasmEngineBridge,
+} from "./types.js";
 
 interface DrainedEmbeddedImage {
   readonly texId: number;
@@ -16,6 +21,7 @@ export class SceneManager {
   private readonly bridge: WasmEngineBridge;
   private readonly rootNode: SceneNode;
   private readonly isDisposed: () => boolean;
+  private residentDecodedTextureBytes = 0;
 
   constructor(
     bridge: WasmEngineBridge,
@@ -124,28 +130,91 @@ export class SceneManager {
   }
 
   /**
-   * Loads a `.glb` asset and automatically decodes all embedded PNG/JPEG/WebP textures via
+   * Configures the engine-wide cumulative resident asset budget (in bytes) enforced across repeated
+   * and parallel asset imports inside the WASM core.
+   */
+  setResidentAssetBudgetBytes(maxBytes: number): void {
+    this.bridge.set_resident_asset_budget_bytes?.(maxBytes);
+  }
+
+  /** Returns the currently accounted cumulative resident asset bytes in the engine instance. */
+  getResidentAssetBytes(): number {
+    return this.bridge.resident_asset_bytes?.() ?? 0;
+  }
+
+  /** Destroys a scene node and its entire descendant subtree (including attached entities). */
+  destroyNodeSubtree(nodeHandle: bigint): number {
+    return this.bridge.destroy_node_subtree?.(nodeHandle) ?? 0;
+  }
+
+  /**
+   * Loads a `.glb` asset and automatically decodes all embedded PNG/JPEG/WebP/GIF textures via
    * native browser `createImageBitmap`, uploading them directly to their reserved GPU texture slots.
    *
-   * Safe for concurrent `Promise.all` calls: drains and clears the WASM pending-image queue
-   * synchronously before yielding to async image decoding so parallel imports never collide.
-   * Enforces per-texture and cumulative decoded pixel budgets and explicit error/cancellation semantics.
+   * Safe for concurrent `Promise.all` calls: drains and clears the WASM pending-image queue and
+   * spawned root node handles synchronously before yielding to async image decoding.
+   * Enforces fail-closed header validation for supported image formats, per-dimension/pixel caps,
+   * an engine-wide shared decoded texture residency budget, and automatic subtree rollback on
+   * strict texture failure (unless `rollbackOnTextureError: false`).
    */
   async loadGltfWithTextures(
     bytes: Uint8Array,
     parent: SceneNode = this.rootNode,
     options: GltfTextureLoadOptions = {}
   ): Promise<number> {
+    const result = await this.loadGltfWithTexturesDetailed(bytes, parent, options);
+    return result.meshCount;
+  }
+
+  /**
+   * Structured variant of `loadGltfWithTextures` returning explicit uploaded/failed texture outcomes,
+   * spawned root handles, and rollback status.
+   */
+  async loadGltfWithTexturesDetailed(
+    bytes: Uint8Array,
+    parent: SceneNode = this.rootNode,
+    options: GltfTextureLoadOptions = {}
+  ): Promise<GltfTextureLoadResult> {
     if (this.isDisposed()) {
       throw new Error("Cannot load glTF asset into a disposed OgreRoot");
     }
 
     const maxTexturePixels = options.maxDecodedTexturePixels ?? 4096 * 4096;
+    const maxTextureDimension = options.maxTextureDimension ?? 4096;
     const maxTotalDecodedBytes = options.maxTotalDecodedTextureBytes ?? 128 * 1024 * 1024;
+    const shouldRollbackOnFailure =
+      options.rollbackOnTextureError ?? Boolean(options.strictTextures);
+
     const meshCount = this.bridge.instantiate_gltf_bytes(parent.handle, bytes);
+    const spawnedRootNodes = Array.from(
+      this.bridge.take_last_gltf_spawned_root_nodes?.() ?? []
+    );
     const pending = this.bridge.pending_embedded_image_count();
     const batch: DrainedEmbeddedImage[] = [];
-    const decodeErrors: { texId: number; error: unknown }[] = [];
+    const uploadedTextureIds: number[] = [];
+    const failedTextures: { textureId: number; error: unknown }[] = [];
+    let importDecodedBytes = 0;
+
+    const rollbackSpawnedSubtrees = (): boolean => {
+      if (this.isDisposed()) {
+        return false;
+      }
+      let anyRemoved = false;
+      for (const rootHandle of spawnedRootNodes) {
+        const removed = this.bridge.destroy_node_subtree?.(rootHandle) ?? 0;
+        if (removed > 0) {
+          anyRemoved = true;
+        }
+      }
+      if (importDecodedBytes > 0) {
+        this.residentDecodedTextureBytes = Math.max(
+          0,
+          this.residentDecodedTextureBytes - importDecodedBytes
+        );
+        importDecodedBytes = 0;
+      }
+      return anyRemoved || spawnedRootNodes.length === 0;
+    };
 
     if (pending > 0) {
       try {
@@ -155,7 +224,7 @@ export class SceneManager {
           const lastSep = meta.lastIndexOf("|");
           if (firstSep < 0 || lastSep <= firstSep) {
             const err = new Error(`Malformed embedded image metadata at index ${i}: '${meta}'`);
-            decodeErrors.push({ texId: -1, error: err });
+            failedTextures.push({ textureId: -1, error: err });
             options.onTextureError?.(-1, err);
             continue;
           }
@@ -168,7 +237,7 @@ export class SceneManager {
             const err = new Error(
               `Empty or invalid embedded image entry for texture #${safeTexId}`
             );
-            decodeErrors.push({ texId: safeTexId, error: err });
+            failedTextures.push({ textureId: safeTexId, error: err });
             options.onTextureError?.(safeTexId, err);
             continue;
           }
@@ -183,7 +252,13 @@ export class SceneManager {
 
     // Asset genuinely contained zero embedded images.
     if (pending === 0) {
-      return meshCount;
+      return {
+        meshCount,
+        uploadedTextureIds,
+        failedTextures,
+        rolledBack: false,
+        spawnedRootNodes,
+      };
     }
 
     const canDecode =
@@ -195,35 +270,52 @@ export class SceneManager {
         "Embedded glTF texture decoding is unavailable in this runtime (missing createImageBitmap or Canvas2D)"
       );
       for (const item of batch) {
-        decodeErrors.push({ texId: item.texId, error: unavailableErr });
+        failedTextures.push({ textureId: item.texId, error: unavailableErr });
         options.onTextureError?.(item.texId, unavailableErr);
       }
+      const rolledBack = shouldRollbackOnFailure ? rollbackSpawnedSubtrees() : false;
       if (options.strictTextures) {
         throw unavailableErr;
       }
-      return meshCount;
+      return {
+        meshCount,
+        uploadedTextureIds,
+        failedTextures,
+        rolledBack,
+        spawnedRootNodes,
+      };
     }
 
-    let totalDecodedBytes = 0;
     for (const item of batch) {
       if (this.isDisposed()) {
         throw new Error("glTF texture loading aborted because OgreRoot was disposed");
       }
+      let reservedBytes = 0;
       try {
         const preflight = probeEncodedImageDimensions(item.encoded);
+        if (!preflight && isKnownProbedImageFormat(item.mime, item.encoded)) {
+          throw new Error(
+            `Corrupt or truncated image header for texture #${item.texId} (${item.mime || "known image format"}); rejected before decode`
+          );
+        }
         if (preflight) {
           const prePixels = preflight.width * preflight.height;
           const preBytes = prePixels * 4;
           if (
             preflight.width <= 0 ||
             preflight.height <= 0 ||
+            preflight.width > maxTextureDimension ||
+            preflight.height > maxTextureDimension ||
             prePixels > maxTexturePixels ||
-            totalDecodedBytes + preBytes > maxTotalDecodedBytes
+            this.residentDecodedTextureBytes + preBytes > maxTotalDecodedBytes
           ) {
             throw new Error(
               `Encoded texture #${item.texId} header (${preflight.width}x${preflight.height}, ${preBytes} decoded bytes) exceeds decoded pixel budget before decode`
             );
           }
+          // Reserve bytes across concurrent decodes before awaiting browser image decoding.
+          this.residentDecodedTextureBytes += preBytes;
+          reservedBytes = preBytes;
         }
         const safeCopy = new Uint8Array(item.encoded);
         const blob = new Blob([safeCopy], { type: item.mime || "image/png" });
@@ -234,11 +326,14 @@ export class SceneManager {
           }
           const pixels = bitmap.width * bitmap.height;
           const decodedBytes = pixels * 4;
+          const additionalBytes = Math.max(0, decodedBytes - reservedBytes);
           if (
             bitmap.width <= 0 ||
             bitmap.height <= 0 ||
+            bitmap.width > maxTextureDimension ||
+            bitmap.height > maxTextureDimension ||
             pixels > maxTexturePixels ||
-            totalDecodedBytes + decodedBytes > maxTotalDecodedBytes
+            this.residentDecodedTextureBytes + additionalBytes > maxTotalDecodedBytes
           ) {
             throw new Error(
               `Decoded texture #${item.texId} (${bitmap.width}x${bitmap.height}, ${decodedBytes} bytes) exceeds decoded pixel budget`
@@ -248,7 +343,6 @@ export class SceneManager {
           if (!rgba) {
             throw new Error(`Failed to extract RGBA pixels for texture #${item.texId}`);
           }
-          totalDecodedBytes += decodedBytes;
           this.bridge.replace_texture_rgba(
             item.texId,
             bitmap.width,
@@ -256,28 +350,59 @@ export class SceneManager {
             rgba,
             item.srgb
           );
+          if (decodedBytes >= reservedBytes) {
+            this.residentDecodedTextureBytes += decodedBytes - reservedBytes;
+          } else {
+            this.residentDecodedTextureBytes = Math.max(
+              0,
+              this.residentDecodedTextureBytes - (reservedBytes - decodedBytes)
+            );
+          }
+          reservedBytes = 0;
+          importDecodedBytes += decodedBytes;
+          uploadedTextureIds.push(item.texId);
         } finally {
           bitmap.close();
         }
       } catch (err) {
+        if (reservedBytes > 0) {
+          this.residentDecodedTextureBytes = Math.max(
+            0,
+            this.residentDecodedTextureBytes - reservedBytes
+          );
+        }
         if (this.isDisposed()) {
           throw err instanceof Error
             ? err
             : new Error("glTF texture loading aborted because OgreRoot was disposed");
         }
-        decodeErrors.push({ texId: item.texId, error: err });
+        failedTextures.push({ textureId: item.texId, error: err });
         options.onTextureError?.(item.texId, err);
       }
     }
 
-    if (decodeErrors.length > 0 && options.strictTextures) {
-      const summary = decodeErrors
-        .map((d) => `#${d.texId} (${d.error instanceof Error ? d.error.message : String(d.error)})`)
+    let rolledBack = false;
+    if (failedTextures.length > 0 && shouldRollbackOnFailure) {
+      rolledBack = rollbackSpawnedSubtrees();
+    }
+
+    if (failedTextures.length > 0 && options.strictTextures) {
+      const summary = failedTextures
+        .map(
+          (d) =>
+            `#${d.textureId} (${d.error instanceof Error ? d.error.message : String(d.error)})`
+        )
         .join(", ");
       throw new Error(`Failed to decode embedded glTF textures: ${summary}`);
     }
 
-    return meshCount;
+    return {
+      meshCount,
+      uploadedTextureIds,
+      failedTextures,
+      rolledBack,
+      spawnedRootNodes,
+    };
   }
 
   setEntityCastShadows(entityHandle: bigint, castShadows: boolean): boolean {
@@ -406,6 +531,52 @@ export class SceneManager {
   getSceneTreeText(maxLines = 28): string {
     return this.bridge.scene_tree_text(maxLines);
   }
+}
+
+/**
+ * Identifies whether an embedded image declares (or begins with the magic signature of) one of
+ * the formats validated fail-closed by `probeEncodedImageDimensions`.
+ */
+function isKnownProbedImageFormat(mime: string, bytes: Uint8Array): boolean {
+  const m = mime.trim().toLowerCase();
+  if (
+    m === "image/png" ||
+    m === "image/jpeg" ||
+    m === "image/jpg" ||
+    m === "image/webp" ||
+    m === "image/gif"
+  ) {
+    return true;
+  }
+  if (bytes.byteLength >= 4) {
+    // PNG magic
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      return true;
+    }
+    // JPEG SOI
+    if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+      return true;
+    }
+    // GIF magic
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+      return true;
+    }
+    // WebP RIFF....WEBP
+    if (
+      bytes.byteLength >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
