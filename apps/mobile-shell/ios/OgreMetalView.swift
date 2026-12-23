@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import ImageIO
 import QuartzCore
 import UIKit
 #if canImport(OgreMobileFFI)
@@ -114,12 +115,36 @@ public final class OgreMobileEngine {
         }
         guard meshCount >= 0 else { return meshCount }
 
+        let maxPixels = 4096 * 4096
+        let maxTotalDecodedBytes = 128 * 1024 * 1024
+        var totalDecodedBytes = 0
+
         for item in batch {
-            guard let cgImg = UIImage(data: item.encoded)?.cgImage else { continue }
+            guard let source = CGImageSourceCreateWithData(item.encoded as CFData, nil) else {
+                continue
+            }
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+               let preW = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+               let preH = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+               preW > 0, preH > 0 {
+                let (prePixels, pixOv) = preW.multipliedReportingOverflow(by: preH)
+                let (preBytes, bytesOv) = prePixels.multipliedReportingOverflow(by: 4)
+                if pixOv || bytesOv ||
+                    prePixels > maxPixels ||
+                    totalDecodedBytes + preBytes > maxTotalDecodedBytes {
+                    continue
+                }
+            }
+            guard let cgImg = CGImageSourceCreateImageAtIndex(source, 0, nil) else { continue }
             let width = cgImg.width
             let height = cgImg.height
-            guard width > 0, height > 0 else { continue }
-            var rgba = Data(count: width * height * 4)
+            let (pixels, pixOv) = width.multipliedReportingOverflow(by: height)
+            let (decodedBytes, bytesOv) = pixels.multipliedReportingOverflow(by: 4)
+            guard width > 0, height > 0,
+                  !pixOv, !bytesOv,
+                  pixels <= maxPixels,
+                  totalDecodedBytes + decodedBytes <= maxTotalDecodedBytes else { continue }
+            var rgba = Data(count: decodedBytes)
             let colorSpace = CGColorSpaceCreateDeviceRGB()
             let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
             let drawn = rgba.withUnsafeMutableBytes { rawBuf -> Bool in
@@ -152,13 +177,18 @@ public final class OgreMobileEngine {
                         i += 4
                     }
                 }
-                replaceTextureRgba(
+                let status = replaceTextureRgba(
                     textureId: item.texId,
                     width: UInt32(width),
                     height: UInt32(height),
                     rgbaData: rgba,
                     srgb: item.srgb
                 )
+                if status == -1 {
+                    // Engine handle was destroyed mid-decode; report aborted load rather than success.
+                    return -1
+                }
+                totalDecodedBytes += decodedBytes
             }
         }
         return meshCount
@@ -202,6 +232,17 @@ public final class OgreMobileEngine {
     @discardableResult
     public func playAnimation(clipIndex: UInt32, blendDurationSec: Float = 0.35) -> Int32 {
         withHandle(-1) { h in ogre_mobile_play_animation(h, clipIndex, blendDurationSec) }
+    }
+
+    @discardableResult
+    public func playSkeletonAnimation(
+        skinSlot: UInt32,
+        clipIndex: UInt32,
+        blendDurationSec: Float = 0.35
+    ) -> Int32 {
+        withHandle(-1) { h in
+            ogre_mobile_play_skeleton_animation(h, skinSlot, clipIndex, blendDurationSec)
+        }
     }
 
     public func pickScreenPoint(normX: Float, normY: Float) -> UInt64 {

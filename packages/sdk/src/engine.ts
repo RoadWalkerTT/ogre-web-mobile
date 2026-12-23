@@ -20,6 +20,8 @@ export class OgreRoot {
   readonly backend: GraphicsBackend;
   /** True when running on the headless/in-memory bridge without an active GPU renderer. */
   readonly isSimulated: boolean;
+  /** Active HTMLCanvasElement bound to this renderer (may differ from initial canvas after WebGL 2 fallback swap). */
+  readonly canvas: HTMLCanvasElement | null;
   private readonly bridge: WasmEngineBridge;
   private readonly sceneManager: SceneManager;
   private frameIndex = 0;
@@ -31,6 +33,7 @@ export class OgreRoot {
     const sceneName = options.sceneName ?? "DefaultScene";
     const width = options.canvas?.width || options.canvas?.clientWidth || 1280;
     const height = options.canvas?.height || options.canvas?.clientHeight || 720;
+    this.canvas = options.canvas ?? null;
 
     if (options.wasmEngine) {
       this.bridge = options.wasmEngine;
@@ -51,9 +54,11 @@ export class OgreRoot {
    *
    * Dual-bundle policy:
    * - Probes for a real WebGPU adapter before touching the canvas context.
-   * - Loads the slim `wasm-webgpu` bundle (~260 KB gzip) when WebGPU is available.
+   * - Loads the slim `wasm-webgpu` bundle (~263 KB gzip) when WebGPU is available.
    * - Falls back to `wasm-webgl` only when `preferredBackend === "auto"` and WebGPU is unavailable
-   *   or fails initialization; explicit `"webgpu"` requests fail fast without falling back.
+   *   or fails initialization; when a WebGPU attempt already touched the canvas, automatically swaps
+   *   in a fresh untainted `<canvas>` via `createFallbackCanvas` (or DOM replacement) so WebGL 2
+   *   context creation succeeds cleanly. Explicit `"webgpu"` requests fail fast without falling back.
    */
   static async create(options: EngineOptions): Promise<OgreRoot> {
     if (!options.canvas || (!options.loadWebGpuWasm && !options.loadWebGlWasm)) {
@@ -69,17 +74,26 @@ export class OgreRoot {
       loadWebGlWasm: options.loadWebGlWasm,
     });
 
+    let activeCanvas = options.canvas;
+    let webgpuCanvasTouched = false;
     let lastError: unknown;
+
     for (const step of plan) {
       try {
+        if (step.backend === "webgl2" && webgpuCanvasTouched) {
+          activeCanvas = replaceTaintedCanvas(activeCanvas, options.createFallbackCanvas);
+        }
         const mod = await step.load();
         await mod.default();
+        if (step.backend === "webgpu") {
+          webgpuCanvasTouched = true;
+        }
         const engine = await mod.WasmOgreEngine.create_with_canvas(
-          options.canvas,
+          activeCanvas,
           sceneName,
           step.backend
         );
-        return new OgreRoot({ ...options, wasmEngine: engine });
+        return new OgreRoot({ ...options, canvas: activeCanvas, wasmEngine: engine });
       } catch (err) {
         lastError = err;
       }
@@ -198,4 +212,26 @@ export class OgreRoot {
     this.stopRenderingLoop();
     this.bridge.free?.();
   }
+}
+
+function replaceTaintedCanvas(
+  failedCanvas: HTMLCanvasElement,
+  customFactory?: (failedCanvas: HTMLCanvasElement) => HTMLCanvasElement
+): HTMLCanvasElement {
+  if (customFactory) {
+    return customFactory(failedCanvas);
+  }
+  if (typeof document !== "undefined" && failedCanvas.parentNode) {
+    const fresh = document.createElement("canvas");
+    fresh.id = failedCanvas.id;
+    fresh.className = failedCanvas.className;
+    fresh.style.cssText = failedCanvas.style.cssText;
+    fresh.width = failedCanvas.width;
+    fresh.height = failedCanvas.height;
+    failedCanvas.parentNode.replaceChild(fresh, failedCanvas);
+    return fresh;
+  }
+  throw new Error(
+    "WebGPU initialization failed after acquiring canvas context; supply createFallbackCanvas (or mount the canvas in DOM) to fall back to WebGL 2 on a fresh canvas."
+  );
 }

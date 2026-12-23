@@ -297,7 +297,7 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
       );
       assert.equal(reported.length, 1);
 
-      // Verify dispose mid-decode aborts cleanly without touching freed WASM bridge.
+      // Verify dispose mid-decode aborts explicitly (rejects cancellation) without touching freed WASM bridge.
       let releaseBitmap!: () => void;
       (globalThis as Record<string, unknown>).createImageBitmap = () =>
         new Promise((resolve) => {
@@ -307,7 +307,7 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
       const inFlight = sm.loadGltfWithTextures(makeTexturedGlb(0xdd));
       root.dispose();
       releaseBitmap();
-      await inFlight;
+      await assert.rejects(() => inFlight, /disposed/);
       assert.equal(uploadedTexIds.length, countBeforeDispose);
     } finally {
       if (origCreateBitmap === undefined) {
@@ -321,5 +321,320 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
         (globalThis as Record<string, unknown>).OffscreenCanvas = origOffscreen;
       }
     }
+  });
+
+  it("imports 8,192-deep valid glTF iteratively, rejects oversized sparse accessor before allocation, rejects strictTextures without decoder, and aligns disjoint multi-skin clips in real WASM", async (t) => {
+    if (!existsSync(wasmBinaryPath) || !existsSync(wasmJsPath)) {
+      t.skip("WASM artifact not built yet; run ./scripts/build-wasm.sh");
+      return;
+    }
+
+    const wasmBytes = readFileSync(wasmBinaryPath);
+    const mod = (await import(pathToFileURL(wasmJsPath).href)) as unknown as {
+      initSync: (opts: { module: BufferSource }) => { memory?: WebAssembly.Memory };
+      WasmOgreEngine: new (sceneName: string, width: number, height: number) => WasmEngineBridge;
+    };
+    const instance = mod.initSync({ module: wasmBytes });
+
+    const packGlb = (jsonObj: unknown, bin: Uint8Array): Uint8Array => {
+      const jsonBytes = new TextEncoder().encode(JSON.stringify(jsonObj));
+      const jsonPadLen = (jsonBytes.length + 3) & ~3;
+      const binPadLen = (bin.length + 3) & ~3;
+      const total = 12 + 8 + jsonPadLen + 8 + binPadLen;
+      const out = new Uint8Array(total);
+      const dv = new DataView(out.buffer);
+      out.set([0x67, 0x6c, 0x54, 0x46], 0);
+      dv.setUint32(4, 2, true);
+      dv.setUint32(8, total, true);
+      dv.setUint32(12, jsonPadLen, true);
+      dv.setUint32(16, 0x4e4f534a, true);
+      out.set(jsonBytes, 20);
+      out.fill(0x20, 20 + jsonBytes.length, 20 + jsonPadLen);
+      const binChunkOff = 20 + jsonPadLen;
+      dv.setUint32(binChunkOff, binPadLen, true);
+      dv.setUint32(binChunkOff + 4, 0x004e4942, true);
+      out.set(bin, binChunkOff + 8);
+      return out;
+    };
+
+    // 1) P1-2: Oversized sparse accessor (2,000,001 vertices in <600 B GLB) must reject preflight
+    // with zero/negligible WASM linear memory growth (never ~23 MiB).
+    const sparseEngine = new mod.WasmOgreEngine("SparseBudgetScene", 640, 360);
+    const sparseRoot = new OgreRoot({ wasmEngine: sparseEngine });
+    const sparseSm = sparseRoot.getSceneManager();
+
+    const sparseBin = new Uint8Array(16);
+    const sparseGlb = packGlb(
+      {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ name: "SparseBomb", mesh: 0 }],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+        buffers: [{ byteLength: 16 }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: 4 },
+          { buffer: 0, byteOffset: 4, byteLength: 12 },
+        ],
+        accessors: [
+          {
+            componentType: 5126,
+            count: 2_000_001,
+            type: "VEC3",
+            min: [0, 0, 0],
+            max: [0, 0, 0],
+            sparse: {
+              count: 1,
+              indices: { bufferView: 0, componentType: 5125 },
+              values: { bufferView: 1 },
+            },
+          },
+        ],
+      },
+      sparseBin
+    );
+
+    const memBefore = instance.memory?.buffer.byteLength ?? 0;
+    assert.throws(() => sparseSm.loadGltf(sparseGlb), /exceeds import budget/);
+    const memAfter = instance.memory?.buffer.byteLength ?? 0;
+    assert.ok(
+      memAfter - memBefore <= 65_536,
+      `expected negligible WASM memory growth on rejected sparse accessor, grew by ${memAfter - memBefore} bytes`
+    );
+
+    // 2) P1-1: 8,192-deep valid chain must import AND render in real WASM without stack overflow.
+    const depth = 8_192;
+    const chainNodes = Array.from({ length: depth }, (_, i) =>
+      i + 1 < depth ? { name: `D${i}`, children: [i + 1] } : { name: `D${i}` }
+    );
+    const deepGlb = packGlb(
+      {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: chainNodes,
+      },
+      new Uint8Array(0)
+    );
+    assert.equal(sparseSm.loadGltf(deepGlb), 0);
+    const stats = sparseRoot.renderOneFrame();
+    assert.equal(stats.activeNodes, depth + 1);
+    const summary = sparseSm.getSceneTreeText(12);
+    assert.ok(summary.includes("D0"));
+    sparseRoot.dispose();
+
+    // 3) P2-2: Embedded PNG + strictTextures: true in Node (no createImageBitmap) MUST reject.
+    const triPos = new Float32Array([0, 0.5, 0, -0.5, -0.5, 0, 0.5, -0.5, 0]);
+    const triBin = new Uint8Array(triPos.buffer.slice(0));
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const texCombined = new Uint8Array(triBin.length + pngBytes.length);
+    texCombined.set(triBin, 0);
+    texCombined.set(pngBytes, triBin.length);
+    const texGlb = packGlb(
+      {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ name: "StrictPngNode", mesh: 0 }],
+        images: [{ mimeType: "image/png", bufferView: 1 }],
+        textures: [{ source: 0 }],
+        materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+        buffers: [{ byteLength: texCombined.length }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: triBin.length },
+          { buffer: 0, byteOffset: triBin.length, byteLength: pngBytes.length },
+        ],
+        accessors: [
+          {
+            bufferView: 0,
+            componentType: 5126,
+            count: 3,
+            type: "VEC3",
+            min: [-0.5, -0.5, 0],
+            max: [0.5, 0.5, 0],
+          },
+        ],
+      },
+      texCombined
+    );
+    const strictEngine = new mod.WasmOgreEngine("StrictWasmScene", 640, 360);
+    const strictRoot = new OgreRoot({ wasmEngine: strictEngine });
+    const strictSm = strictRoot.getSceneManager();
+    const reportedIds: number[] = [];
+    await assert.rejects(
+      () =>
+        strictSm.loadGltfWithTextures(texGlb, undefined, {
+          strictTextures: true,
+          onTextureError: (id) => reportedIds.push(id),
+        }),
+      /unavailable/
+    );
+    assert.equal(reportedIds.length, 1);
+
+    // 4) S2-2: Multi-skin disjoint clips keep 1-to-1 slot indices & support per-skeleton playback.
+    const times = new Float32Array([0.0, 1.0]);
+    const tA = new Float32Array([0, 0, 0, 5, 0, 0]);
+    const tB = new Float32Array([0, 0, 0, 0, 8, 0]);
+    const skinBin = new Uint8Array(triBin.length + 8 + 24 + 24);
+    skinBin.set(triBin, 0);
+    skinBin.set(new Uint8Array(times.buffer), 36);
+    skinBin.set(new Uint8Array(tA.buffer), 44);
+    skinBin.set(new Uint8Array(tB.buffer), 68);
+    const multiSkinGlb = packGlb(
+      {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0, 1, 2, 3] }],
+        nodes: [
+          { name: "Skin0J0" },
+          { name: "Skin1J0" },
+          { name: "Mesh0", mesh: 0, skin: 0 },
+          { name: "Mesh1", mesh: 0, skin: 1 },
+        ],
+        skins: [
+          { name: "S0", joints: [0] },
+          { name: "S1", joints: [1] },
+        ],
+        animations: [
+          {
+            name: "OnlySkin0",
+            samplers: [{ input: 1, output: 2, interpolation: "LINEAR" }],
+            channels: [{ sampler: 0, target: { node: 0, path: "translation" } }],
+          },
+          {
+            name: "OnlySkin1",
+            samplers: [{ input: 1, output: 3, interpolation: "LINEAR" }],
+            channels: [{ sampler: 0, target: { node: 1, path: "translation" } }],
+          },
+        ],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+        buffers: [{ byteLength: skinBin.length }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: 36 },
+          { buffer: 0, byteOffset: 36, byteLength: 8 },
+          { buffer: 0, byteOffset: 44, byteLength: 24 },
+          { buffer: 0, byteOffset: 68, byteLength: 24 },
+        ],
+        accessors: [
+          {
+            bufferView: 0,
+            componentType: 5126,
+            count: 3,
+            type: "VEC3",
+            min: [-0.5, -0.5, 0],
+            max: [0.5, 0.5, 0],
+          },
+          { bufferView: 1, componentType: 5126, count: 2, type: "SCALAR", min: [0], max: [1] },
+          { bufferView: 2, componentType: 5126, count: 2, type: "VEC3" },
+          { bufferView: 3, componentType: 5126, count: 2, type: "VEC3" },
+        ],
+      },
+      skinBin
+    );
+    assert.equal(strictSm.loadGltf(multiSkinGlb), 1);
+    assert.equal(strictSm.getSkeletonCount(), 2);
+    assert.equal(strictSm.playAnimation(0, 0), true);
+    assert.equal(strictSm.playAnimation(1, 0), true);
+    assert.equal(strictSm.playSkeletonAnimation(1, 0, 0), true);
+    assert.equal(strictSm.playSkeletonAnimation(2, 1, 0), true);
+    assert.equal(strictSm.playSkeletonAnimation(3, 0, 0), false);
+    assert.equal(strictSm.stepAnimation(0.5), 2);
+    strictRoot.dispose();
+  });
+
+  it("verifies wasm-webgl bundle rejects oversized sparse accessor preflight and imports 8,192-deep glTF chain iteratively", async (t) => {
+    const webglDir = resolve(currentDir, "../wasm-webgl");
+    const webglBinaryPath = resolve(webglDir, "ogre_wasm_bg.wasm");
+    const webglJsPath = resolve(webglDir, "ogre_wasm.js");
+    if (!existsSync(webglBinaryPath) || !existsSync(webglJsPath)) {
+      t.skip("WebGL WASM artifact not built yet; run ./scripts/build-wasm.sh");
+      return;
+    }
+
+    const wasmBytes = readFileSync(webglBinaryPath);
+    const mod = (await import(pathToFileURL(webglJsPath).href)) as unknown as {
+      initSync: (opts: { module: BufferSource }) => { memory?: WebAssembly.Memory };
+      WasmOgreEngine: new (sceneName: string, width: number, height: number) => WasmEngineBridge;
+    };
+    const instance = mod.initSync({ module: wasmBytes });
+    const engine = new mod.WasmOgreEngine("WebGlBudgetScene", 640, 360);
+    const root = new OgreRoot({ wasmEngine: engine });
+    const sm = root.getSceneManager();
+
+    const packGlb = (jsonObj: unknown, bin: Uint8Array): Uint8Array => {
+      const jsonBytes = new TextEncoder().encode(JSON.stringify(jsonObj));
+      const jsonPadLen = (jsonBytes.length + 3) & ~3;
+      const binPadLen = (bin.length + 3) & ~3;
+      const total = 12 + 8 + jsonPadLen + 8 + binPadLen;
+      const out = new Uint8Array(total);
+      const dv = new DataView(out.buffer);
+      out.set([0x67, 0x6c, 0x54, 0x46], 0);
+      dv.setUint32(4, 2, true);
+      dv.setUint32(8, total, true);
+      dv.setUint32(12, jsonPadLen, true);
+      dv.setUint32(16, 0x4e4f534a, true);
+      out.set(jsonBytes, 20);
+      out.fill(0x20, 20 + jsonBytes.length, 20 + jsonPadLen);
+      const binChunkOff = 20 + jsonPadLen;
+      dv.setUint32(binChunkOff, binPadLen, true);
+      dv.setUint32(binChunkOff + 4, 0x004e4942, true);
+      out.set(bin, binChunkOff + 8);
+      return out;
+    };
+
+    const sparseGlb = packGlb(
+      {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ name: "SparseBombWebGl", mesh: 0 }],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+        buffers: [{ byteLength: 16 }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: 4 },
+          { buffer: 0, byteOffset: 4, byteLength: 12 },
+        ],
+        accessors: [
+          {
+            componentType: 5126,
+            count: 2_000_001,
+            type: "VEC3",
+            min: [0, 0, 0],
+            max: [0, 0, 0],
+            sparse: {
+              count: 1,
+              indices: { bufferView: 0, componentType: 5125 },
+              values: { bufferView: 1 },
+            },
+          },
+        ],
+      },
+      new Uint8Array(16)
+    );
+    const memBefore = instance.memory?.buffer.byteLength ?? 0;
+    assert.throws(() => sm.loadGltf(sparseGlb), /exceeds import budget/);
+    const memAfter = instance.memory?.buffer.byteLength ?? 0;
+    assert.ok(
+      memAfter - memBefore <= 65_536,
+      `expected negligible wasm-webgl memory growth on rejected sparse accessor, grew by ${memAfter - memBefore} bytes`
+    );
+
+    const depth = 8_192;
+    const deepGlb = packGlb(
+      {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: Array.from({ length: depth }, (_, i) =>
+          i + 1 < depth ? { name: `W${i}`, children: [i + 1] } : { name: `W${i}` }
+        ),
+      },
+      new Uint8Array(0)
+    );
+    assert.equal(sm.loadGltf(deepGlb), 0);
+    const stats = root.renderOneFrame();
+    assert.equal(stats.activeNodes, depth + 1);
+    root.dispose();
   });
 });
