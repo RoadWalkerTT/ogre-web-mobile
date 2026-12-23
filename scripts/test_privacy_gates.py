@@ -62,6 +62,46 @@ class PrivacyTests(unittest.TestCase):
             self.assertNotIn(synthetic_home(),r.stdout+r.stderr)
             self.assertIn(b"redacted",r.stdout)
 
+class RustflagsShellTests(unittest.TestCase):
+    def run_flags(self, overrides=None, extra=()):
+        # Run the platform's actual Bash under strict mode. Override only
+        # when reproducing a historical shell version locally.
+        shell=os.environ.get("OGRE_TEST_BASH", "/bin/bash")
+        env={"PATH": os.environ["PATH"], "HOME": "/build-home",
+             "ROOT_DIR": "/project", "CARGO_HOME": "/cargo-input",
+             "RUSTUP_HOME": "/rustup-input", "CARGO_TARGET_DIR": "/target-input"}
+        env.update(overrides or {})
+        result=subprocess.run([shell,"-c",
+            'set -euo pipefail; source "$1"; shift; '
+            'ogre_privacy_rustflags aarch64-apple-ios "$@"; '
+            'printf "%s" "$CARGO_ENCODED_RUSTFLAGS"',
+            "privacy-test",str(SCRIPTS/"privacy-rustflags.sh"),*extra],
+            env=env,capture_output=True,check=True)
+        return result.stdout.decode().split(chr(31))
+
+    def test_unset_empty_and_whitespace_only_flags_under_nounset(self):
+        for overrides in ({}, {"RUSTFLAGS":""}, {"RUSTFLAGS":"  	  "}):
+            with self.subTest(overrides=overrides):
+                flags=self.run_flags(overrides)
+                self.assertIn("--remap-path-prefix=/build-home=/build-home",flags)
+                self.assertIn("--remap-path-prefix=/project=/ogre-src",flags)
+                self.assertTrue(all(flags))
+
+    def test_preserve_configured_flags_and_append_linker_option(self):
+        cases=({"RUSTFLAGS":"-C opt-level=2"},
+               {"CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS":"-C opt-level=2"},
+               {"CARGO_ENCODED_RUSTFLAGS":"-C"+chr(31)+"opt-level=2"})
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                flags=self.run_flags(overrides,("-C","link-arg=-Wl,-z,max-page-size=16384"))
+                self.assertEqual(flags[:2],["-C","opt-level=2"])
+                self.assertEqual(flags[-2:],["-C","link-arg=-Wl,-z,max-page-size=16384"])
+
+    def test_remap_flags_preserve_spaces_in_paths(self):
+        flags=self.run_flags({"ROOT_DIR":"/project with spaces"})
+        self.assertIn("--remap-path-prefix=/project with spaces=/ogre-src",flags)
+
+
 class ReleaseGateTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()

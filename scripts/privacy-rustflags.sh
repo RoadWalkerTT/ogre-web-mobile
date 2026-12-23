@@ -14,9 +14,14 @@ ogre_privacy_rustflags() {
     target_var="CARGO_TARGET_${target_key}_RUSTFLAGS"
     read -r -a flags <<< "${RUSTFLAGS:-${!target_var:-}}"
     encoded=""
-    for flag in "${flags[@]}"; do
-      encoded+="${encoded:+${sep}}${flag}"
-    done
+    # Bash 3.2 (the default macOS shell) treats an empty array expansion
+    # as an unbound variable under set -u. Test the first element safely
+    # before expanding the array; read -a creates contiguous indices.
+    if [[ "${flags[0]+present}" == present ]]; then
+      for flag in "${flags[@]}"; do
+        encoded+="${encoded:+${sep}}${flag}"
+      done
+    fi
   fi
   # More specific replacements follow broad HOME mapping (rustc uses last match).
   for path in "${HOME:-}" "${ROOT_DIR}" "${CARGO_HOME:-${HOME}/.cargo}" "${RUSTUP_HOME:-${HOME}/.rustup}" "${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"; do
