@@ -116,6 +116,7 @@ fn build_16_joint_rig() -> (Skeleton, Vec<AnimationClip>) {
                 time_sec: 0.0,
                 value: Vec3::ONE,
             }],
+            ..AnimationChannel::default()
         })
         .collect();
     let clip = AnimationClip {

@@ -1,4 +1,4 @@
-import type { GraphicsBackend, WasmEngineBridge } from "./types.js";
+import type { GraphicsBackend, WasmEngineBridge, WasmModuleExports } from "./types.js";
 
 /**
  * Checks whether the current browser exposes the WebGPU API (`navigator.gpu`).
@@ -12,7 +12,93 @@ export function hasBrowserWebGpu(): boolean {
 }
 
 /**
+ * Probes whether the current Window or Worker runtime can acquire an actual WebGPU adapter
+ * before touching any Canvas or OffscreenCanvas context.
+ */
+export async function probeBrowserWebGpuAdapter(): Promise<boolean> {
+  if (!hasBrowserWebGpu()) {
+    return false;
+  }
+  try {
+    const gpu = (
+      navigator as Navigator & {
+        gpu?: {
+          requestAdapter?: (opts?: { powerPreference?: string }) => Promise<unknown | null>;
+        };
+      }
+    ).gpu;
+    if (!gpu || typeof gpu.requestAdapter !== "function") {
+      return false;
+    }
+    const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
+    if (adapter !== null && adapter !== undefined) {
+      return true;
+    }
+    const fallback = await gpu.requestAdapter();
+    return fallback !== null && fallback !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+export interface WebBackendLoaderStep {
+  readonly backend: "webgpu" | "webgl2";
+  readonly load: () => Promise<WasmModuleExports>;
+}
+
+/**
+ * Shared dual-bundle backend selection policy for both `OgreRoot.create` and `attachOgreWorkerHost`.
+ *
+ * - `"webgpu"`: strictly requires a live WebGPU adapter and `loadWebGpuWasm` (never silently falls back).
+ * - `"webgl2"`: strictly requires `loadWebGlWasm`.
+ * - `"auto"`: selects `loadWebGpuWasm` when a WebGPU adapter was probed (with optional `loadWebGlWasm`
+ *   secondary fallback), or goes directly to `loadWebGlWasm` without touching WebGPU when unavailable.
+ */
+export function resolveWebBackendPlan(
+  preferred: "auto" | "webgpu" | "webgl2",
+  hasWebGpuAdapter: boolean,
+  loaders: {
+    loadWebGpuWasm?: (() => Promise<WasmModuleExports>) | undefined;
+    loadWebGlWasm?: (() => Promise<WasmModuleExports>) | undefined;
+  }
+): WebBackendLoaderStep[] {
+  if (preferred === "webgpu") {
+    if (!loaders.loadWebGpuWasm) {
+      throw new Error("WebGPU backend requested, but loadWebGpuWasm loader was not provided.");
+    }
+    if (!hasWebGpuAdapter) {
+      throw new Error(
+        "WebGPU backend requested, but WebGPU is unavailable or no GPU adapter was found in this browser."
+      );
+    }
+    return [{ backend: "webgpu", load: loaders.loadWebGpuWasm }];
+  }
+
+  if (preferred === "webgl2") {
+    if (!loaders.loadWebGlWasm) {
+      throw new Error("WebGL 2 backend requested, but loadWebGlWasm loader was not provided.");
+    }
+    return [{ backend: "webgl2", load: loaders.loadWebGlWasm }];
+  }
+
+  const plan: WebBackendLoaderStep[] = [];
+  if (hasWebGpuAdapter && loaders.loadWebGpuWasm) {
+    plan.push({ backend: "webgpu", load: loaders.loadWebGpuWasm });
+  }
+  if (loaders.loadWebGlWasm) {
+    plan.push({ backend: "webgl2", load: loaders.loadWebGlWasm });
+  }
+  if (plan.length === 0) {
+    throw new Error(
+      "No compatible GPU backend loader is available (WebGPU adapter unavailable and loadWebGlWasm was not provided)."
+    );
+  }
+  return plan;
+}
+
+/**
  * Detects browser graphics capability following OgreWM's WebGPU -> WebGL 2 fallback policy.
+ * Note: reports detected capability only; active renderer state is always read from the engine bridge.
  */
 export function detectWebGraphicsBackend(
   canvas?: HTMLCanvasElement,
@@ -24,6 +110,10 @@ export function detectWebGraphicsBackend(
 
   if ((preferred === "auto" || preferred === "webgpu") && hasBrowserWebGpu()) {
     return "webgpu";
+  }
+
+  if (preferred === "webgpu") {
+    return "headless";
   }
 
   const gl2 = canvas.getContext("webgl2");
@@ -327,7 +417,11 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
   pick_entity_at_screen(_normX: number, _normY: number): string {
     const first = this.entities.entries().next().value;
     if (!first) return "";
-    return `${first[1].name}|${first[0].toString()}|5.000`;
+    return JSON.stringify({
+      name: first[1].name,
+      entity: first[0].toString(),
+      distance: 5.0,
+    });
   }
 
   set_mesh_morph_weight(_meshId: number, _weight: number): boolean {

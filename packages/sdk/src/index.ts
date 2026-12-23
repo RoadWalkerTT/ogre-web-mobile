@@ -26,12 +26,16 @@ export {
   hasBrowserWebGpu,
   InMemoryEngineBridge,
   parseBackendKind,
+  probeBrowserWebGpuAdapter,
+  resolveWebBackendPlan,
 } from "./wasm-bridge.js";
+export type { WebBackendLoaderStep } from "./wasm-bridge.js";
 export type {
   CompositorOptions,
   EngineOptions,
   EnvironmentPresetName,
   FrameStats,
+  GltfTextureLoadOptions,
   GraphicsBackend,
   RayPickHit,
   Vec3Tuple,

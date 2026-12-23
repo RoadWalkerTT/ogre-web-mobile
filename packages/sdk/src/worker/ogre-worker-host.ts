@@ -3,6 +3,10 @@ import type {
   WasmEngineBridge,
   WasmModuleExports,
 } from "../types.js";
+import {
+  probeBrowserWebGpuAdapter,
+  resolveWebBackendPlan,
+} from "../wasm-bridge.js";
 import type {
   OgreWorkerInboundMessage,
   OgreWorkerOutboundMessage,
@@ -19,19 +23,33 @@ export interface WorkerScopeLike {
 }
 
 export interface OgreWorkerHostOptions {
-  loadWebGpuWasm: () => Promise<WasmModuleExports>;
+  loadWebGpuWasm?: () => Promise<WasmModuleExports>;
   loadWebGlWasm?: () => Promise<WasmModuleExports>;
+  /** Optional adapter probe override for deterministic tests; defaults to `probeBrowserWebGpuAdapter`. */
+  probeWebGpuAdapter?: () => Promise<boolean>;
   sceneName?: string;
 }
+
+type WorkerHostState = "idle" | "initializing" | "ready" | "disposed";
 
 /**
  * Attaches an OgreWM rendering engine inside a dedicated Web Worker, driving an `OffscreenCanvas`
  * via `WasmOgreEngine.create_with_offscreen_canvas` without blocking the main UI thread.
+ *
+ * Lifecycle guarantees:
+ * - Explicit `idle -> initializing -> ready -> disposed` state machine; duplicate `init` is rejected.
+ * - `dispose` wins every race: if received mid-initialization, any late-created WASM engine is
+ *   immediately freed and neither `"ready"` nor the frame loop will start.
+ * - Pre-ready `resize`, `orbit`, `compositor`, and `debug` messages are buffered and flushed on ready.
+ * - Shares `resolveWebBackendPlan` with `OgreRoot.create` so `auto` selects `loadWebGlWasm` cleanly
+ *   when WebGPU is absent or fails initialization.
  */
 export function attachOgreWorkerHost(
   scope: WorkerScopeLike,
   options: OgreWorkerHostOptions
 ): void {
+  let state: WorkerHostState = "idle";
+  let initGeneration = 0;
   let engine: WasmEngineBridge | null = null;
   let running = false;
   let rafId = 0;
@@ -42,6 +60,22 @@ export function attachOgreWorkerHost(
   let lastTime = 0;
   let smoothedFps = 60;
   let frameCounter = 0;
+
+  let pendingResize: { width: number; height: number } | null = null;
+  let pendingCompositor: CompositorOptions | null = null;
+  let pendingDebug: { wireframeAabb: boolean; lightGizmos: boolean } | null = null;
+
+  const cancelLoop = () => {
+    running = false;
+    if (rafId) {
+      if (usingRaf && typeof scope.cancelAnimationFrame === "function") {
+        scope.cancelAnimationFrame(rafId);
+      } else if (!usingRaf) {
+        clearTimeout(rafId);
+      }
+      rafId = 0;
+    }
+  };
 
   const updateOrbitCamera = () => {
     if (!engine) return;
@@ -79,7 +113,7 @@ export function attachOgreWorkerHost(
   };
 
   const tick = (now: number) => {
-    if (!running || !engine) return;
+    if (state !== "ready" || !running || !engine) return;
     try {
       const dt = lastTime > 0 ? Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000)) : 0.016;
       lastTime = now;
@@ -96,9 +130,11 @@ export function attachOgreWorkerHost(
           instances: engine.last_instance_count(),
         });
       }
-      scheduleNext(tick);
+      if (state === "ready" && running) {
+        scheduleNext(tick);
+      }
     } catch (err) {
-      running = false;
+      cancelLoop();
       scope.postMessage({
         type: "error",
         message: err instanceof Error ? err.message : String(err),
@@ -108,42 +144,150 @@ export function attachOgreWorkerHost(
 
   scope.addEventListener("message", (ev) => {
     const msg = ev.data;
+
+    if (msg.type === "dispose") {
+      initGeneration += 1;
+      state = "disposed";
+      pendingResize = null;
+      pendingCompositor = null;
+      pendingDebug = null;
+      cancelLoop();
+      if (engine) {
+        engine.free?.();
+        engine = null;
+      }
+      return;
+    }
+
     if (msg.type === "init") {
+      if (state !== "idle") {
+        scope.postMessage({
+          type: "error",
+          message: `Worker host cannot accept init while in state '${state}'`,
+        });
+        return;
+      }
+
+      state = "initializing";
+      const myGen = ++initGeneration;
+
       void (async () => {
         try {
           const pref = msg.preferredBackend ?? "auto";
-          const loader =
-            pref === "webgl2" && options.loadWebGlWasm
-              ? options.loadWebGlWasm
-              : options.loadWebGpuWasm;
-          const mod = await loader();
-          await mod.default();
-          const factory = mod.WasmOgreEngine.create_with_offscreen_canvas;
-          if (typeof factory !== "function") {
-            throw new Error("Compiled WASM module does not export create_with_offscreen_canvas");
+          const probe = options.probeWebGpuAdapter ?? probeBrowserWebGpuAdapter;
+          const hasWebGpuAdapter = pref === "webgl2" ? false : await probe();
+          if (state !== "initializing" || myGen !== initGeneration) {
+            return;
           }
+
+          const plan = resolveWebBackendPlan(pref, hasWebGpuAdapter, {
+            loadWebGpuWasm: options.loadWebGpuWasm,
+            loadWebGlWasm: options.loadWebGlWasm,
+          });
+
           msg.canvas.width = Math.max(1, msg.width);
           msg.canvas.height = Math.max(1, msg.height);
-          engine = await factory(
-            msg.canvas,
-            options.sceneName ?? "WorkerOffscreenScene",
-            pref
-          );
+
+          let createdEngine: WasmEngineBridge | null = null;
+          let lastErr: unknown;
+
+          for (const step of plan) {
+            if (state !== "initializing" || myGen !== initGeneration) {
+              return;
+            }
+            try {
+              const mod = await step.load();
+              if (state !== "initializing" || myGen !== initGeneration) {
+                return;
+              }
+              await mod.default();
+              if (state !== "initializing" || myGen !== initGeneration) {
+                return;
+              }
+              const factory = mod.WasmOgreEngine.create_with_offscreen_canvas;
+              if (typeof factory !== "function") {
+                throw new Error(
+                  "Compiled WASM module does not export create_with_offscreen_canvas"
+                );
+              }
+              const candidate = await factory(
+                msg.canvas,
+                options.sceneName ?? "WorkerOffscreenScene",
+                step.backend
+              );
+              if (state !== "initializing" || myGen !== initGeneration) {
+                candidate.free?.();
+                return;
+              }
+              createdEngine = candidate;
+              break;
+            } catch (err) {
+              lastErr = err;
+            }
+          }
+
+          if (!createdEngine) {
+            throw lastErr instanceof Error
+              ? lastErr
+              : new Error(`Worker initialization failed: ${String(lastErr)}`);
+          }
+
+          engine = createdEngine;
+          state = "ready";
+
+          if (pendingResize) {
+            engine.resize(Math.max(1, pendingResize.width), Math.max(1, pendingResize.height));
+            pendingResize = null;
+          }
+          if (pendingCompositor) {
+            applyCompositor(pendingCompositor);
+            pendingCompositor = null;
+          }
+          if (pendingDebug) {
+            engine.set_debug_draw_flags(pendingDebug.wireframeAabb, pendingDebug.lightGizmos);
+            pendingDebug = null;
+          }
           updateOrbitCamera();
+
           running = true;
           scope.postMessage({ type: "ready", backend: engine.backend_name() });
           scheduleNext(tick);
         } catch (err) {
-          scope.postMessage({
-            type: "error",
-            message: err instanceof Error ? err.message : String(err),
-          });
+          if (state === "initializing" && myGen === initGeneration) {
+            state = "idle";
+            scope.postMessage({
+              type: "error",
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
       })();
       return;
     }
 
-    if (!engine) return;
+    if (state === "disposed") return;
+
+    if (state === "initializing") {
+      switch (msg.type) {
+        case "resize":
+          pendingResize = { width: Math.max(1, msg.width), height: Math.max(1, msg.height) };
+          break;
+        case "orbit":
+          yaw += msg.deltaYaw;
+          pitch += msg.deltaPitch;
+          distance += msg.zoomDelta;
+          break;
+        case "compositor":
+          pendingCompositor = msg.options;
+          break;
+        case "debug":
+          pendingDebug = { wireframeAabb: msg.wireframeAabb, lightGizmos: msg.lightGizmos };
+          break;
+      }
+      return;
+    }
+
+    if (state !== "ready" || !engine) return;
 
     switch (msg.type) {
       case "resize":
@@ -160,19 +304,6 @@ export function attachOgreWorkerHost(
         break;
       case "debug":
         engine.set_debug_draw_flags(msg.wireframeAabb, msg.lightGizmos);
-        break;
-      case "dispose":
-        running = false;
-        if (rafId) {
-          if (usingRaf && typeof scope.cancelAnimationFrame === "function") {
-            scope.cancelAnimationFrame(rafId);
-          } else if (!usingRaf) {
-            clearTimeout(rafId);
-          }
-          rafId = 0;
-        }
-        engine.free?.();
-        engine = null;
         break;
     }
   });

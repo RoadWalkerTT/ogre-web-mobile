@@ -178,6 +178,13 @@ export interface RayPickHit {
   readonly distance: number;
 }
 
+export interface GltfTextureLoadOptions {
+  /** Invoked when an embedded glTF image fails to decode or upload. */
+  onTextureError?: (textureId: number, error: unknown) => void;
+  /** When true, rejects `loadGltfWithTextures` if any embedded texture fails to decode. */
+  strictTextures?: boolean;
+}
+
 export interface FrameStats {
   readonly frameIndex: number;
   readonly queuedDrawCalls: number;

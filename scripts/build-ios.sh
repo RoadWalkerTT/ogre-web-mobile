@@ -7,8 +7,8 @@ OUT_DIR="${ROOT_DIR}/apps/mobile-shell/ios/build"
 
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
-cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release --target aarch64-apple-ios
-cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release --target aarch64-apple-ios-sim
+cargo build --locked --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release --target aarch64-apple-ios
+cargo build --locked --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release --target aarch64-apple-ios-sim
 
 cp "${ROOT_DIR}/apps/mobile-shell/ios/OgreMobile.h" "${INCLUDE_DIR}/OgreMobile.h"
 

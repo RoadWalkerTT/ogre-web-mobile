@@ -140,6 +140,7 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
     };
 
     attachOgreWorkerHost(fakeScope, {
+      probeWebGpuAdapter: async () => true,
       loadWebGpuWasm: async () => ({
         default: async () => undefined,
         WasmOgreEngine: Object.assign(
@@ -293,5 +294,230 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
     unsubscribe();
     client.dispose();
     assert.equal(terminated, true);
+  });
+
+  it("reports headless backend on simulated bridge and rejects webgpu-only when unavailable", async () => {
+    // Even if a canvas reports WebGL2 capability, a headless OgreRoot must NOT misreport webgl2.
+    const glCapableCanvas = {
+      width: 640,
+      height: 360,
+      clientWidth: 640,
+      clientHeight: 360,
+      getContext: (kind: string) => (kind === "webgl2" ? {} : null),
+    } as unknown as HTMLCanvasElement;
+
+    const simulated = new OgreRoot({ canvas: glCapableCanvas, sceneName: "SimTest" });
+    assert.equal(simulated.backend, "headless");
+    assert.equal(simulated.isSimulated, true);
+
+    // Explicit `preferredBackend: "webgpu"` must fail cleanly when navigator.gpu is absent,
+    // never silently falling back to loadWebGlWasm.
+    let webglCalled = false;
+    await assert.rejects(
+      () =>
+        OgreRoot.create({
+          canvas: glCapableCanvas,
+          preferredBackend: "webgpu",
+          loadWebGpuWasm: async () => {
+            throw new Error("should not load webgpu bundle without adapter");
+          },
+          loadWebGlWasm: async () => {
+            webglCalled = true;
+            throw new Error("should never fall back to webgl2 for webgpu-only");
+          },
+        }),
+      /WebGPU/
+    );
+    assert.equal(webglCalled, false);
+  });
+
+  it("falls back to loadWebGlWasm in Worker auto mode when WebGPU is unavailable or fails", async () => {
+    const makeFakeScope = () => {
+      const outbound: OgreWorkerOutboundMessage[] = [];
+      let listener: ((ev: { data: OgreWorkerInboundMessage }) => void) | null = null;
+      const scope: WorkerScopeLike = {
+        postMessage: (msg) => outbound.push(msg),
+        addEventListener: (_type, cb) => {
+          listener = cb;
+        },
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame: () => {},
+      };
+      return {
+        scope,
+        outbound,
+        dispatch: (msg: OgreWorkerInboundMessage) =>
+          (listener as (ev: { data: OgreWorkerInboundMessage }) => void)({ data: msg }),
+      };
+    };
+
+    // Case 1: WebGPU adapter probe returns false -> auto directly loads WebGL2 without calling WebGPU.
+    const case1 = makeFakeScope();
+    let webgpuCalls1 = 0;
+    let webglCalls1 = 0;
+    let passedBackend1 = "";
+    attachOgreWorkerHost(case1.scope, {
+      probeWebGpuAdapter: async () => false,
+      loadWebGpuWasm: async () => {
+        webgpuCalls1 += 1;
+        throw new Error("should not call webgpu loader when adapter probe is false");
+      },
+      loadWebGlWasm: async () => {
+        webglCalls1 += 1;
+        return {
+          default: async () => undefined,
+          WasmOgreEngine: Object.assign(
+            function () {
+              return new InMemoryEngineBridge("FallbackGL", 640, 360);
+            } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+            {
+              create_with_canvas: async () => new InMemoryEngineBridge("FallbackGL", 640, 360),
+              create_with_offscreen_canvas: async (_c: OffscreenCanvas, _s: string, pref: string) => {
+                passedBackend1 = pref;
+                const bridge = new InMemoryEngineBridge("FallbackGL", 640, 360);
+                bridge.backend_name = () => "webgl2";
+                return bridge;
+              },
+            }
+          ),
+        };
+      },
+    });
+    case1.dispatch({
+      type: "init",
+      canvas: { width: 640, height: 360 } as unknown as OffscreenCanvas,
+      width: 640,
+      height: 360,
+      preferredBackend: "auto",
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(webgpuCalls1, 0);
+    assert.equal(webglCalls1, 1);
+    assert.equal(passedBackend1, "webgl2");
+    assert.deepEqual(case1.outbound[0], { type: "ready", backend: "webgl2" });
+    case1.dispatch({ type: "dispose" });
+
+    // Case 2: WebGPU adapter probe returns true, but WebGPU loader fails -> auto falls back to WebGL2.
+    const case2 = makeFakeScope();
+    let webglCalls2 = 0;
+    attachOgreWorkerHost(case2.scope, {
+      probeWebGpuAdapter: async () => true,
+      loadWebGpuWasm: async () => {
+        throw new Error("simulated WebGPU bundle init failure");
+      },
+      loadWebGlWasm: async () => {
+        webglCalls2 += 1;
+        return {
+          default: async () => undefined,
+          WasmOgreEngine: Object.assign(
+            function () {
+              return new InMemoryEngineBridge("FallbackGL2", 640, 360);
+            } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+            {
+              create_with_canvas: async () => new InMemoryEngineBridge("FallbackGL2", 640, 360),
+              create_with_offscreen_canvas: async () => {
+                const bridge = new InMemoryEngineBridge("FallbackGL2", 640, 360);
+                bridge.backend_name = () => "webgl2";
+                return bridge;
+              },
+            }
+          ),
+        };
+      },
+    });
+    case2.dispatch({
+      type: "init",
+      canvas: { width: 640, height: 360 } as unknown as OffscreenCanvas,
+      width: 640,
+      height: 360,
+      preferredBackend: "auto",
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(webglCalls2, 1);
+    assert.deepEqual(case2.outbound[0], { type: "ready", backend: "webgl2" });
+    case2.dispatch({ type: "dispose" });
+  });
+
+  it("enforces worker host dispose during init, buffers pre-ready messages, and rejects duplicate init", async () => {
+    const outbound: OgreWorkerOutboundMessage[] = [];
+    let listener: ((ev: { data: OgreWorkerInboundMessage }) => void) | null = null;
+    let rafStarted = false;
+    let freeCalled = 0;
+    let resolveFactory!: (engine: InMemoryEngineBridge) => void;
+
+    const scope: WorkerScopeLike = {
+      postMessage: (msg) => outbound.push(msg),
+      addEventListener: (_type, cb) => {
+        listener = cb;
+      },
+      requestAnimationFrame: () => {
+        rafStarted = true;
+        return 7;
+      },
+      cancelAnimationFrame: () => {},
+    };
+
+    attachOgreWorkerHost(scope, {
+      probeWebGpuAdapter: async () => true,
+      loadWebGpuWasm: async () => ({
+        default: async () => undefined,
+        WasmOgreEngine: Object.assign(
+          function () {
+            return new InMemoryEngineBridge("LateInit", 640, 360);
+          } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+          {
+            create_with_canvas: async () => new InMemoryEngineBridge("LateInit", 640, 360),
+            create_with_offscreen_canvas: () =>
+              new Promise<InMemoryEngineBridge>((resolve) => {
+                resolveFactory = resolve;
+              }),
+          }
+        ),
+      }),
+    });
+
+    const dispatch = (msg: OgreWorkerInboundMessage) =>
+      (listener as (ev: { data: OgreWorkerInboundMessage }) => void)({ data: msg });
+    const fakeCanvas = { width: 640, height: 360 } as unknown as OffscreenCanvas;
+
+    dispatch({ type: "init", canvas: fakeCanvas, width: 640, height: 360 });
+    // Duplicate init while initializing must post an error.
+    dispatch({ type: "init", canvas: fakeCanvas, width: 640, height: 360 });
+    assert.equal(outbound.some((m) => m.type === "error"), true);
+
+    // Wait until create_with_offscreen_canvas is awaiting, then send dispose mid-init.
+    await new Promise((r) => setTimeout(r, 10));
+    dispatch({ type: "dispose" });
+
+    // Resolve the late-created engine after dispose; host must immediately free it and never post ready.
+    const lateEngine = Object.assign(
+      Object.create(Object.getPrototypeOf(new InMemoryEngineBridge("LateInit", 640, 360))),
+      new InMemoryEngineBridge("LateInit", 640, 360),
+      {
+        free() {
+          freeCalled += 1;
+        },
+      }
+    ) as InMemoryEngineBridge;
+    resolveFactory(lateEngine);
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(freeCalled, 1, "late-created engine must be freed when dispose won the race");
+    assert.equal(outbound.some((m) => m.type === "ready"), false);
+    assert.equal(rafStarted, false);
+  });
+
+  it("parses structured JSON ray-pick hits containing pipes, quotes, Unicode, and large handles", () => {
+    const bridge = new InMemoryEngineBridge("PickSpecial", 640, 360);
+    const root = new OgreRoot({ wasmEngine: bridge });
+    const sm = root.getSceneManager();
+    const node = sm.getRootSceneNode().createChildSceneNode("PipeNode");
+    node.attachNewEntity('Arm|Left"01"|測試', 0, 0);
+
+    const hit = sm.pickEntityAtScreen(0.5, 0.5);
+    assert.ok(hit !== null);
+    assert.equal(hit.name, 'Arm|Left"01"|測試');
+    assert.equal(typeof hit.entityHandle, "bigint");
+    assert.ok(hit.entityHandle > 0n);
   });
 });

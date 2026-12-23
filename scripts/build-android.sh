@@ -11,7 +11,7 @@ if command -v cargo-ndk >/dev/null 2>&1; then
     -t arm64-v8a \
     -t armeabi-v7a \
     -o "${OUT_DIR}" \
-    build --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release
+    build --locked --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release
   exit 0
 fi
 
@@ -49,6 +49,7 @@ CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${LINKER_ARM64}" \
 CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="${AR_BIN}" \
 CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
 cargo build \
+  --locked \
   --manifest-path "${ROOT_DIR}/Cargo.toml" \
   -p ogre-mobile \
   --release \
@@ -61,6 +62,7 @@ echo "==> Building armeabi-v7a libogre_mobile.so..."
 CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="${LINKER_ARMV7}" \
 CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR="${AR_BIN}" \
 cargo build \
+  --locked \
   --manifest-path "${ROOT_DIR}/Cargo.toml" \
   -p ogre-mobile \
   --release \
