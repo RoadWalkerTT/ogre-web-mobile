@@ -12,7 +12,7 @@
 mod android_jni;
 
 use ogre_assets::{
-    load_gltf_from_slice, parse_ogre_compositor_script, parse_ogre_material_script,
+    load_gltf_from_slice_with_budget, parse_ogre_compositor_script, parse_ogre_material_script,
     parse_ogre_particle_script, AnimationPlayer, MeshData, ParticleSystem, PbrMaterial, Skeleton,
     SkinAnimationTable, TextureData, TextureFormat,
 };
@@ -36,6 +36,10 @@ pub enum SurfaceLifecycleState {
 
 /// Default engine-wide cumulative resident asset byte budget on mobile (256 MiB).
 const DEFAULT_MOBILE_RESIDENT_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+/// Engine-wide maximum live scene nodes allowed on mobile across repeated imports.
+const MAX_MOBILE_LIVE_NODES: usize = 65_536;
+/// Engine-wide maximum live skeletons allowed on mobile across repeated imports.
+const MAX_MOBILE_LIVE_SKELETONS: usize = 256;
 
 /// Opaque engine handle owned by iOS (Swift) or Android (Kotlin / JNI).
 pub struct MobileEngineHandle {
@@ -727,8 +731,26 @@ pub unsafe extern "C" fn ogre_mobile_load_gltf(
     // SAFETY: Caller guarantees `data` is valid for `len` bytes.
     let handle = unsafe { &mut *engine };
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-    match load_gltf_from_slice(bytes) {
+    let remaining_budget = handle
+        .max_resident_asset_bytes
+        .saturating_sub(handle.resident_asset_bytes);
+    match load_gltf_from_slice_with_budget(bytes, remaining_budget) {
         Ok(mut asset) => {
+            let live_nodes = handle.scene.nodes().active_node_count();
+            if live_nodes
+                .checked_add(asset.nodes.len())
+                .is_none_or(|n| n > MAX_MOBILE_LIVE_NODES)
+            {
+                return -2;
+            }
+            if handle
+                .skeletons
+                .len()
+                .checked_add(asset.skeletons.len())
+                .is_none_or(|s| s > MAX_MOBILE_LIVE_SKELETONS)
+            {
+                return -2;
+            }
             let Some(next_resident) = handle
                 .resident_asset_bytes
                 .checked_add(asset.estimated_decoded_bytes)
@@ -1713,6 +1735,40 @@ mod tests {
                 child_found,
                 "expected ChildNode world transform at (5, 3, 0) inheriting ParentNode"
             );
+            ogre_mobile_destroy(engine);
+        }
+    }
+
+    #[test]
+    fn native_gltf_enforces_parse_time_remaining_budget_and_node_metadata() {
+        let long_name = "N".repeat(100);
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"name":"{long_name}"}}]}}"#
+        );
+        let mut jp = json.into_bytes();
+        while jp.len() % 4 != 0 {
+            jp.push(b' ');
+        }
+        let total = 12 + 8 + jp.len() + 8;
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(jp.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&jp);
+        glb.extend_from_slice(&0u32.to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+
+        let engine = ogre_mobile_create(640, 480);
+        // SAFETY: Test owns `engine` exclusively.
+        unsafe {
+            let h = &mut *engine;
+            h.max_resident_asset_bytes = 1;
+            let nodes_before = h.scene.nodes().active_node_count();
+            assert_eq!(ogre_mobile_load_gltf(engine, glb.as_ptr(), glb.len()), -2);
+            assert_eq!(h.scene.nodes().active_node_count(), nodes_before);
+            assert_eq!(h.resident_asset_bytes, 0);
             ogre_mobile_destroy(engine);
         }
     }

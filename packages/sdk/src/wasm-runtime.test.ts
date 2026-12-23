@@ -826,9 +826,354 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
       assert.ok(usedNow > 0);
       skinSm.setResidentAssetBudgetBytes(usedNow + 64);
       const nodesBefore = skinSm.getActiveNodeCount();
-      assert.throws(() => skinSm.loadGltf(glb64), /resident asset budget exceeded/);
+      assert.throws(
+        () => skinSm.loadGltf(glb64),
+        /exceeds import budget|resident asset budget exceeded/
+      );
       assert.equal(skinSm.getActiveNodeCount(), nodesBefore);
       skinRoot.dispose();
+    }
+  });
+
+  it("reclaims skeletons, CPU pools, and exact residency bytes on rollback, ancestor deletion, 0-root imports, partial texture failure, and node-only caps on BOTH WASM bundles", async (t) => {
+    const variants = [
+      { label: "wasm-webgpu", dir: resolve(currentDir, "../wasm-webgpu") },
+      { label: "wasm-webgl", dir: resolve(currentDir, "../wasm-webgl") },
+    ];
+
+    const packGlb = (jsonObj: unknown, bin: Uint8Array): Uint8Array => {
+      const jsonBytes = new TextEncoder().encode(JSON.stringify(jsonObj));
+      const jsonPadLen = (jsonBytes.length + 3) & ~3;
+      const binPadLen = (bin.length + 3) & ~3;
+      const total = 12 + 8 + jsonPadLen + 8 + binPadLen;
+      const out = new Uint8Array(total);
+      const dv = new DataView(out.buffer);
+      out.set([0x67, 0x6c, 0x54, 0x46], 0);
+      dv.setUint32(4, 2, true);
+      dv.setUint32(8, total, true);
+      dv.setUint32(12, jsonPadLen, true);
+      dv.setUint32(16, 0x4e4f534a, true);
+      out.set(jsonBytes, 20);
+      out.fill(0x20, 20 + jsonBytes.length, 20 + jsonPadLen);
+      const binChunkOff = 20 + jsonPadLen;
+      dv.setUint32(binChunkOff, binPadLen, true);
+      dv.setUint32(binChunkOff + 4, 0x004e4942, true);
+      out.set(bin, binChunkOff + 8);
+      return out;
+    };
+
+    const makePngHeader = (w: number, h: number, tag: number): Uint8Array => {
+      const buf = new Uint8Array(25);
+      buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+      buf.set([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52], 8);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(16, w, false);
+      dv.setUint32(20, h, false);
+      buf[24] = tag;
+      return buf;
+    };
+
+    const triPos = new Float32Array([0, 0.5, 0, -0.5, -0.5, 0, 0.5, -0.5, 0]);
+    const triBin = new Uint8Array(triPos.buffer.slice(0));
+    const png1px = makePngHeader(1, 1, 0x11);
+
+    // Fixture A: 1 root joint + 1 skin + 1 embedded 1px PNG (exact review repro fixture).
+    const jointSkinPngGlb = packGlb(
+      {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ name: "RootJoint" }],
+        skins: [{ name: "Skin0", joints: [0] }],
+        images: [{ mimeType: "image/png", bufferView: 0 }],
+        textures: [{ source: 0 }],
+        materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }],
+        buffers: [{ byteLength: png1px.length }],
+        bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: png1px.length }],
+      },
+      png1px
+    );
+
+    // Fixture B: Node-only glTF with 100-char name (no geometry).
+    const nodeOnly100Glb = packGlb(
+      {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ name: "X".repeat(100) }],
+      },
+      new Uint8Array(0)
+    );
+
+    // Fixture C: 0-root glTF containing a mesh + skin + embedded PNG (no scene root nodes!).
+    const zeroRootBin = new Uint8Array(triBin.length + png1px.length);
+    zeroRootBin.set(triBin, 0);
+    zeroRootBin.set(png1px, triBin.length);
+    const zeroRootGlb = packGlb(
+      {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [] }],
+        nodes: [{ name: "UnreferencedJoint" }],
+        skins: [{ name: "ZeroRootSkin", joints: [0] }],
+        images: [{ mimeType: "image/png", bufferView: 1 }],
+        textures: [{ source: 0 }],
+        materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+        buffers: [{ byteLength: zeroRootBin.length }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: triBin.length },
+          { buffer: 0, byteOffset: triBin.length, byteLength: png1px.length },
+        ],
+        accessors: [
+          {
+            bufferView: 0,
+            componentType: 5126,
+            count: 3,
+            type: "VEC3",
+            min: [-0.5, -0.5, 0],
+            max: [0.5, 0.5, 0],
+          },
+        ],
+      },
+      zeroRootBin
+    );
+
+    // Fixture D: Neighbor glTF with mesh + 1-joint skin (no embedded textures, succeeds cleanly).
+    const neighborGlb = packGlb(
+      {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0, 1] }],
+        nodes: [{ name: "NeighborJoint" }, { name: "NeighborMesh", mesh: 0, skin: 0 }],
+        skins: [{ name: "NeighborSkin", joints: [0] }],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+        buffers: [{ byteLength: triBin.length }],
+        bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: triBin.length }],
+        accessors: [
+          {
+            bufferView: 0,
+            componentType: 5126,
+            count: 3,
+            type: "VEC3",
+            min: [-0.5, -0.5, 0],
+            max: [0.5, 0.5, 0],
+          },
+        ],
+      },
+      triBin
+    );
+
+    // Fixture E: 2-texture glTF (1st PNG valid 4x4, 2nd PNG corrupt/oversized so partial rollback runs).
+    const pngOk4x4 = makePngHeader(4, 4, 0x22);
+    const pngBad = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]); // truncated PNG
+    const twoTexBin = new Uint8Array(triBin.length + pngOk4x4.length + pngBad.length);
+    twoTexBin.set(triBin, 0);
+    twoTexBin.set(pngOk4x4, triBin.length);
+    twoTexBin.set(pngBad, triBin.length + pngOk4x4.length);
+    const twoTexGlb = packGlb(
+      {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0, 1] }],
+        nodes: [{ name: "PartialJoint" }, { name: "PartialMesh", mesh: 0, skin: 0 }],
+        skins: [{ name: "PartialSkin", joints: [0] }],
+        images: [
+          { mimeType: "image/png", bufferView: 1 },
+          { mimeType: "image/png", bufferView: 2 },
+        ],
+        textures: [{ source: 0 }, { source: 1 }],
+        materials: [
+          {
+            pbrMetallicRoughness: { baseColorTexture: { index: 0 } },
+            normalTexture: { index: 1 },
+          },
+        ],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+        buffers: [{ byteLength: twoTexBin.length }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: triBin.length },
+          { buffer: 0, byteOffset: triBin.length, byteLength: pngOk4x4.length },
+          {
+            buffer: 0,
+            byteOffset: triBin.length + pngOk4x4.length,
+            byteLength: pngBad.length,
+          },
+        ],
+        accessors: [
+          {
+            bufferView: 0,
+            componentType: 5126,
+            count: 3,
+            type: "VEC3",
+            min: [-0.5, -0.5, 0],
+            max: [0.5, 0.5, 0],
+          },
+        ],
+      },
+      twoTexBin
+    );
+
+    for (const v of variants) {
+      const binPath = resolve(v.dir, "ogre_wasm_bg.wasm");
+      const jsPath = resolve(v.dir, "ogre_wasm.js");
+      if (!existsSync(binPath) || !existsSync(jsPath)) {
+        t.skip(`${v.label} artifact not built yet`);
+        return;
+      }
+      const mod = (await import(pathToFileURL(jsPath).href)) as unknown as {
+        initSync: (opts: { module: BufferSource }) => unknown;
+        WasmOgreEngine: new (sceneName: string, width: number, height: number) => WasmEngineBridge;
+      };
+      mod.initSync({ module: readFileSync(binPath) });
+
+      // 1) 10 repeated failed strict imports under 1024-byte budget -> ZERO leaked skeletons/pools/bytes!
+      const eng = new mod.WasmOgreEngine(`Rollback10_${v.label}`, 640, 360);
+      const root = new OgreRoot({ wasmEngine: eng });
+      const sm = root.getSceneManager();
+      sm.setResidentAssetBudgetBytes(1024);
+
+      for (let i = 0; i < 10; i++) {
+        await assert.rejects(
+          () => sm.loadGltfWithTextures(jointSkinPngGlb, undefined, { strictTextures: true }),
+          /unavailable/
+        );
+      }
+      assert.equal(sm.getActiveNodeCount(), 1, `${v.label}: active nodes after 10 failures`);
+      assert.equal(sm.getSkeletonCount(), 0, `${v.label}: skeletons after 10 failures`);
+      assert.equal(sm.stepAnimation(0), 0, `${v.label}: evaluated joints after 10 failures`);
+      assert.equal(sm.getActiveMeshCount(), 1, `${v.label}: active meshes after 10 failures`);
+      assert.equal(sm.getMaterialCount(), 1, `${v.label}: active materials after 10 failures`);
+      assert.equal(sm.getActiveTextureCount(), 2, `${v.label}: active textures after 10 failures`);
+      assert.equal(sm.getResidentAssetBytes(), 0, `${v.label}: resident bytes after 10 failures`);
+      assert.equal(sm.getResidentDecodedTextureBytes(), 0);
+
+      // 2) 0-root glTF strict failure rolls back mesh/material/texture/skeleton/bytes completely!
+      sm.setResidentAssetBudgetBytes(64 * 1024);
+      await assert.rejects(
+        () => sm.loadGltfWithTextures(zeroRootGlb, undefined, { strictTextures: true }),
+        /unavailable/
+      );
+      assert.equal(sm.getActiveNodeCount(), 1, `${v.label}: 0-root rollback nodes`);
+      assert.equal(sm.getSkeletonCount(), 0, `${v.label}: 0-root rollback skeletons`);
+      assert.equal(sm.stepAnimation(0), 0, `${v.label}: 0-root rollback evaluated joints`);
+      assert.equal(sm.getActiveMeshCount(), 1, `${v.label}: 0-root rollback meshes`);
+      assert.equal(sm.getMaterialCount(), 1, `${v.label}: 0-root rollback materials`);
+      assert.equal(sm.getActiveTextureCount(), 2, `${v.label}: 0-root rollback textures`);
+      assert.equal(sm.getResidentAssetBytes(), 0, `${v.label}: 0-root rollback bytes`);
+
+      // 3) 1-byte budget rejects node-only 100-char glTF during parse (0 nodes added, 0 bytes).
+      sm.setResidentAssetBudgetBytes(1);
+      for (let i = 0; i < 10; i++) {
+        assert.throws(() => sm.loadGltf(nodeOnly100Glb), /exceeds import budget/);
+      }
+      assert.equal(sm.getActiveNodeCount(), 1, `${v.label}: node-only 1B cap nodes`);
+      assert.equal(sm.getResidentAssetBytes(), 0, `${v.label}: node-only 1B cap bytes`);
+
+      // 4) Neighboring successful import stays untouched while adjacent failed import rolls back;
+      //    then deleting ancestor of nested import reclaims all nested resources cleanly!
+      sm.setResidentAssetBudgetBytes(64 * 1024);
+      const container = sm.getRootSceneNode().createChildSceneNode("ContainerAncestor");
+      assert.equal(sm.loadGltf(neighborGlb, container), 1);
+      const baseNodes = sm.getActiveNodeCount();
+      const baseMeshes = sm.getActiveMeshCount();
+      const baseMats = sm.getMaterialCount();
+      const baseTexs = sm.getActiveTextureCount();
+      const baseSkels = sm.getSkeletonCount();
+      const baseBytes = sm.getResidentAssetBytes();
+      assert.equal(baseSkels, 1);
+      assert.equal(sm.stepAnimation(0), 1);
+
+      await assert.rejects(
+        () => sm.loadGltfWithTextures(jointSkinPngGlb, undefined, { strictTextures: true }),
+        /unavailable/
+      );
+      assert.equal(sm.getActiveNodeCount(), baseNodes);
+      assert.equal(sm.getActiveMeshCount(), baseMeshes);
+      assert.equal(sm.getMaterialCount(), baseMats);
+      assert.equal(sm.getActiveTextureCount(), baseTexs);
+      assert.equal(sm.getSkeletonCount(), baseSkels);
+      assert.equal(sm.stepAnimation(0), 1);
+      assert.equal(sm.getResidentAssetBytes(), baseBytes);
+      assert.equal(root.renderOneFrame().queuedDrawCalls, 1);
+
+      // Deleting ancestor node destroys nested Neighbor import AND reclaims all Neighbor CPU pools/skeleton!
+      assert.ok(sm.destroyNodeSubtree(container.handle) >= 3);
+      assert.equal(sm.getActiveNodeCount(), 1);
+      assert.equal(sm.getActiveMeshCount(), 1);
+      assert.equal(sm.getMaterialCount(), 1);
+      assert.equal(sm.getActiveTextureCount(), 2);
+      assert.equal(sm.getSkeletonCount(), 0);
+      assert.equal(sm.stepAnimation(0), 0);
+      assert.equal(sm.getResidentAssetBytes(), 0);
+
+      // 5) Partial 1st-texture-success + 2nd-texture-failure + concurrent successful import:
+      //    verify decoded RGBA bytes from 1st texture are reclaimed on rollback while concurrent B stays live!
+      const origCreateBitmap = (globalThis as Record<string, unknown>).createImageBitmap;
+      const origOffscreen = (globalThis as Record<string, unknown>).OffscreenCanvas;
+      try {
+        (globalThis as Record<string, unknown>).createImageBitmap = async () => {
+          await new Promise((r) => setTimeout(r, 8));
+          return { width: 4, height: 4, close: () => {} };
+        };
+        (globalThis as Record<string, unknown>).OffscreenCanvas = class FakeCanvas {
+          width: number;
+          height: number;
+          constructor(w: number, h: number) {
+            this.width = w;
+            this.height = h;
+          }
+          getContext() {
+            return {
+              drawImage: () => {},
+              getImageData: () => ({ data: new Uint8ClampedArray(4 * 4 * 4) }),
+            };
+          }
+        };
+
+        // Import A starts async (1st PNG ok 4x4 = 64B RGBA, 2nd PNG truncated -> fails & rolls back),
+        // concurrently with Import B (succeeds with 1x1 PNG and stays live with stable IDs!).
+        const [resA, resB] = await Promise.allSettled([
+          sm.loadGltfWithTexturesDetailed(twoTexGlb, undefined, {
+            strictTextures: true,
+            maxTotalDecodedTextureBytes: 128,
+          }),
+          sm.loadGltfWithTexturesDetailed(jointSkinPngGlb, undefined, {
+            strictTextures: true,
+            maxTotalDecodedTextureBytes: 128,
+          }),
+        ]);
+        assert.equal(resA.status, "rejected", `${v.label}: partial 2nd-texture failure must reject`);
+        assert.equal(resB.status, "fulfilled", `${v.label}: concurrent healthy import B must succeed`);
+
+        // Import A's mesh, material, 2 textures (including hydrated 4x4 RGBA!), and skeleton are ALL freed!
+        // Only Import B remains (1 root node + Root = 2 nodes, 0 extra meshes -> 1 builtin, 1 mat -> 2,
+        // 1 texture -> 3, 1 skeleton -> 1, 4x4 = 64B decoded RGBA for B's 1x1 stubbed to 4x4).
+        assert.equal(sm.getActiveNodeCount(), 2, `${v.label}: only Import B root node survives`);
+        assert.equal(sm.getActiveMeshCount(), 1, `${v.label}: Import A mesh reclaimed`);
+        assert.equal(sm.getMaterialCount(), 2, `${v.label}: Import A material reclaimed, Import B alive`);
+        assert.equal(sm.getActiveTextureCount(), 3, `${v.label}: Import A textures reclaimed, Import B alive`);
+        assert.equal(sm.getSkeletonCount(), 1, `${v.label}: Import A skeleton reclaimed, Import B alive`);
+        assert.equal(sm.stepAnimation(0), 1, `${v.label}: only Import B skeleton evaluates`);
+        assert.equal(
+          sm.getResidentDecodedTextureBytes(),
+          64,
+          `${v.label}: Import A 64B decoded RGBA released on rollback; only Import B 64B remains`
+        );
+      } finally {
+        if (origCreateBitmap === undefined) {
+          delete (globalThis as Record<string, unknown>).createImageBitmap;
+        } else {
+          (globalThis as Record<string, unknown>).createImageBitmap = origCreateBitmap;
+        }
+        if (origOffscreen === undefined) {
+          delete (globalThis as Record<string, unknown>).OffscreenCanvas;
+        } else {
+          (globalThis as Record<string, unknown>).OffscreenCanvas = origOffscreen;
+        }
+      }
+
+      root.dispose();
     }
   });
 });

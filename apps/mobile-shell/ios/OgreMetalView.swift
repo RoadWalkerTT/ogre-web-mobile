@@ -84,10 +84,13 @@ public final class OgreMobileEngine {
     /// preserving each texture's sRGB vs. linear color space before uploading to Metal.
     ///
     /// Atomically drains and clears the native pending-image queue under `lock` so concurrent calls
-    /// or `destroy()` cannot race on shared native state. Enforces per-dimension (4096), per-texture
-    /// pixel (4096x4096), and engine-wide cumulative decoded texture residency (128 MiB) limits
-    /// before allocating full pixel buffers. Set `strictTextures: true` to return `-2` if any
-    /// embedded image fails decoding or exceeds limits (`-1` indicates handle destruction mid-decode).
+    /// or `destroy()` cannot race on shared native state. Validates image header dimensions fail-closed
+    /// and atomically reserves decoded bytes under `lock` BEFORE calling `CGImageSourceCreateImageAtIndex`
+    /// so concurrent calls cannot both bypass the shared 128 MiB decoded texture budget.
+    ///
+    /// Note: native `strictTextures: true` is **non-transactional** — it returns `-2` if any embedded
+    /// image fails decoding or exceeds limits after geometry has been committed (it does not roll back
+    /// committed native scene nodes; `-1` indicates handle destruction mid-decode).
     @discardableResult
     public func loadGltfWithTextures(data: Data, strictTextures: Bool = false) -> Int32 {
         var batch: [PendingImageItem] = []
@@ -131,29 +134,54 @@ public final class OgreMobileEngine {
         var hadDecodeFailure = hadInvalidPending
 
         for item in batch {
-            guard let source = CGImageSourceCreateWithData(item.encoded as CFData, nil) else {
+            guard let source = CGImageSourceCreateWithData(item.encoded as CFData, nil),
+                  let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let preW = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+                  let preH = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+                  preW > 0, preH > 0 else {
                 hadDecodeFailure = true
                 continue
             }
-            let currentResident = { () -> Int in
+            let (prePixels, prePixOv) = preW.multipliedReportingOverflow(by: preH)
+            let (preBytes, preBytesOv) = prePixels.multipliedReportingOverflow(by: 4)
+            guard !prePixOv, !preBytesOv,
+                  preW <= maxDimension, preH <= maxDimension,
+                  prePixels <= maxPixels else {
+                hadDecodeFailure = true
+                continue
+            }
+
+            // Atomically reserve preflight bytes under `lock` BEFORE calling CoreGraphics decode
+            // so concurrent invocations cannot oversubscribe peak decoder memory.
+            var reservedBytes = 0
+            let reserveStatus: Int32 = {
                 lock.lock()
                 defer { lock.unlock() }
-                return residentDecodedTextureBytes
+                guard handle != nil else { return -1 }
+                if residentDecodedTextureBytes + preBytes > maxTotalDecodedBytes {
+                    return -2
+                }
+                residentDecodedTextureBytes += preBytes
+                reservedBytes = preBytes
+                return 0
             }()
-            if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-               let preW = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-               let preH = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
-               preW > 0, preH > 0 {
-                let (prePixels, pixOv) = preW.multipliedReportingOverflow(by: preH)
-                let (preBytes, bytesOv) = prePixels.multipliedReportingOverflow(by: 4)
-                if pixOv || bytesOv ||
-                    preW > maxDimension || preH > maxDimension ||
-                    prePixels > maxPixels ||
-                    currentResident + preBytes > maxTotalDecodedBytes {
-                    hadDecodeFailure = true
-                    continue
+            if reserveStatus == -1 {
+                return -1
+            }
+            if reserveStatus != 0 {
+                hadDecodeFailure = true
+                continue
+            }
+
+            defer {
+                if reservedBytes > 0 {
+                    lock.lock()
+                    residentDecodedTextureBytes = max(0, residentDecodedTextureBytes - reservedBytes)
+                    lock.unlock()
+                    reservedBytes = 0
                 }
             }
+
             guard let cgImg = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
                 hadDecodeFailure = true
                 continue
@@ -165,8 +193,7 @@ public final class OgreMobileEngine {
             guard width > 0, height > 0,
                   width <= maxDimension, height <= maxDimension,
                   !pixOv, !bytesOv,
-                  pixels <= maxPixels,
-                  currentResident + decodedBytes <= maxTotalDecodedBytes else {
+                  pixels <= maxPixels else {
                 hadDecodeFailure = true
                 continue
             }
@@ -187,41 +214,58 @@ public final class OgreMobileEngine {
                 ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: width, height: height))
                 return true
             }
-            if drawn {
-                // CoreGraphics renders with premultiplied alpha; un-premultiply RGB where 0 < a < 255
-                // so straight-alpha PBR blending and linear data maps stay exact.
-                rgba.withUnsafeMutableBytes { rawBuf in
-                    let bytes = rawBuf.bindMemory(to: UInt8.self)
-                    var i = 0
-                    while i + 3 < bytes.count {
-                        let a = Int(bytes[i + 3])
-                        if a > 0 && a < 255 {
-                            bytes[i] = UInt8(min(255, (Int(bytes[i]) * 255 + a / 2) / a))
-                            bytes[i + 1] = UInt8(min(255, (Int(bytes[i + 1]) * 255 + a / 2) / a))
-                            bytes[i + 2] = UInt8(min(255, (Int(bytes[i + 2]) * 255 + a / 2) / a))
-                        }
-                        i += 4
+            guard drawn else {
+                hadDecodeFailure = true
+                continue
+            }
+
+            // CoreGraphics renders with premultiplied alpha; un-premultiply RGB where 0 < a < 255
+            // so straight-alpha PBR blending and linear data maps stay exact.
+            rgba.withUnsafeMutableBytes { rawBuf in
+                let bytes = rawBuf.bindMemory(to: UInt8.self)
+                var i = 0
+                while i + 3 < bytes.count {
+                    let a = Int(bytes[i + 3])
+                    if a > 0 && a < 255 {
+                        bytes[i] = UInt8(min(255, (Int(bytes[i]) * 255 + a / 2) / a))
+                        bytes[i + 1] = UInt8(min(255, (Int(bytes[i + 1]) * 255 + a / 2) / a))
+                        bytes[i + 2] = UInt8(min(255, (Int(bytes[i + 2]) * 255 + a / 2) / a))
                     }
+                    i += 4
                 }
-                let status = replaceTextureRgba(
-                    textureId: item.texId,
-                    width: UInt32(width),
-                    height: UInt32(height),
-                    rgbaData: rgba,
-                    srgb: item.srgb
-                )
-                if status == -1 {
-                    // Engine handle was destroyed mid-decode; report aborted load rather than success.
-                    return -1
-                }
-                if status != 0 {
-                    hadDecodeFailure = true
-                    continue
-                }
+            }
+
+            // Atomically reconcile actual decoded size with reservation and commit upload under `lock`.
+            let uploadStatus: Int32 = {
                 lock.lock()
-                residentDecodedTextureBytes += decodedBytes
-                lock.unlock()
-            } else {
+                defer { lock.unlock() }
+                guard let h = handle else { return -1 }
+                let delta = decodedBytes - reservedBytes
+                if delta > 0 && residentDecodedTextureBytes + delta > maxTotalDecodedBytes {
+                    return -2
+                }
+                let rc: Int32 = rgba.withUnsafeBytes { rawBuf in
+                    guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -2 }
+                    return ogre_mobile_replace_texture_rgba(
+                        h,
+                        item.texId,
+                        UInt32(width),
+                        UInt32(height),
+                        ptr,
+                        rgba.count,
+                        item.srgb
+                    )
+                }
+                if rc == 0 {
+                    residentDecodedTextureBytes = max(0, residentDecodedTextureBytes + delta)
+                    reservedBytes = 0
+                }
+                return rc
+            }()
+            if uploadStatus == -1 {
+                return -1
+            }
+            if uploadStatus != 0 {
                 hadDecodeFailure = true
             }
         }
@@ -344,6 +388,7 @@ public final class OgreMobileEngine {
         lock.lock()
         let h = handle
         handle = nil
+        residentDecodedTextureBytes = 0
         if let ptr = h {
             ogre_mobile_detach_surface(ptr)
             ogre_mobile_destroy(ptr)

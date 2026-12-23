@@ -352,6 +352,31 @@ impl SceneManager {
         self.nodes.update_world_transforms()
     }
 
+    /// Returns `(mesh_ids, material_ids, skin_slots)` currently referenced by any live entity in
+    /// the scene (including invisible entities, detached entities, and LOD mesh references).
+    pub fn live_resource_references(
+        &self,
+    ) -> (
+        std::collections::HashSet<u32>,
+        std::collections::HashSet<u32>,
+        std::collections::HashSet<u32>,
+    ) {
+        let mut meshes = std::collections::HashSet::new();
+        let mut materials = std::collections::HashSet::new();
+        let mut skins = std::collections::HashSet::new();
+        for entity in self.entities.iter().flatten() {
+            meshes.insert(entity.mesh_id.0);
+            for lod in &entity.lod_levels {
+                meshes.insert(lod.mesh_id.0);
+            }
+            materials.insert(entity.material_id.0);
+            if let Some(skin_slot) = entity.skin_index {
+                skins.insert(skin_slot);
+            }
+        }
+        (meshes, materials, skins)
+    }
+
     /// Extracts flat draw payloads for all visible attached entities (without frustum culling).
     pub fn collect_renderables(&self) -> Vec<RenderableInstance> {
         let mut out = Vec::with_capacity(self.entities.len());

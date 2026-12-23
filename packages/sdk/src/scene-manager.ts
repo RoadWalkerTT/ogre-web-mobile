@@ -21,7 +21,8 @@ export class SceneManager {
   private readonly bridge: WasmEngineBridge;
   private readonly rootNode: SceneNode;
   private readonly isDisposed: () => boolean;
-  private residentDecodedTextureBytes = 0;
+  private inFlightDecodedTextureBytes = 0;
+  private fallbackResidentDecodedTextureBytes = 0;
 
   constructor(
     bridge: WasmEngineBridge,
@@ -142,9 +143,35 @@ export class SceneManager {
     return this.bridge.resident_asset_bytes?.() ?? 0;
   }
 
+  /** Returns the currently resident decoded RGBA texture bytes held in live texture slots. */
+  getResidentDecodedTextureBytes(): number {
+    if (typeof this.bridge.resident_decoded_texture_bytes === "function") {
+      return this.bridge.resident_decoded_texture_bytes();
+    }
+    return this.fallbackResidentDecodedTextureBytes;
+  }
+
+  /** Returns the number of live (non-tombstoned) meshes in the engine pool. */
+  getActiveMeshCount(): number {
+    return this.bridge.active_mesh_count?.() ?? 0;
+  }
+
+  /** Returns the number of live (non-tombstoned) textures in the engine pool. */
+  getActiveTextureCount(): number {
+    return this.bridge.active_texture_count?.() ?? 0;
+  }
+
   /** Destroys a scene node and its entire descendant subtree (including attached entities). */
   destroyNodeSubtree(nodeHandle: bigint): number {
     return this.bridge.destroy_node_subtree?.(nodeHandle) ?? 0;
+  }
+
+  private getCurrentCommittedAndInFlightTextureBytes(): number {
+    const committed =
+      typeof this.bridge.resident_decoded_texture_bytes === "function"
+        ? this.bridge.resident_decoded_texture_bytes()
+        : this.fallbackResidentDecodedTextureBytes;
+    return committed + this.inFlightDecodedTextureBytes;
   }
 
   /**
@@ -186,6 +213,7 @@ export class SceneManager {
       options.rollbackOnTextureError ?? Boolean(options.strictTextures);
 
     const meshCount = this.bridge.instantiate_gltf_bytes(parent.handle, bytes);
+    const importId = this.bridge.take_last_gltf_import_id?.() ?? 0n;
     const spawnedRootNodes = Array.from(
       this.bridge.take_last_gltf_spawned_root_nodes?.() ?? []
     );
@@ -193,11 +221,24 @@ export class SceneManager {
     const batch: DrainedEmbeddedImage[] = [];
     const uploadedTextureIds: number[] = [];
     const failedTextures: { textureId: number; error: unknown }[] = [];
-    let importDecodedBytes = 0;
+    let fallbackImportDecodedBytes = 0;
+    const hasNativeTexResidency =
+      typeof this.bridge.resident_decoded_texture_bytes === "function";
 
-    const rollbackSpawnedSubtrees = (): boolean => {
+    const rollbackSpawnedImport = (): boolean => {
       if (this.isDisposed()) {
         return false;
+      }
+      if (importId > 0n && typeof this.bridge.rollback_gltf_import === "function") {
+        const reclaimed = this.bridge.rollback_gltf_import(importId);
+        if (!hasNativeTexResidency && fallbackImportDecodedBytes > 0) {
+          this.fallbackResidentDecodedTextureBytes = Math.max(
+            0,
+            this.fallbackResidentDecodedTextureBytes - fallbackImportDecodedBytes
+          );
+          fallbackImportDecodedBytes = 0;
+        }
+        return reclaimed > 0 || spawnedRootNodes.length === 0;
       }
       let anyRemoved = false;
       for (const rootHandle of spawnedRootNodes) {
@@ -206,12 +247,12 @@ export class SceneManager {
           anyRemoved = true;
         }
       }
-      if (importDecodedBytes > 0) {
-        this.residentDecodedTextureBytes = Math.max(
+      if (!hasNativeTexResidency && fallbackImportDecodedBytes > 0) {
+        this.fallbackResidentDecodedTextureBytes = Math.max(
           0,
-          this.residentDecodedTextureBytes - importDecodedBytes
+          this.fallbackResidentDecodedTextureBytes - fallbackImportDecodedBytes
         );
-        importDecodedBytes = 0;
+        fallbackImportDecodedBytes = 0;
       }
       return anyRemoved || spawnedRootNodes.length === 0;
     };
@@ -273,7 +314,7 @@ export class SceneManager {
         failedTextures.push({ textureId: item.texId, error: unavailableErr });
         options.onTextureError?.(item.texId, unavailableErr);
       }
-      const rolledBack = shouldRollbackOnFailure ? rollbackSpawnedSubtrees() : false;
+      const rolledBack = shouldRollbackOnFailure ? rollbackSpawnedImport() : false;
       if (options.strictTextures) {
         throw unavailableErr;
       }
@@ -293,10 +334,17 @@ export class SceneManager {
       let reservedBytes = 0;
       try {
         const preflight = probeEncodedImageDimensions(item.encoded);
-        if (!preflight && isKnownProbedImageFormat(item.mime, item.encoded)) {
-          throw new Error(
-            `Corrupt or truncated image header for texture #${item.texId} (${item.mime || "known image format"}); rejected before decode`
-          );
+        if (!preflight) {
+          if (isKnownProbedImageFormat(item.mime, item.encoded)) {
+            throw new Error(
+              `Corrupt or truncated image header for texture #${item.texId} (${item.mime || "known image format"}); rejected before decode`
+            );
+          }
+          if (!options.allowUnknownImageFormats) {
+            throw new Error(
+              `Unsupported or unprobed image format for texture #${item.texId} (${item.mime || "unknown"}); rejected before decode (set allowUnknownImageFormats: true to opt in)`
+            );
+          }
         }
         if (preflight) {
           const prePixels = preflight.width * preflight.height;
@@ -307,14 +355,14 @@ export class SceneManager {
             preflight.width > maxTextureDimension ||
             preflight.height > maxTextureDimension ||
             prePixels > maxTexturePixels ||
-            this.residentDecodedTextureBytes + preBytes > maxTotalDecodedBytes
+            this.getCurrentCommittedAndInFlightTextureBytes() + preBytes > maxTotalDecodedBytes
           ) {
             throw new Error(
               `Encoded texture #${item.texId} header (${preflight.width}x${preflight.height}, ${preBytes} decoded bytes) exceeds decoded pixel budget before decode`
             );
           }
           // Reserve bytes across concurrent decodes before awaiting browser image decoding.
-          this.residentDecodedTextureBytes += preBytes;
+          this.inFlightDecodedTextureBytes += preBytes;
           reservedBytes = preBytes;
         }
         const safeCopy = new Uint8Array(item.encoded);
@@ -326,14 +374,15 @@ export class SceneManager {
           }
           const pixels = bitmap.width * bitmap.height;
           const decodedBytes = pixels * 4;
-          const additionalBytes = Math.max(0, decodedBytes - reservedBytes);
+          const totalAfterReplace =
+            this.getCurrentCommittedAndInFlightTextureBytes() - reservedBytes + decodedBytes;
           if (
             bitmap.width <= 0 ||
             bitmap.height <= 0 ||
             bitmap.width > maxTextureDimension ||
             bitmap.height > maxTextureDimension ||
             pixels > maxTexturePixels ||
-            this.residentDecodedTextureBytes + additionalBytes > maxTotalDecodedBytes
+            totalAfterReplace > maxTotalDecodedBytes
           ) {
             throw new Error(
               `Decoded texture #${item.texId} (${bitmap.width}x${bitmap.height}, ${decodedBytes} bytes) exceeds decoded pixel budget`
@@ -350,26 +399,28 @@ export class SceneManager {
             rgba,
             item.srgb
           );
-          if (decodedBytes >= reservedBytes) {
-            this.residentDecodedTextureBytes += decodedBytes - reservedBytes;
-          } else {
-            this.residentDecodedTextureBytes = Math.max(
+          if (reservedBytes > 0) {
+            this.inFlightDecodedTextureBytes = Math.max(
               0,
-              this.residentDecodedTextureBytes - (reservedBytes - decodedBytes)
+              this.inFlightDecodedTextureBytes - reservedBytes
             );
+            reservedBytes = 0;
           }
-          reservedBytes = 0;
-          importDecodedBytes += decodedBytes;
+          if (!hasNativeTexResidency) {
+            this.fallbackResidentDecodedTextureBytes += decodedBytes;
+            fallbackImportDecodedBytes += decodedBytes;
+          }
           uploadedTextureIds.push(item.texId);
         } finally {
           bitmap.close();
         }
       } catch (err) {
         if (reservedBytes > 0) {
-          this.residentDecodedTextureBytes = Math.max(
+          this.inFlightDecodedTextureBytes = Math.max(
             0,
-            this.residentDecodedTextureBytes - reservedBytes
+            this.inFlightDecodedTextureBytes - reservedBytes
           );
+          reservedBytes = 0;
         }
         if (this.isDisposed()) {
           throw err instanceof Error
@@ -383,7 +434,7 @@ export class SceneManager {
 
     let rolledBack = false;
     if (failedTextures.length > 0 && shouldRollbackOnFailure) {
-      rolledBack = rollbackSpawnedSubtrees();
+      rolledBack = rollbackSpawnedImport();
     }
 
     if (failedTextures.length > 0 && options.strictTextures) {

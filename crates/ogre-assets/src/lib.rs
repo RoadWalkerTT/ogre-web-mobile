@@ -13,7 +13,10 @@ pub mod skeleton;
 pub mod texture;
 
 pub use error::AssetError;
-pub use gltf_loader::{load_gltf_from_slice, EmbeddedImage, LoadedSceneAsset, SceneNodeDef};
+pub use gltf_loader::{
+    load_gltf_from_slice, load_gltf_from_slice_with_budget, EmbeddedImage, LoadedSceneAsset,
+    SceneNodeDef,
+};
 pub use material::{AlphaMode, PbrMaterial};
 pub use mesh::{MeshData, MorphTarget, Vertex};
 pub use ogre_binary_mesh::parse_ogre_binary_mesh;
