@@ -14,7 +14,7 @@ npm install @ogre-wm/sdk
 Or install directly from a GitHub Release tarball:
 
 ```bash
-npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.2/ogre-wm-sdk-1.0.2.tgz
+npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.3/ogre-wm-sdk-1.0.3.tgz
 ```
 
 ## Quick Start

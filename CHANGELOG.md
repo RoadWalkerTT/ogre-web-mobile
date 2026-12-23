@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.0.3 (2026-12-23)
+
+### 安全硬化、glTF / Worker 正確性修復與可重現發佈
+* **資產匯入記憶體與資料安全**：
+  * [ibl.rs](crates/ogre-render/src/ibl.rs) 新增 `DEFAULT_HDR_MAX_DECODED_BYTES`（64 MiB）與 `parse_radiance_hdr_with_budget`，於配置像素緩衝前執行最小掃描線負載檢核與零配置掃描線預驗證，並採 `Vec::try_reserve_exact` 配置；[main.ts](apps/web-demo/src/main.ts) 新增 64 MiB 上傳檔案上限攔截。
+  * [ogre_binary_mesh.rs](crates/ogre-assets/src/ogre_binary_mesh.rs) 新增單檔 Submesh 上限（256）、累計頂點／索引／位元組預算、索引越界檢查與共用頂點 Submesh 按需壓縮重映射。
+* **glTF 2.0 層級、多骨架動畫、拓撲與並行貼圖隔離**：
+  * [gltf_loader.rs](crates/ogre-assets/src/gltf_loader.rs) 實作單一父節點與無環驗證、依選定場景以父優先前序輸出節點，徹底修復子節點先於父節點時層級被壓平的問題（同步覆蓋 WASM 與行動原生端）。
+  * [skeleton.rs](crates/ogre-assets/src/skeleton.rs) 與 [gltf_loader.rs](crates/ogre-assets/src/gltf_loader.rs) 隔離多骨架 `skin_animations`、新增 `STEP` 插值支援並明確拒絕 `CUBICSPLINE` 與非關節動畫；獨立分配 `DefaultGltfMaterial` 不再誤借 0 號材質；支援展開 `TriangleStrip` / `TriangleFan` 並明確拒絕非三角形拓撲。
+  * [scene-manager.ts](packages/sdk/src/scene-manager.ts) 改於第一個 `await` 之前同步抽離並清空 WASM 待解碼影像佇列，確保並行 `Promise.all` 載入不遺失貼圖，加入 `isDisposed()` 釋放保護與 `onTextureError` / `strictTextures` 錯誤回報。
+* **Worker 自動降級、狀態機、真實後端回報與行動版 Playground**：
+  * [wasm-bridge.ts](packages/sdk/src/wasm-bridge.ts)、[engine.ts](packages/sdk/src/engine.ts) 與 [ogre-worker-host.ts](packages/sdk/src/worker/ogre-worker-host.ts) 共用 `probeBrowserWebGpuAdapter` 與 `resolveWebBackendPlan`，修正 Worker `auto` 模式自動切換 `loadWebGlWasm`；導入 `idle` / `initializing` / `ready` / `disposed` 狀態機、就緒前訊息暫存與 `dispose` 競態清理；`OgreRoot` 一律回報真實橋接後端並於 `webgpu` 不可用時明確失敗。
+  * [lib.rs](crates/ogre-wasm/src/lib.rs) 與 [scene-manager.ts](packages/sdk/src/scene-manager.ts) 改採結構化 JSON 序列化射線拾取結果，完整支援含 `|`、雙引號與 Unicode 之實體名稱。
+  * [index.html](apps/web-demo/index.html) 與 [main.ts](apps/web-demo/src/main.ts) 實作 320 / 390 / 430 px 響應式行動介面（精簡安全區頂部 HUD、預設收合底部 Inspector 抽屜與 GPU 初始化錯誤重試遮罩）。
+* **行動端執行緒契約與發佈可重現性**：
+  * Android [OgreSurfaceView.kt](apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt)（`nativeLock`）與 iOS [OgreMetalView.swift](apps/mobile-shell/ios/OgreMetalView.swift)（`NSLock` 與冪等 `destroy()`）同步保護全部 C ABI 呼叫與內嵌影像抽離，並於 [OgreMobile.h](apps/mobile-shell/ios/OgreMobile.h) 與 [crates/ogre-mobile/src/lib.rs](crates/ogre-mobile/src/lib.rs) 明定單一擁有者執行緒契約。
+  * 納入 `Cargo.lock` 版控、全面採用 `--locked` 與 `npm ci`、釘選 GitHub Actions Commit SHA 與 Rust `1.100.1`、啟用 `wasm-pack` SHA-256 驗證、下放最小 Job 權限，並於 [release.yml](.github/workflows/release.yml) 強制 `OgreMobile.xcframework.zip` 雜湊與 `Package.swift` Fail-Closed 校驗。
+
 ## v1.0.2 (2026-12-23)
 
 ### 階段 A 跨平台套件生態分發閉環

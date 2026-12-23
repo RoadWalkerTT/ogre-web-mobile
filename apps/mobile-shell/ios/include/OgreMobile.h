@@ -5,6 +5,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/**
+ * Threading & Ownership Contract (C ABI):
+ * - A `MobileEngineHandle*` is NOT internally synchronized for concurrent C ABI calls.
+ * - Callers MUST serialize all accesses to a given handle (e.g., confine to a single render/UI
+ *   thread or guard every call and `ogre_mobile_destroy` with an external mutex).
+ * - Never invoke any function concurrently with `ogre_mobile_destroy`, and never use a handle
+ *   after `ogre_mobile_destroy` returns.
+ */
+
 #ifdef __cplusplus
 extern "C" {
 #endif

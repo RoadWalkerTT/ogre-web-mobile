@@ -24,6 +24,7 @@
 | **v1.0.0** | SemVer API 凍結、跨平台 Release 永久資產掛載、開源倉庫標準化與 GitHub 首次公開推送 | 已完成（v1.0.0 正式發佈） |
 | **v1.0.1** | 三輪全棧深度稽核修復（解析器安全邊界、WGSL 一致性與 `NaN` 防護、GPU GC 修正、iOS / Android 記憶體與手勢硬化、Node 24 CI） | 已完成（v1.0.1 正式發佈） |
 | **v1.0.2** | 階段 A 生態分發閉環：遠端 SwiftPM `Package.swift`（修正根目錄 XCFramework 壓縮格式與 SHA-256 校驗）、Android `maven-publish`（GitHub Packages）、npm 專用 README 與四端安裝文件 | 已完成（v1.0.2 正式發佈） |
+| **v1.0.3** | 外部深度檢討全量硬化：HDR 零配置驗證與 64 MiB 預算、Binary Mesh 總額度與壓縮、glTF 父優先層級／多骨架隔離／獨立預設材質／拓撲轉換、並行貼圖批次隔離、Worker 降級與狀態機、390 px 響應式介面、JSON 射線拾取、Android / iOS 原生執行緒契約與鎖定可重現發佈 | 已完成（v1.0.3 正式發佈） |
 | **v1.1.0（規劃中）** | 階段 B 渲染品質升級：HDRI Skybox 通道、多級 Kawase Bloom、可選 MSAA 4x、聚光燈陰影、glTF `KHR_texture_transform` / `TANGENT` 與可選 KTX2 BasisU 模組 | 規劃中 |
 | **v1.2.0（規劃中）** | 階段 C 效能剖析與生態擴充：GPU `TIMESTAMP_QUERY` 耗時分析、真實 glTF 黃金影像 CI 回歸、獨立 `ogre-physics-rapier` 物理外掛與多框架啟動樣板 | 規劃中 |
 
@@ -115,6 +116,11 @@
 1. 新增 [package-ios-xcframework.sh](../scripts/package-ios-xcframework.sh) 修正 `OgreMobile.xcframework.zip` 頂層目錄結構（使 `OgreMobile.xcframework/Info.plist` 位於壓縮檔根目錄），並將 [Package.swift](../Package.swift) 切換為遠端 `.binaryTarget(url:checksum:)` 通過真實 `swift package resolve` 驗證。
 2. 為 Android `:ogre-sdk` 補齊 `maven-publish`（含 `sourcesJar`、MIT POM 與 GitHub Packages Maven Registry 自動發佈），並為 `@ogre-wm/sdk` 新增專用 [packages/sdk/README.md](../packages/sdk/README.md)。
 3. 驗證 `ogre-core`、`ogre-assets` 與 `ogre-render` crates.io 封裝預演，並於 `README.md` 補齊 CI / Pages / Release 狀態徽章與四端標準安裝指南。
+
+### v1.0.3：安全硬化、glTF / Worker 正確性與可重現發佈（已完成）
+1. 完成外部深度檢討全部 13 項修補與 iOS 原生執行緒契約同步：HDR 64 MiB 預算與零配置掃描線預驗證、Binary Mesh 共用頂點壓縮與總額度、glTF 選定場景父優先層級／多骨架動畫隔離／`STEP` 插值／獨立預設材質／`TriangleStrip` 與 `TriangleFan` 展開，以及並行 glTF 內嵌貼圖批次隔離與釋放保護。
+2. 修正 Offscreen Worker `auto` 降級至 WebGL 2 與生命週期狀態機、`OgreRoot` 真實後端回報與明確失敗介面、結構化 JSON 射線拾取，以及 320 / 390 / 430 px 響應式行動 Playground。
+3. 納入 `Cargo.lock` 版控、全面採用 `--locked` 與 `npm ci`、釘選 GitHub Actions Commit SHA 與 Rust `1.100.1`、啟用 `wasm-pack` SHA-256 校驗與 `release.yml` Checksum Fail-Closed 保護。
 
 ### v1.1.0：階段 B 渲染品質與資產標準升級（規劃中）
 1. 新增複用 Split-Sum IBL 環境貼圖之 HDRI Skybox 通道、多級 Kawase Bloom 與可選 MSAA 4x（WebGL 2 自動降級 1x + FXAA）。
