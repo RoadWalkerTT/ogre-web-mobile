@@ -7,10 +7,10 @@ import type {
   WasmEngineBridge,
 } from "./types.js";
 import {
-  detectWebGraphicsBackend,
-  hasBrowserWebGpu,
   InMemoryEngineBridge,
   parseBackendKind,
+  probeBrowserWebGpuAdapter,
+  resolveWebBackendPlan,
 } from "./wasm-bridge.js";
 
 /**
@@ -18,6 +18,8 @@ import {
  */
 export class OgreRoot {
   readonly backend: GraphicsBackend;
+  /** True when running on the headless/in-memory bridge without an active GPU renderer. */
+  readonly isSimulated: boolean;
   private readonly bridge: WasmEngineBridge;
   private readonly sceneManager: SceneManager;
   private frameIndex = 0;
@@ -32,21 +34,26 @@ export class OgreRoot {
 
     if (options.wasmEngine) {
       this.bridge = options.wasmEngine;
-      this.backend = parseBackendKind(options.wasmEngine.backend_name());
+      this.isSimulated = false;
     } else {
-      this.backend = detectWebGraphicsBackend(options.canvas, options.preferredBackend ?? "auto");
       this.bridge = new InMemoryEngineBridge(sceneName, width, height);
+      this.isSimulated = true;
     }
 
-    this.sceneManager = new SceneManager(this.bridge, sceneName);
+    // Always report the active bridge's actual graphics backend (never misreport GPU capability
+    // as an active renderer when operating on the in-memory headless bridge).
+    this.backend = parseBackendKind(this.bridge.backend_name());
+    this.sceneManager = new SceneManager(this.bridge, sceneName, () => this.disposed);
   }
 
   /**
    * Asynchronously initializes the Rust `wgpu` WASM renderer bound to an HTML `<canvas>`.
    *
    * Dual-bundle policy:
-   * - Loads the slim `wasm-webgpu` bundle (~252 KB gzip) when WebGPU is available.
-   * - Falls back to loading `wasm-webgl` only when WebGPU is absent or explicitly bypassed.
+   * - Probes for a real WebGPU adapter before touching the canvas context.
+   * - Loads the slim `wasm-webgpu` bundle (~260 KB gzip) when WebGPU is available.
+   * - Falls back to `wasm-webgl` only when `preferredBackend === "auto"` and WebGPU is unavailable
+   *   or fails initialization; explicit `"webgpu"` requests fail fast without falling back.
    */
   static async create(options: EngineOptions): Promise<OgreRoot> {
     if (!options.canvas || (!options.loadWebGpuWasm && !options.loadWebGlWasm)) {
@@ -55,38 +62,32 @@ export class OgreRoot {
 
     const sceneName = options.sceneName ?? "DefaultScene";
     const preferred = options.preferredBackend ?? "auto";
-    const tryWebGpuFirst =
-      preferred !== "webgl2" && hasBrowserWebGpu() && Boolean(options.loadWebGpuWasm);
+    const hasWebGpuAdapter =
+      preferred === "webgl2" ? false : await probeBrowserWebGpuAdapter();
+    const plan = resolveWebBackendPlan(preferred, hasWebGpuAdapter, {
+      loadWebGpuWasm: options.loadWebGpuWasm,
+      loadWebGlWasm: options.loadWebGlWasm,
+    });
 
-    if (tryWebGpuFirst && options.loadWebGpuWasm) {
+    let lastError: unknown;
+    for (const step of plan) {
       try {
-        const mod = await options.loadWebGpuWasm();
+        const mod = await step.load();
         await mod.default();
         const engine = await mod.WasmOgreEngine.create_with_canvas(
           options.canvas,
           sceneName,
-          "webgpu"
+          step.backend
         );
         return new OgreRoot({ ...options, wasmEngine: engine });
-      } catch (webgpuErr) {
-        if (preferred === "webgpu" || !options.loadWebGlWasm) {
-          throw webgpuErr;
-        }
+      } catch (err) {
+        lastError = err;
       }
     }
 
-    if (options.loadWebGlWasm) {
-      const mod = await options.loadWebGlWasm();
-      await mod.default();
-      const engine = await mod.WasmOgreEngine.create_with_canvas(
-        options.canvas,
-        sceneName,
-        "webgl2"
-      );
-      return new OgreRoot({ ...options, wasmEngine: engine });
-    }
-
-    return new OgreRoot(options);
+    throw lastError instanceof Error
+      ? lastError
+      : new Error(`Failed to initialize OgreWM renderer: ${String(lastError)}`);
   }
 
   getSceneManager(): SceneManager {

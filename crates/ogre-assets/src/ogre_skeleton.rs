@@ -87,9 +87,7 @@ pub fn parse_ogre_skeleton_xml(xml: &str) -> Result<(Skeleton, Vec<AnimationClip
             if let Some(&ji) = bone_name_to_idx.get(bone_name) {
                 cur_track = Some(AnimationChannel {
                     joint_index: ji,
-                    translations: Vec::new(),
-                    rotations: Vec::new(),
-                    scales: Vec::new(),
+                    ..AnimationChannel::default()
                 });
             }
         } else if clean == "/track" {

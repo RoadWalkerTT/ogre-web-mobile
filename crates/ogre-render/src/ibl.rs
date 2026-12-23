@@ -7,6 +7,10 @@ pub const IBL_ENV_HEIGHT: u32 = 64;
 pub const IBL_MIP_LEVELS: u32 = 5;
 pub const IBL_HDR_MAX_SCALE: f32 = 4.0;
 pub const BRDF_LUT_SIZE: u32 = 64;
+/// Default maximum decoded RGB f32 buffer size for a single `.hdr` import (64 MiB).
+/// Accommodates standard 2048×1024 (24 MiB) and 4096×1024 (48 MiB) HDRIs while preventing
+/// untrusted 8K headers from exhausting browser WASM or mobile RAM.
+pub const DEFAULT_HDR_MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Decoded linear floating-point Equirectangular HDR image.
 #[derive(Debug, Clone)]
@@ -17,8 +21,18 @@ pub struct HdrImage {
     pub pixels: Vec<[f32; 3]>,
 }
 
-/// Parses a Radiance RGBE `.hdr` image (supports both RLE-compressed and uncompressed scanlines).
+/// Parses a Radiance RGBE `.hdr` image using [`DEFAULT_HDR_MAX_DECODED_BYTES`] as the decoded
+/// pixel-buffer budget (supports both RLE-compressed and uncompressed scanlines).
 pub fn parse_radiance_hdr(bytes: &[u8]) -> Result<HdrImage, RenderError> {
+    parse_radiance_hdr_with_budget(bytes, DEFAULT_HDR_MAX_DECODED_BYTES)
+}
+
+/// Parses a Radiance RGBE `.hdr` image while enforcing an explicit `max_decoded_bytes` budget
+/// and validating scanline integrity before allocating the decoded floating-point pixel buffer.
+pub fn parse_radiance_hdr_with_budget(
+    bytes: &[u8],
+    max_decoded_bytes: usize,
+) -> Result<HdrImage, RenderError> {
     if bytes.len() < 16 {
         return Err(RenderError::SurfaceError(
             "HDR buffer too short".to_string(),
@@ -104,10 +118,120 @@ pub fn parse_radiance_hdr(bytes: &[u8]) -> Result<HdrImage, RenderError> {
     let pixel_count = (width as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| RenderError::SurfaceError("HDR pixel count overflow".to_string()))?;
-    let mut pixels = vec![[0.0f32; 3]; pixel_count];
-    let mut scanline = vec![0u8; (width as usize) * 4];
+    let decoded_bytes = pixel_count
+        .checked_mul(std::mem::size_of::<[f32; 3]>())
+        .ok_or_else(|| RenderError::SurfaceError("HDR decoded byte size overflow".to_string()))?;
+    if decoded_bytes > max_decoded_bytes {
+        return Err(RenderError::SurfaceError(format!(
+            "HDR decoded size ({decoded_bytes} bytes for {width}x{height}) exceeds configured budget ({max_decoded_bytes} bytes)"
+        )));
+    }
 
-    for y in 0..height as usize {
+    // Feasibility lower-bound check before allocating any pixel or scanline buffers.
+    // Every new-RLE scanline requires 4 header bytes plus at least 2 bytes per 127-pixel run across
+    // 4 channels; uncompressed scanlines require `width * 4` bytes.
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let uncompressed_line_bytes = width_usize
+        .checked_mul(4)
+        .ok_or_else(|| RenderError::SurfaceError("HDR scanline size overflow".to_string()))?;
+    let min_bytes_per_scanline = if (8..=0x7fff).contains(&width) {
+        let min_rle_per_channel = width_usize.div_ceil(127).saturating_mul(2);
+        let min_rle_line = 4usize.saturating_add(min_rle_per_channel.saturating_mul(4));
+        uncompressed_line_bytes.min(min_rle_line)
+    } else {
+        uncompressed_line_bytes
+    };
+    let min_payload_bytes = height_usize.saturating_mul(min_bytes_per_scanline);
+    let remaining_bytes = bytes.len().saturating_sub(pos);
+    if remaining_bytes < min_payload_bytes {
+        return Err(RenderError::SurfaceError(format!(
+            "truncated HDR pixel payload ({remaining_bytes} bytes available, minimum {min_payload_bytes} required for {width}x{height})"
+        )));
+    }
+
+    // Zero-allocation scanline validation pass: verify the entire RLE/raw stream before allocating
+    // the full `pixels` buffer so truncated or corrupt payloads never grow WASM linear memory.
+    validate_hdr_scanlines(bytes, pos, width, height)?;
+
+    let mut pixels: Vec<[f32; 3]> = Vec::new();
+    pixels.try_reserve_exact(pixel_count).map_err(|_| {
+        RenderError::SurfaceError(format!(
+            "failed to allocate HDR pixel buffer ({decoded_bytes} bytes)"
+        ))
+    })?;
+    pixels.resize(pixel_count, [0.0f32; 3]);
+
+    let mut scanline: Vec<u8> = Vec::new();
+    scanline
+        .try_reserve_exact(uncompressed_line_bytes)
+        .map_err(|_| RenderError::SurfaceError("failed to allocate HDR scanline".to_string()))?;
+    scanline.resize(uncompressed_line_bytes, 0u8);
+
+    for y in 0..height_usize {
+        let is_new_rle = bytes[pos] == 2
+            && bytes[pos + 1] == 2
+            && ((u16::from(bytes[pos + 2]) << 8) | u16::from(bytes[pos + 3])) == width as u16;
+
+        if is_new_rle && (8..=0x7fff).contains(&width) {
+            pos += 4;
+            for ch in 0..4usize {
+                let mut x = 0usize;
+                while x < width_usize {
+                    let code = bytes[pos];
+                    pos += 1;
+                    if code > 128 {
+                        let count = (code - 128) as usize;
+                        let val = bytes[pos];
+                        pos += 1;
+                        for k in 0..count {
+                            scanline[(x + k) * 4 + ch] = val;
+                        }
+                        x += count;
+                    } else {
+                        let count = code as usize;
+                        for k in 0..count {
+                            scanline[(x + k) * 4 + ch] = bytes[pos + k];
+                        }
+                        pos += count;
+                        x += count;
+                    }
+                }
+            }
+        } else {
+            scanline.copy_from_slice(&bytes[pos..pos + uncompressed_line_bytes]);
+            pos += uncompressed_line_bytes;
+        }
+
+        let dst_y = if flip_y { (height_usize - 1) - y } else { y };
+        for x in 0..width_usize {
+            let r = scanline[x * 4];
+            let g = scanline[x * 4 + 1];
+            let b = scanline[x * 4 + 2];
+            let e = scanline[x * 4 + 3];
+            pixels[dst_y * width_usize + x] = rgbe_to_linear(r, g, b, e);
+        }
+    }
+
+    Ok(HdrImage {
+        width,
+        height,
+        pixels,
+    })
+}
+
+fn validate_hdr_scanlines(
+    bytes: &[u8],
+    mut pos: usize,
+    width: u32,
+    height: u32,
+) -> Result<(), RenderError> {
+    let width_usize = width as usize;
+    let uncompressed_line_bytes = width_usize
+        .checked_mul(4)
+        .ok_or_else(|| RenderError::SurfaceError("HDR scanline size overflow".to_string()))?;
+
+    for _ in 0..height as usize {
         if pos + 4 > bytes.len() {
             return Err(RenderError::SurfaceError(
                 "truncated HDR scanline data".to_string(),
@@ -120,9 +244,9 @@ pub fn parse_radiance_hdr(bytes: &[u8]) -> Result<HdrImage, RenderError> {
 
         if is_new_rle && (8..=0x7fff).contains(&width) {
             pos += 4;
-            for ch in 0..4usize {
+            for _ in 0..4usize {
                 let mut x = 0usize;
-                while x < width as usize {
+                while x < width_usize {
                     if pos >= bytes.len() {
                         return Err(RenderError::SurfaceError(
                             "truncated HDR RLE stream".to_string(),
@@ -132,26 +256,19 @@ pub fn parse_radiance_hdr(bytes: &[u8]) -> Result<HdrImage, RenderError> {
                     pos += 1;
                     if code > 128 {
                         let count = (code - 128) as usize;
-                        if pos >= bytes.len() || x + count > width as usize {
+                        if pos >= bytes.len() || x + count > width_usize {
                             return Err(RenderError::SurfaceError(
                                 "corrupt HDR RLE run".to_string(),
                             ));
                         }
-                        let val = bytes[pos];
                         pos += 1;
-                        for k in 0..count {
-                            scanline[(x + k) * 4 + ch] = val;
-                        }
                         x += count;
                     } else {
                         let count = code as usize;
-                        if count == 0 || pos + count > bytes.len() || x + count > width as usize {
+                        if count == 0 || pos + count > bytes.len() || x + count > width_usize {
                             return Err(RenderError::SurfaceError(
                                 "corrupt HDR RLE literal".to_string(),
                             ));
-                        }
-                        for k in 0..count {
-                            scanline[(x + k) * 4 + ch] = bytes[pos + k];
                         }
                         pos += count;
                         x += count;
@@ -159,31 +276,15 @@ pub fn parse_radiance_hdr(bytes: &[u8]) -> Result<HdrImage, RenderError> {
                 }
             }
         } else {
-            let needed = (width as usize) * 4;
-            if pos + needed > bytes.len() {
+            if pos + uncompressed_line_bytes > bytes.len() {
                 return Err(RenderError::SurfaceError(
                     "truncated uncompressed HDR scanline".to_string(),
                 ));
             }
-            scanline.copy_from_slice(&bytes[pos..pos + needed]);
-            pos += needed;
-        }
-
-        let dst_y = if flip_y { (height as usize - 1) - y } else { y };
-        for x in 0..width as usize {
-            let r = scanline[x * 4];
-            let g = scanline[x * 4 + 1];
-            let b = scanline[x * 4 + 2];
-            let e = scanline[x * 4 + 3];
-            pixels[dst_y * (width as usize) + x] = rgbe_to_linear(r, g, b, e);
+            pos += uncompressed_line_bytes;
         }
     }
-
-    Ok(HdrImage {
-        width,
-        height,
-        pixels,
-    })
+    Ok(())
 }
 
 fn rgbe_to_linear(r: u8, g: u8, b: u8, e: u8) -> [f32; 3] {
@@ -618,5 +719,46 @@ mod tests {
         let mips = build_prefiltered_mips(&empty, 8, 4, 3);
         assert_eq!(mips.len(), 3);
         assert_eq!(mips[0].2.len(), 8 * 4 * 4);
+    }
+
+    #[test]
+    fn rejects_truncated_and_over_budget_hdr_headers_before_allocating() {
+        // 51-byte truncated 2048x1024 header must fail before allocating ~24 MiB pixel buffer.
+        let truncated_2k = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1024 +X 2048\n";
+        let err = parse_radiance_hdr(truncated_2k).unwrap_err();
+        assert!(
+            err.to_string().contains("truncated HDR pixel payload"),
+            "unexpected error: {err}"
+        );
+
+        // 8192x4096 header (384 MiB RGB f32) exceeds default 64 MiB decoded budget.
+        let over_budget_8k = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4096 +X 8192\n";
+        let err_8k = parse_radiance_hdr(over_budget_8k).unwrap_err();
+        assert!(
+            err_8k.to_string().contains("exceeds configured budget"),
+            "unexpected 8K error: {err_8k}"
+        );
+
+        // Valid RLE-compressed 16x4 HDR succeeds within budget and fails if budget is tightened.
+        let mut rle_hdr = Vec::new();
+        rle_hdr.extend_from_slice(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 16\n");
+        for _ in 0..4 {
+            rle_hdr.extend_from_slice(&[2, 2, 0, 16]); // new-RLE header for width=16
+                                                       // 4 channels, each a 16-pixel run (128 + 16 = 144)
+            rle_hdr.extend_from_slice(&[144, 128]); // R
+            rle_hdr.extend_from_slice(&[144, 64]); // G
+            rle_hdr.extend_from_slice(&[144, 32]); // B
+            rle_hdr.extend_from_slice(&[144, 129]); // E
+        }
+        let img = parse_radiance_hdr_with_budget(&rle_hdr, 16 * 4 * 12).expect("exact budget");
+        assert_eq!((img.width, img.height), (16, 4));
+        assert!((img.pixels[0][0] - 1.0).abs() < 0.02);
+
+        // Truncating final byte fails during scanline dry-run validation.
+        let truncated_tail = &rle_hdr[..rle_hdr.len() - 1];
+        assert!(parse_radiance_hdr(truncated_tail).is_err());
+
+        // Budget smaller than decoded RGB f32 bytes rejects before decoding.
+        assert!(parse_radiance_hdr_with_budget(&rle_hdr, 16 * 4 * 12 - 1).is_err());
     }
 }

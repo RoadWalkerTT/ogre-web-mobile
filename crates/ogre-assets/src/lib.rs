@@ -25,7 +25,9 @@ pub use ogre_skeleton::{parse_ogre_binary_skeleton, parse_ogre_skeleton_xml};
 pub use ogre_xml_parser::{
     parse_ogre_dotscene, parse_ogre_mesh_xml, DotScene, DotSceneEntity, DotSceneNode,
 };
-pub use skeleton::{AnimationChannel, AnimationClip, AnimationPlayer, Joint, Keyframe, Skeleton};
+pub use skeleton::{
+    AnimationChannel, AnimationClip, AnimationPlayer, InterpolationMode, Joint, Keyframe, Skeleton,
+};
 pub use texture::{
     parse_ktx2_header, parse_ktx2_levels, Ktx2Header, Ktx2Image, Ktx2Level, TextureData,
     TextureFormat,

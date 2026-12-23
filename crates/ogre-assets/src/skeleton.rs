@@ -16,12 +16,22 @@ pub struct Keyframe<T> {
     pub value: T,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InterpolationMode {
+    #[default]
+    Linear,
+    Step,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct AnimationChannel {
     pub joint_index: usize,
     pub translations: Vec<Keyframe<Vec3>>,
     pub rotations: Vec<Keyframe<Quat>>,
     pub scales: Vec<Keyframe<Vec3>>,
+    pub translation_interpolation: InterpolationMode,
+    pub rotation_interpolation: InterpolationMode,
+    pub scale_interpolation: InterpolationMode,
 }
 
 #[derive(Debug, Clone)]
@@ -61,13 +71,13 @@ impl Skeleton {
                 if ch.joint_index >= count {
                     continue;
                 }
-                if let Some(v) = sample_vec3(&ch.translations, t) {
+                if let Some(v) = sample_vec3(&ch.translations, t, ch.translation_interpolation) {
                     translations[ch.joint_index] = v;
                 }
-                if let Some(q) = sample_quat(&ch.rotations, t) {
+                if let Some(q) = sample_quat(&ch.rotations, t, ch.rotation_interpolation) {
                     rotations[ch.joint_index] = q;
                 }
-                if let Some(s) = sample_vec3(&ch.scales, t) {
+                if let Some(s) = sample_vec3(&ch.scales, t, ch.scale_interpolation) {
                     scales[ch.joint_index] = s;
                 }
             }
@@ -194,7 +204,6 @@ impl Skeleton {
             channels: vec![
                 AnimationChannel {
                     joint_index: 1,
-                    translations: Vec::new(),
                     rotations: vec![
                         Keyframe {
                             time_sec: 0.0,
@@ -209,11 +218,10 @@ impl Skeleton {
                             value: Quat::from_rotation_z(-0.45),
                         },
                     ],
-                    scales: Vec::new(),
+                    ..AnimationChannel::default()
                 },
                 AnimationChannel {
                     joint_index: 2,
-                    translations: Vec::new(),
                     rotations: vec![
                         Keyframe {
                             time_sec: 0.0,
@@ -228,7 +236,7 @@ impl Skeleton {
                             value: Quat::from_rotation_z(-0.55),
                         },
                     ],
-                    scales: Vec::new(),
+                    ..AnimationChannel::default()
                 },
             ],
         };
@@ -239,7 +247,6 @@ impl Skeleton {
             channels: vec![
                 AnimationChannel {
                     joint_index: 1,
-                    translations: Vec::new(),
                     rotations: vec![
                         Keyframe {
                             time_sec: 0.0,
@@ -254,11 +261,10 @@ impl Skeleton {
                             value: Quat::from_rotation_y(-0.8),
                         },
                     ],
-                    scales: Vec::new(),
+                    ..AnimationChannel::default()
                 },
                 AnimationChannel {
                     joint_index: 2,
-                    translations: Vec::new(),
                     rotations: vec![
                         Keyframe {
                             time_sec: 0.0,
@@ -273,7 +279,7 @@ impl Skeleton {
                             value: Quat::from_rotation_x(-0.4),
                         },
                     ],
-                    scales: Vec::new(),
+                    ..AnimationChannel::default()
                 },
             ],
         };
@@ -414,13 +420,13 @@ fn sample_pose(
             if ch.joint_index >= count {
                 continue;
             }
-            if let Some(v) = sample_vec3(&ch.translations, t) {
+            if let Some(v) = sample_vec3(&ch.translations, t, ch.translation_interpolation) {
                 translations[ch.joint_index] = v;
             }
-            if let Some(q) = sample_quat(&ch.rotations, t) {
+            if let Some(q) = sample_quat(&ch.rotations, t, ch.rotation_interpolation) {
                 rotations[ch.joint_index] = q;
             }
-            if let Some(s) = sample_vec3(&ch.scales, t) {
+            if let Some(s) = sample_vec3(&ch.scales, t, ch.scale_interpolation) {
                 scales[ch.joint_index] = s;
             }
         }
@@ -458,7 +464,7 @@ fn resolve_joint_global(
     visit_state[idx] = 2;
 }
 
-fn sample_vec3(frames: &[Keyframe<Vec3>], t: f32) -> Option<Vec3> {
+fn sample_vec3(frames: &[Keyframe<Vec3>], t: f32, mode: InterpolationMode) -> Option<Vec3> {
     if frames.is_empty() {
         return None;
     }
@@ -466,16 +472,22 @@ fn sample_vec3(frames: &[Keyframe<Vec3>], t: f32) -> Option<Vec3> {
         return Some(frames[0].value);
     }
     for pair in frames.windows(2) {
-        if t <= pair[1].time_sec {
+        if t < pair[1].time_sec {
+            if mode == InterpolationMode::Step {
+                return Some(pair[0].value);
+            }
             let span = (pair[1].time_sec - pair[0].time_sec).max(1e-6);
             let alpha = ((t - pair[0].time_sec) / span).clamp(0.0, 1.0);
             return Some(pair[0].value.lerp(pair[1].value, alpha));
+        }
+        if (t - pair[1].time_sec).abs() <= 1e-6 {
+            return Some(pair[1].value);
         }
     }
     frames.last().map(|k| k.value)
 }
 
-fn sample_quat(frames: &[Keyframe<Quat>], t: f32) -> Option<Quat> {
+fn sample_quat(frames: &[Keyframe<Quat>], t: f32, mode: InterpolationMode) -> Option<Quat> {
     if frames.is_empty() {
         return None;
     }
@@ -483,7 +495,10 @@ fn sample_quat(frames: &[Keyframe<Quat>], t: f32) -> Option<Quat> {
         return Some(frames[0].value.normalize());
     }
     for pair in frames.windows(2) {
-        if t <= pair[1].time_sec {
+        if t < pair[1].time_sec {
+            if mode == InterpolationMode::Step {
+                return Some(pair[0].value.normalize());
+            }
             let span = (pair[1].time_sec - pair[0].time_sec).max(1e-6);
             let alpha = ((t - pair[0].time_sec) / span).clamp(0.0, 1.0);
             return Some(
@@ -492,6 +507,9 @@ fn sample_quat(frames: &[Keyframe<Quat>], t: f32) -> Option<Quat> {
                     .normalize()
                     .slerp(pair[1].value.normalize(), alpha),
             );
+        }
+        if (t - pair[1].time_sec).abs() <= 1e-6 {
+            return Some(pair[1].value.normalize());
         }
     }
     frames.last().map(|k| k.value.normalize())
@@ -540,8 +558,7 @@ mod tests {
                         value: Vec3::new(0.0, 4.0, 0.0),
                     },
                 ],
-                rotations: Vec::new(),
-                scales: Vec::new(),
+                ..AnimationChannel::default()
             }],
         };
 

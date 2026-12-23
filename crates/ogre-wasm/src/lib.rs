@@ -499,8 +499,25 @@ impl WasmOgreEngine {
         parent_raw: u64,
         bytes: &[u8],
     ) -> Result<u32, JsValue> {
+        let base_parent = NodeHandle::from_u64(parent_raw);
+        // Validate parent handle upfront so failed calls leave zero partial meshes/textures/nodes.
+        self.scene
+            .nodes()
+            .world_matrix(base_parent)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+
         let mut asset =
             load_gltf_from_slice(bytes).map_err(|err| JsValue::from_str(&err.to_string()))?;
+        for (idx, node_def) in asset.nodes.iter().enumerate() {
+            if let Some(p) = node_def.parent {
+                if p >= idx {
+                    return Err(JsValue::from_str(
+                        "glTF node list is not topologically parent-first",
+                    ));
+                }
+            }
+        }
+
         let mesh_base = self.meshes.len() as u32;
         let mat_base = self.materials.len() as u32;
         let tex_base = self.textures.len() as u32;
@@ -550,24 +567,25 @@ impl WasmOgreEngine {
         self.meshes.extend(asset.meshes);
         self.materials.extend(asset.materials);
 
-        // Register each skeleton into its own dynamic GPU skin slot (`1..N`).
+        // Register each skeleton into its own dynamic GPU skin slot (`1..N`) with its isolated clips.
         let skin_slot_base = (self.skeletons.len() as u32) + 1;
-        for skel in asset.skeletons {
+        let loaded_skin_count = asset.skeletons.len();
+        for (skel, clips) in asset.skeletons.into_iter().zip(asset.skin_animations) {
             let mut player = AnimationPlayer::default();
-            if !asset.animations.is_empty() {
+            if !clips.is_empty() {
                 player.play(0, true);
             }
-            self.skeletons
-                .push((skel, asset.animations.clone(), player));
+            self.skeletons.push((skel, clips, player));
         }
 
-        let base_parent = NodeHandle::from_u64(parent_raw);
         let mut node_handles: Vec<NodeHandle> = Vec::with_capacity(asset.nodes.len());
         for node_def in &asset.nodes {
-            let parent = node_def
-                .parent
-                .and_then(|p| node_handles.get(p).copied())
-                .unwrap_or(base_parent);
+            let parent = match node_def.parent {
+                Some(p) => *node_handles.get(p).ok_or_else(|| {
+                    JsValue::from_str("glTF parent node handle missing during instantiation")
+                })?,
+                None => base_parent,
+            };
             let h = self
                 .scene
                 .create_scene_node(parent, node_def.name.clone())
@@ -596,9 +614,11 @@ impl WasmOgreEngine {
                     MaterialId(mat_base + *mat_idx as u32),
                 );
                 if let Some(s_idx) = node_def.skin_index {
-                    let _ = self
-                        .scene
-                        .set_entity_skin(e, Some(skin_slot_base + s_idx as u32));
+                    if s_idx < loaded_skin_count {
+                        let _ = self
+                            .scene
+                            .set_entity_skin(e, Some(skin_slot_base + s_idx as u32));
+                    }
                 }
                 let _ = self.scene.attach_entity_to_node(e, h);
             }
@@ -772,10 +792,21 @@ impl WasmOgreEngine {
     }
 
     /// Casts a world-space picking ray from normalized screen coordinates (`[0, 1]`).
-    /// Returns `"<name>|<entityHandle>|<distance>"` on hit, or an empty string on miss.
+    /// Returns a structured JSON object `{"name":"...","entity":"<u64>","distance":<f32>}` on hit,
+    /// or an empty string on miss, safely preserving arbitrary entity names (including `|`, quotes, Unicode).
     pub fn pick_entity_at_screen(&mut self, norm_x: f32, norm_y: f32) -> String {
         if let Some(hit) = self.scene.pick_entity_at_screen(norm_x, norm_y) {
-            format!("{}|{}|{:.3}", hit.name, hit.entity.to_u64(), hit.distance)
+            let dist = if hit.distance.is_finite() {
+                hit.distance
+            } else {
+                0.0
+            };
+            format!(
+                r#"{{"name":"{}","entity":"{}","distance":{:.6}}}"#,
+                escape_json_str(&hit.name),
+                hit.entity.to_u64(),
+                dist
+            )
         } else {
             String::new()
         }
@@ -1031,5 +1062,38 @@ impl WasmOgreEngine {
 
     pub fn last_culled_count(&self) -> u32 {
         self.last_stats.culled_entities
+    }
+}
+
+fn escape_json_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_json_strings_with_pipes_quotes_and_unicode() {
+        let raw = "Arm|Left\"01\"\\測試\n\u{07}";
+        let escaped = escape_json_str(raw);
+        assert_eq!(escaped, "Arm|Left\\\"01\\\"\\\\測試\\n\\u0007");
     }
 }

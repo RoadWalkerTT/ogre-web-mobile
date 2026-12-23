@@ -17,8 +17,9 @@ pub use headless::{
     OffscreenFrame,
 };
 pub use ibl::{
-    build_prefiltered_mips, generate_ggx_brdf_lut_rgba8, parse_radiance_hdr, synthesize_preset_hdr,
-    GpuIblResources, HdrImage,
+    build_prefiltered_mips, generate_ggx_brdf_lut_rgba8, parse_radiance_hdr,
+    parse_radiance_hdr_with_budget, synthesize_preset_hdr, GpuIblResources, HdrImage,
+    DEFAULT_HDR_MAX_DECODED_BYTES,
 };
 pub use pipeline::{align_up, GpuMesh, GpuResourceStats, GpuTexture, PbrRenderer};
 pub use renderer::{
