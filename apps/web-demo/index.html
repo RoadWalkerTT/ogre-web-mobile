@@ -2,7 +2,7 @@
 <html lang="zh-Hant">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%230f172a'/><polygon points='16,5 27,11 27,21 16,27 5,21 5,11' fill='%2338bdf8'/></svg>" />
     <title>OgreWM Interactive Playground &amp; Scene Inspector</title>
     <style>
@@ -29,6 +29,7 @@
       #ogre-canvas {
         width: 100vw;
         height: 100vh;
+        height: 100dvh;
         display: block;
         touch-action: none;
         cursor: grab;
@@ -38,8 +39,8 @@
       }
       .hud-card {
         position: fixed;
-        top: 16px;
-        left: 16px;
+        top: max(16px, env(safe-area-inset-top));
+        left: max(16px, env(safe-area-inset-left));
         width: 280px;
         padding: 14px 16px;
         background: var(--panel);
@@ -48,12 +49,22 @@
         backdrop-filter: blur(10px);
         font-size: 12px;
         line-height: 1.65;
+        z-index: 10;
+      }
+      .hud-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 6px;
       }
       .hud-title {
         font-size: 14px;
         font-weight: 600;
         color: #f8fafc;
-        margin-bottom: 6px;
+      }
+      .mobile-only {
+        display: none;
       }
       #hud-metrics {
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -62,9 +73,9 @@
       }
       .inspector {
         position: fixed;
-        top: 16px;
-        right: 16px;
-        bottom: 16px;
+        top: max(16px, env(safe-area-inset-top));
+        right: max(16px, env(safe-area-inset-right));
+        bottom: max(16px, env(safe-area-inset-bottom));
         width: 310px;
         padding: 14px 16px;
         background: var(--panel);
@@ -73,6 +84,107 @@
         backdrop-filter: blur(10px);
         overflow-y: auto;
         font-size: 12px;
+        z-index: 20;
+      }
+      .inspector-sheet-bar {
+        display: none;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 10px;
+        padding-bottom: 8px;
+        border-bottom: 1px solid var(--border);
+      }
+      #error-overlay {
+        position: fixed;
+        inset: 0;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        background: rgba(11, 16, 24, 0.86);
+        backdrop-filter: blur(8px);
+        z-index: 30;
+      }
+      #error-overlay.visible {
+        display: flex;
+      }
+      .error-card {
+        max-width: 420px;
+        width: 100%;
+        padding: 18px 20px;
+        background: var(--panel);
+        border: 1px solid rgba(248, 113, 113, 0.45);
+        border-radius: 12px;
+      }
+      .error-card h2 {
+        margin: 0 0 8px 0;
+        font-size: 15px;
+        color: #fca5a5;
+      }
+      .error-card p {
+        margin: 0 0 14px 0;
+        font-size: 12px;
+        line-height: 1.5;
+        color: #cbd5e1;
+        word-break: break-word;
+      }
+      .error-actions {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      @media (max-width: 768px) {
+        .hud-card {
+          top: max(10px, env(safe-area-inset-top));
+          left: max(10px, env(safe-area-inset-left));
+          right: max(10px, env(safe-area-inset-right));
+          width: auto;
+          padding: 8px 12px;
+          line-height: 1.4;
+        }
+        .hud-header {
+          margin-bottom: 4px;
+        }
+        .hud-title {
+          font-size: 13px;
+        }
+        .mobile-only {
+          display: inline-flex;
+          align-items: center;
+          padding: 4px 10px;
+          font-size: 11px;
+        }
+        #hud-metrics {
+          font-size: 11px;
+          white-space: pre-wrap;
+        }
+        #status-msg {
+          margin-top: 3px;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .inspector {
+          top: auto;
+          left: max(10px, env(safe-area-inset-left));
+          right: max(10px, env(safe-area-inset-right));
+          bottom: max(10px, env(safe-area-inset-bottom));
+          width: auto;
+          max-height: 58dvh;
+          border-radius: 12px;
+          transform: translateY(calc(100% + 32px));
+          opacity: 0;
+          pointer-events: none;
+          transition: transform 0.2s ease, opacity 0.2s ease;
+        }
+        .inspector.open {
+          transform: translateY(0);
+          opacity: 1;
+          pointer-events: auto;
+        }
+        .inspector-sheet-bar {
+          display: flex;
+        }
       }
       .section {
         margin-bottom: 14px;
@@ -149,12 +261,38 @@
     <canvas id="ogre-canvas"></canvas>
 
     <div class="hud-card">
-      <div class="hud-title">OgreWM Playground</div>
+      <div class="hud-header">
+        <div class="hud-title">OgreWM Playground</div>
+        <button
+          id="btn-toggle-inspector"
+          class="mobile-only"
+          type="button"
+          aria-expanded="false"
+          aria-controls="scene-inspector"
+        >
+          Inspector
+        </button>
+      </div>
       <div id="hud-metrics">Initializing WASM wgpu engine...</div>
       <div id="status-msg">Drag to orbit, scroll/pinch to zoom.</div>
     </div>
 
-    <aside class="inspector">
+    <div id="error-overlay" role="alert" aria-live="assertive">
+      <div class="error-card">
+        <h2>GPU Renderer Unavailable</h2>
+        <p id="error-message">Failed to initialize the graphics renderer.</p>
+        <div class="error-actions">
+          <button id="btn-retry-init" type="button">Retry</button>
+          <button id="btn-switch-webgl2" type="button">Switch to WebGL 2</button>
+        </div>
+      </div>
+    </div>
+
+    <aside id="scene-inspector" class="inspector">
+      <div class="inspector-sheet-bar">
+        <strong style="font-size:12px;color:#f8fafc;">Scene Inspector</strong>
+        <button id="btn-close-inspector" type="button" style="padding:4px 10px;font-size:11px;">Close</button>
+      </div>
       <div class="section">
         <h3>Compositor Pipeline</h3>
         <label class="row">

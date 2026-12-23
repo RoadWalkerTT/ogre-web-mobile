@@ -108,4 +108,218 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
     root.setDebugDraw({ wireframeAabb: true, lightGizmos: true });
     assert.equal(sm.gcUnusedGpuResources(), 0);
   });
+
+  it("enforces HDR budget with zero WASM memory growth, preserves child-before-parent glTF, isolates parallel texture batches, and picks pipe entity names in real WASM", async (t) => {
+    if (!existsSync(wasmBinaryPath) || !existsSync(wasmJsPath)) {
+      t.skip("WASM artifact not built yet; run ./scripts/build-wasm.sh");
+      return;
+    }
+
+    const wasmBytes = readFileSync(wasmBinaryPath);
+    const mod = (await import(pathToFileURL(wasmJsPath).href)) as unknown as {
+      initSync: (opts: { module: BufferSource }) => { memory?: WebAssembly.Memory };
+      WasmOgreEngine: new (sceneName: string, width: number, height: number) => WasmEngineBridge;
+    };
+    const instance = mod.initSync({ module: wasmBytes });
+    const wasmEngine = new mod.WasmOgreEngine("HardeningWasmScene", 1280, 720);
+    const root = new OgreRoot({ wasmEngine });
+    const sm = root.getSceneManager();
+
+    // 1) P1-1: Truncated 51-byte 2048x1024 HDR header must fail with zero WASM linear memory growth.
+    const memBefore = instance.memory?.buffer.byteLength ?? 0;
+    const truncatedHdr = new TextEncoder().encode(
+      "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1024 +X 2048\n"
+    );
+    assert.throws(() => root.loadHdrEnvironment(truncatedHdr));
+    const memAfter = instance.memory?.buffer.byteLength ?? 0;
+    assert.equal(
+      memAfter - memBefore,
+      0,
+      `expected 0 bytes WASM memory growth on truncated HDR, grew by ${memAfter - memBefore} bytes`
+    );
+
+    // 2) P1-2: Valid glTF storing Child at index 0 and Parent at index 1 (Parent.children = [0])
+    const packGlb = (jsonObj: unknown, bin: Uint8Array): Uint8Array => {
+      const jsonBytes = new TextEncoder().encode(JSON.stringify(jsonObj));
+      const jsonPadLen = (jsonBytes.length + 3) & ~3;
+      const binPadLen = (bin.length + 3) & ~3;
+      const total = 12 + 8 + jsonPadLen + 8 + binPadLen;
+      const out = new Uint8Array(total);
+      const dv = new DataView(out.buffer);
+      out.set([0x67, 0x6c, 0x54, 0x46], 0); // "glTF"
+      dv.setUint32(4, 2, true);
+      dv.setUint32(8, total, true);
+      dv.setUint32(12, jsonPadLen, true);
+      dv.setUint32(16, 0x4e4f534a, true);
+      out.set(jsonBytes, 20);
+      out.fill(0x20, 20 + jsonBytes.length, 20 + jsonPadLen);
+      const binChunkOff = 20 + jsonPadLen;
+      dv.setUint32(binChunkOff, binPadLen, true);
+      dv.setUint32(binChunkOff + 4, 0x004e4942, true);
+      out.set(bin, binChunkOff + 8);
+      return out;
+    };
+
+    const triPos = new Float32Array([0, 0.5, 0, -0.5, -0.5, 0, 0.5, -0.5, 0]);
+    const triBin = new Uint8Array(triPos.buffer.slice(0));
+    const reorderedGlb = packGlb(
+      {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [1] }],
+        nodes: [
+          { name: "Child", translation: [0, 2, 0], mesh: 0 },
+          { name: "Parent", translation: [10, 0, 0], children: [0] },
+        ],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+        buffers: [{ byteLength: triBin.length }],
+        bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: triBin.length }],
+        accessors: [
+          {
+            bufferView: 0,
+            componentType: 5126,
+            count: 3,
+            type: "VEC3",
+            min: [-0.5, -0.5, 0],
+            max: [0.5, 0.5, 0],
+          },
+        ],
+      },
+      triBin
+    );
+    assert.equal(sm.loadGltf(reorderedGlb), 1);
+    const tree = sm.getSceneTreeText(20);
+    const parentLine = tree.split("\n").find((l) => l.includes("Parent"));
+    const childLine = tree.split("\n").find((l) => l.includes("Child"));
+    assert.ok(parentLine && childLine, `missing Parent/Child in scene tree:\n${tree}`);
+    assert.ok(
+      childLine.indexOf("Child") > parentLine.indexOf("Parent"),
+      `expected Child nested under Parent, got:\n${tree}`
+    );
+
+    // 3) P2-3: Entity names containing `|` and Unicode must ray-pick cleanly in real WASM.
+    const pipeNode = sm.getRootSceneNode().createChildSceneNode("PipeHost");
+    pipeNode.attachNewEntity('Door|Left"A"|門', 0, 0);
+    root.renderOneFrame();
+    const pipeHit = sm.pickEntityAtScreen(0.5, 0.5);
+    assert.ok(pipeHit !== null, "expected ray pick hit on pipe-named entity");
+    assert.equal(pipeHit.name, 'Door|Left"A"|門');
+    assert.equal(typeof pipeHit.entityHandle, "bigint");
+
+    // 4) P1-3: Parallel loadGltfWithTextures must isolate pending embedded images across awaits.
+    const makeTexturedGlb = (tagByte: number): Uint8Array => {
+      const imgBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, tagByte, 1, 2, 3]);
+      const combined = new Uint8Array(triBin.length + imgBytes.length);
+      combined.set(triBin, 0);
+      combined.set(imgBytes, triBin.length);
+      return packGlb(
+        {
+          asset: { version: "2.0" },
+          scene: 0,
+          scenes: [{ nodes: [0] }],
+          nodes: [{ name: `TexNode_${tagByte}`, mesh: 0 }],
+          images: [{ mimeType: "image/png", bufferView: 1 }],
+          textures: [{ source: 0 }],
+          materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }],
+          meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+          buffers: [{ byteLength: combined.length }],
+          bufferViews: [
+            { buffer: 0, byteOffset: 0, byteLength: triBin.length },
+            { buffer: 0, byteOffset: triBin.length, byteLength: imgBytes.length },
+          ],
+          accessors: [
+            {
+              bufferView: 0,
+              componentType: 5126,
+              count: 3,
+              type: "VEC3",
+              min: [-0.5, -0.5, 0],
+              max: [0.5, 0.5, 0],
+            },
+          ],
+        },
+        combined
+      );
+    };
+
+    const uploadedTexIds: number[] = [];
+    const origReplace = wasmEngine.replace_texture_rgba.bind(wasmEngine);
+    wasmEngine.replace_texture_rgba = (id, w, h, rgba, srgb) => {
+      uploadedTexIds.push(id);
+      origReplace(id, w, h, rgba, srgb);
+    };
+
+    const origCreateBitmap = (globalThis as Record<string, unknown>).createImageBitmap;
+    const origOffscreen = (globalThis as Record<string, unknown>).OffscreenCanvas;
+    try {
+      (globalThis as Record<string, unknown>).createImageBitmap = async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        return { width: 1, height: 1, close: () => {} };
+      };
+      (globalThis as Record<string, unknown>).OffscreenCanvas = class FakeOffscreenCanvas {
+        width: number;
+        height: number;
+        constructor(w: number, h: number) {
+          this.width = w;
+          this.height = h;
+        }
+        getContext() {
+          return {
+            drawImage: () => {},
+            getImageData: () => ({ data: new Uint8ClampedArray([255, 128, 64, 255]) }),
+          };
+        }
+      };
+
+      await Promise.all([
+        sm.loadGltfWithTextures(makeTexturedGlb(0xaa)),
+        sm.loadGltfWithTextures(makeTexturedGlb(0xbb)),
+      ]);
+      assert.equal(uploadedTexIds.length, 2, `expected 2 uploaded textures, got ${uploadedTexIds}`);
+      assert.notEqual(
+        uploadedTexIds[0],
+        uploadedTexIds[1],
+        `parallel glTF loads collided on duplicate texture IDs: ${uploadedTexIds}`
+      );
+
+      // Verify decode error reporting (strictTextures rejects cleanly).
+      (globalThis as Record<string, unknown>).createImageBitmap = async () => {
+        throw new Error("corrupt PNG decode");
+      };
+      const reported: number[] = [];
+      await assert.rejects(
+        () =>
+          sm.loadGltfWithTextures(makeTexturedGlb(0xcc), undefined, {
+            strictTextures: true,
+            onTextureError: (id) => reported.push(id),
+          }),
+        /Failed to decode embedded glTF textures/
+      );
+      assert.equal(reported.length, 1);
+
+      // Verify dispose mid-decode aborts cleanly without touching freed WASM bridge.
+      let releaseBitmap!: () => void;
+      (globalThis as Record<string, unknown>).createImageBitmap = () =>
+        new Promise((resolve) => {
+          releaseBitmap = () => resolve({ width: 1, height: 1, close: () => {} });
+        });
+      const countBeforeDispose = uploadedTexIds.length;
+      const inFlight = sm.loadGltfWithTextures(makeTexturedGlb(0xdd));
+      root.dispose();
+      releaseBitmap();
+      await inFlight;
+      assert.equal(uploadedTexIds.length, countBeforeDispose);
+    } finally {
+      if (origCreateBitmap === undefined) {
+        delete (globalThis as Record<string, unknown>).createImageBitmap;
+      } else {
+        (globalThis as Record<string, unknown>).createImageBitmap = origCreateBitmap;
+      }
+      if (origOffscreen === undefined) {
+        delete (globalThis as Record<string, unknown>).OffscreenCanvas;
+      } else {
+        (globalThis as Record<string, unknown>).OffscreenCanvas = origOffscreen;
+      }
+    }
+  });
 });

@@ -15,8 +15,15 @@ import android.view.SurfaceView
  * Type-safe Android SurfaceView SDK forwarding ANativeWindow lifecycle events,
  * foreground/background pauses, touch orbit/pinch gestures, and tap raycast picking
  * to `crates/ogre-mobile`.
+ *
+ * Threading contract:
+ * - All native C ABI/JNI accesses to `enginePtr` (including `releaseEngine()`) are serialized
+ *   under `nativeLock`, preventing concurrent mutation or use-after-free when host applications
+ *   load assets or release the engine from background threads.
+ * - Android SurfaceHolder and touch callbacks remain expected on the UI thread.
  */
 class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
+    private val nativeLock = Any()
     private var enginePtr: Long = 0L
     private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var lastTouchX: Float = 0f
@@ -24,15 +31,34 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
 
     var onEntityPicked: ((Long) -> Unit)? = null
 
+    private data class PendingEmbeddedImage(
+        val texId: Int,
+        val srgb: Boolean,
+        val encoded: ByteArray,
+    )
+
+    private inline fun <T> withEngineLock(defaultValue: T, block: (Long) -> T): T {
+        synchronized(nativeLock) {
+            val ptr = enginePtr
+            if (ptr == 0L) return defaultValue
+            return block(ptr)
+        }
+    }
+
     private val tapDetector = GestureDetector(
         context,
         object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapUp(e: MotionEvent): Boolean {
-                if (enginePtr != 0L && width > 0 && height > 0) {
+                if (width > 0 && height > 0) {
                     val nx = (e.x / width.toFloat()).coerceIn(0f, 1f)
                     val ny = (e.y / height.toFloat()).coerceIn(0f, 1f)
-                    val hit = nativePickScreenPoint(enginePtr, nx, ny)
-                    onEntityPicked?.invoke(hit)
+                    val hit = withEngineLock(0L) { ptr -> nativePickScreenPoint(ptr, nx, ny) }
+                    if (hit != 0L) {
+                        onEntityPicked?.invoke(hit)
+                    } else {
+                        val hasEngine = synchronized(nativeLock) { enginePtr != 0L }
+                        if (hasEngine) onEntityPicked?.invoke(0L)
+                    }
                 }
                 return true
             }
@@ -43,10 +69,8 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                if (enginePtr != 0L) {
-                    val zoomDelta = (1.0f - detector.scaleFactor) * 2.5f
-                    nativeOrbitCamera(enginePtr, 0f, 0f, zoomDelta)
-                }
+                val zoomDelta = (1.0f - detector.scaleFactor) * 2.5f
+                withEngineLock(Unit) { ptr -> nativeOrbitCamera(ptr, 0f, 0f, zoomDelta) }
                 return true
             }
         }
@@ -59,124 +83,132 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     override fun surfaceCreated(holder: SurfaceHolder) {
         val w = width.coerceAtLeast(1)
         val h = height.coerceAtLeast(1)
-        if (enginePtr == 0L) {
-            enginePtr = nativeCreate(w, h)
-            nativeSetDprCap(enginePtr, 2.0f)
+        synchronized(nativeLock) {
+            if (enginePtr == 0L) {
+                enginePtr = nativeCreate(w, h)
+                nativeSetDprCap(enginePtr, 2.0f)
+            }
+            nativeAttachSurface(enginePtr, holder.surface, w, h)
         }
-        nativeAttachSurface(enginePtr, holder.surface, w, h)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        if (enginePtr != 0L) {
+        withEngineLock(Unit) { ptr ->
             // SurfaceHolder.surfaceChanged already delivers physical ANativeWindow pixels.
-            nativeResize(enginePtr, width.coerceAtLeast(1), height.coerceAtLeast(1), 1.0f)
+            nativeResize(ptr, width.coerceAtLeast(1), height.coerceAtLeast(1), 1.0f)
         }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        if (enginePtr != 0L) {
-            nativeDetachSurface(enginePtr)
-        }
+        withEngineLock(Unit) { ptr -> nativeDetachSurface(ptr) }
     }
 
     fun onActivityPause() {
-        if (enginePtr != 0L) nativePause(enginePtr)
+        withEngineLock(Unit) { ptr -> nativePause(ptr) }
     }
 
     fun onActivityResume() {
-        if (enginePtr != 0L) nativeResume(enginePtr)
+        withEngineLock(Unit) { ptr -> nativeResume(ptr) }
     }
 
     fun releaseEngine() {
-        if (enginePtr != 0L) {
-            nativeDetachSurface(enginePtr)
-            nativeDestroy(enginePtr)
-            enginePtr = 0L
+        synchronized(nativeLock) {
+            val ptr = enginePtr
+            if (ptr != 0L) {
+                enginePtr = 0L
+                nativeDetachSurface(ptr)
+                nativeDestroy(ptr)
+            }
         }
     }
 
-    fun renderOneFrame(): Int {
-        return if (enginePtr != 0L) nativeRenderFrame(enginePtr) else 0
-    }
+    fun renderOneFrame(): Int = withEngineLock(0) { ptr -> nativeRenderFrame(ptr) }
 
     fun setEnvironmentPreset(preset: Int) {
-        if (enginePtr != 0L) nativeSetEnvironment(enginePtr, preset)
+        withEngineLock(Unit) { ptr -> nativeSetEnvironment(ptr, preset) }
     }
 
-    fun playAnimation(clipIndex: Int, blendDurationSec: Float = 0.35f): Int {
-        return if (enginePtr != 0L) nativePlayAnimation(enginePtr, clipIndex, blendDurationSec) else -1
-    }
+    fun playAnimation(clipIndex: Int, blendDurationSec: Float = 0.35f): Int =
+        withEngineLock(-1) { ptr -> nativePlayAnimation(ptr, clipIndex, blendDurationSec) }
 
-    fun pickScreenPoint(normX: Float, normY: Float): Long {
-        return if (enginePtr != 0L) nativePickScreenPoint(enginePtr, normX, normY) else 0L
-    }
+    fun pickScreenPoint(normX: Float, normY: Float): Long =
+        withEngineLock(0L) { ptr -> nativePickScreenPoint(ptr, normX, normY) }
 
-    fun loadGltf(bytes: ByteArray): Int {
-        return if (enginePtr != 0L) nativeLoadGltf(enginePtr, bytes) else -1
-    }
+    fun loadGltf(bytes: ByteArray): Int =
+        withEngineLock(-1) { ptr -> nativeLoadGltf(ptr, bytes) }
 
     /**
      * Loads a `.glb` asset and automatically decodes all embedded PNG/JPEG/WebP textures via
      * Android `BitmapFactory`, uploading RGBA8 pixels with each texture's exact sRGB/linear format.
+     *
+     * Atomically drains and clears the native pending-image queue under `nativeLock` so parallel
+     * imports or concurrent `releaseEngine()` calls never race on shared native state.
      */
     fun loadGltfWithTextures(bytes: ByteArray): Int {
-        if (enginePtr == 0L) return -1
-        val meshCount = nativeLoadGltf(enginePtr, bytes)
-        if (meshCount < 0) return meshCount
-        val pending = nativePendingImageCount(enginePtr)
-        if (pending > 0) {
-            try {
-                for (i in 0 until pending) {
-                    val texId = nativePendingImageTexId(enginePtr, i)
-                    val srgb = nativePendingImageIsSrgb(enginePtr, i) != 0
-                    val encoded = nativePendingImageBytes(enginePtr, i)
-                    if (texId < 0 || encoded.isEmpty()) continue
-                    val opts = BitmapFactory.Options().apply {
-                        inPremultiplied = false
-                        inPreferredConfig = Bitmap.Config.ARGB_8888
+        val batch = ArrayList<PendingEmbeddedImage>()
+        val meshCount = synchronized(nativeLock) {
+            val ptr = enginePtr
+            if (ptr == 0L) return -1
+            val loaded = nativeLoadGltf(ptr, bytes)
+            if (loaded < 0) return loaded
+            val pending = nativePendingImageCount(ptr)
+            if (pending > 0) {
+                try {
+                    for (i in 0 until pending) {
+                        val texId = nativePendingImageTexId(ptr, i)
+                        val srgb = nativePendingImageIsSrgb(ptr, i) != 0
+                        val encoded = nativePendingImageBytes(ptr, i)
+                        if (texId >= 0 && encoded.isNotEmpty()) {
+                            batch.add(PendingEmbeddedImage(texId, srgb, encoded))
+                        }
                     }
-                    val decoded = BitmapFactory.decodeByteArray(encoded, 0, encoded.size, opts) ?: continue
-                    val rgbaBitmap = if (decoded.config == Bitmap.Config.ARGB_8888) {
-                        decoded
-                    } else {
-                        decoded.copy(Bitmap.Config.ARGB_8888, false).also { decoded.recycle() }
-                    }
-                    try {
-                        val buf = ByteBuffer.allocate(rgbaBitmap.byteCount)
-                        rgbaBitmap.copyPixelsToBuffer(buf)
-                        replaceTextureRgba(
-                            texId,
-                            rgbaBitmap.width,
-                            rgbaBitmap.height,
-                            buf.array(),
-                            srgb
-                        )
-                    } finally {
-                        rgbaBitmap.recycle()
-                    }
+                } finally {
+                    nativeClearPendingImages(ptr)
                 }
+            }
+            loaded
+        }
+
+        for (item in batch) {
+            val opts = BitmapFactory.Options().apply {
+                inPremultiplied = false
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded =
+                BitmapFactory.decodeByteArray(item.encoded, 0, item.encoded.size, opts) ?: continue
+            val rgbaBitmap = if (decoded.config == Bitmap.Config.ARGB_8888) {
+                decoded
+            } else {
+                decoded.copy(Bitmap.Config.ARGB_8888, false).also { decoded.recycle() }
+            }
+            try {
+                val buf = ByteBuffer.allocate(rgbaBitmap.byteCount)
+                rgbaBitmap.copyPixelsToBuffer(buf)
+                replaceTextureRgba(
+                    item.texId,
+                    rgbaBitmap.width,
+                    rgbaBitmap.height,
+                    buf.array(),
+                    item.srgb
+                )
             } finally {
-                nativeClearPendingImages(enginePtr)
+                rgbaBitmap.recycle()
             }
         }
         return meshCount
     }
 
-    fun loadHdrEnvironment(bytes: ByteArray): Int {
-        return if (enginePtr != 0L) nativeLoadHdrEnvironment(enginePtr, bytes) else -1
-    }
+    fun loadHdrEnvironment(bytes: ByteArray): Int =
+        withEngineLock(-1) { ptr -> nativeLoadHdrEnvironment(ptr, bytes) }
 
-    fun loadKtx2Texture(bytes: ByteArray): Int {
-        return if (enginePtr != 0L) nativeLoadKtx2Texture(enginePtr, bytes) else -1
-    }
+    fun loadKtx2Texture(bytes: ByteArray): Int =
+        withEngineLock(-1) { ptr -> nativeLoadKtx2Texture(ptr, bytes) }
 
-    fun loadOgreMaterial(script: String): Int {
-        return if (enginePtr != 0L) nativeLoadOgreMaterial(enginePtr, script) else -1
-    }
+    fun loadOgreMaterial(script: String): Int =
+        withEngineLock(-1) { ptr -> nativeLoadOgreMaterial(ptr, script) }
 
-    fun pendingImageCount(): Int {
-        return if (enginePtr != 0L) nativePendingImageCount(enginePtr) else 0
-    }
+    fun pendingImageCount(): Int =
+        withEngineLock(0) { ptr -> nativePendingImageCount(ptr) }
 
     fun replaceTextureRgba(
         textureId: Int,
@@ -184,27 +216,22 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         height: Int,
         rgba: ByteArray,
         srgb: Boolean = true
-    ): Int {
-        return if (enginePtr != 0L) {
-            nativeReplaceTextureRgba(enginePtr, textureId, width, height, rgba, if (srgb) 1 else 0)
-        } else {
-            -1
-        }
+    ): Int = withEngineLock(-1) { ptr ->
+        nativeReplaceTextureRgba(ptr, textureId, width, height, rgba, if (srgb) 1 else 0)
     }
 
     fun setDebugDraw(wireframeAabb: Boolean, lightGizmos: Boolean = wireframeAabb) {
-        if (enginePtr != 0L) {
+        withEngineLock(Unit) { ptr ->
             nativeSetDebugDraw(
-                enginePtr,
+                ptr,
                 if (wireframeAabb) 1 else 0,
                 if (lightGizmos) 1 else 0
             )
         }
     }
 
-    fun loadOgreCompositor(script: String): Int {
-        return if (enginePtr != 0L) nativeLoadOgreCompositor(enginePtr, script) else -1
-    }
+    fun loadOgreCompositor(script: String): Int =
+        withEngineLock(-1) { ptr -> nativeLoadOgreCompositor(ptr, script) }
 
     fun loadOgreParticle(
         script: String,
@@ -212,22 +239,17 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         y: Float = 0f,
         z: Float = 0f,
         materialId: Int = 1
-    ): Int {
-        return if (enginePtr != 0L) {
-            nativeLoadOgreParticle(enginePtr, script, x, y, z, materialId)
-        } else {
-            -1
-        }
+    ): Int = withEngineLock(-1) { ptr ->
+        nativeLoadOgreParticle(ptr, script, x, y, z, materialId)
     }
 
-    fun gcGpuResources(): Int {
-        return if (enginePtr != 0L) nativeGcGpuResources(enginePtr) else 0
-    }
+    fun gcGpuResources(): Int =
+        withEngineLock(0) { ptr -> nativeGcGpuResources(ptr) }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         tapDetector.onTouchEvent(event)
         scaleDetector.onTouchEvent(event)
-        if (enginePtr == 0L) return true
+        if (synchronized(nativeLock) { enginePtr == 0L }) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 activePointerId = event.getPointerId(0)
@@ -248,7 +270,7 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                         val dy = (y - lastTouchY) * 0.008f
                         lastTouchX = x
                         lastTouchY = y
-                        nativeOrbitCamera(enginePtr, -dx, dy, 0f)
+                        withEngineLock(Unit) { ptr -> nativeOrbitCamera(ptr, -dx, dy, 0f) }
                     }
                 }
             }
