@@ -77,21 +77,19 @@ export function attachOgreWorkerHost(
     }
   };
 
-  const updateOrbitCamera = () => {
-    if (!engine) return;
+  const updateOrbitCameraOn = (target: WasmEngineBridge) => {
     const clampedPitch = Math.max(-1.45, Math.min(1.45, pitch));
     const clampedDist = Math.max(1.2, Math.min(50.0, distance));
     const x = clampedDist * Math.cos(clampedPitch) * Math.sin(yaw);
     const y = clampedDist * Math.sin(clampedPitch);
     const z = clampedDist * Math.cos(clampedPitch) * Math.cos(yaw);
-    engine.set_camera_position(x, y, z);
-    engine.set_camera_target(0, 0, 0);
+    target.set_camera_position(x, y, z);
+    target.set_camera_target(0, 0, 0);
   };
 
-  const applyCompositor = (c: CompositorOptions) => {
-    if (!engine) return;
+  const applyCompositorOn = (target: WasmEngineBridge, c: CompositorOptions) => {
     const envCode = c.environment === "sunset" ? 1 : c.environment === "night" ? 2 : 0;
-    engine.set_compositor_params(
+    target.set_compositor_params(
       c.shadowsEnabled,
       c.toneMappingEnabled,
       c.exposure,
@@ -172,6 +170,7 @@ export function attachOgreWorkerHost(
       const myGen = ++initGeneration;
 
       void (async () => {
+        let candidate: WasmEngineBridge | null = null;
         try {
           const pref = msg.preferredBackend ?? "auto";
           const probe = options.probeWebGpuAdapter ?? probeBrowserWebGpuAdapter;
@@ -188,11 +187,22 @@ export function attachOgreWorkerHost(
           msg.canvas.width = Math.max(1, msg.width);
           msg.canvas.height = Math.max(1, msg.height);
 
-          let createdEngine: WasmEngineBridge | null = null;
+          let webgpuCanvasTouched = false;
           let lastErr: unknown;
 
           for (const step of plan) {
             if (state !== "initializing" || myGen !== initGeneration) {
+              return;
+            }
+            if (step.backend === "webgl2" && webgpuCanvasTouched) {
+              // OffscreenCanvas context mode cannot switch from WebGPU to WebGL 2 in place;
+              // reset to idle and request a fresh transferred OffscreenCanvas from main thread.
+              state = "idle";
+              scope.postMessage({
+                type: "fallback_required",
+                backend: "webgl2",
+                reason: lastErr instanceof Error ? lastErr.message : String(lastErr),
+              });
               return;
             }
             try {
@@ -210,50 +220,84 @@ export function attachOgreWorkerHost(
                   "Compiled WASM module does not export create_with_offscreen_canvas"
                 );
               }
-              const candidate = await factory(
+              if (step.backend === "webgpu") {
+                webgpuCanvasTouched = true;
+              }
+              const created = await factory(
                 msg.canvas,
                 options.sceneName ?? "WorkerOffscreenScene",
                 step.backend
               );
               if (state !== "initializing" || myGen !== initGeneration) {
-                candidate.free?.();
+                created.free?.();
                 return;
               }
-              createdEngine = candidate;
+              candidate = created;
               break;
             } catch (err) {
               lastErr = err;
             }
           }
 
-          if (!createdEngine) {
+          if (!candidate) {
             throw lastErr instanceof Error
               ? lastErr
               : new Error(`Worker initialization failed: ${String(lastErr)}`);
           }
 
-          engine = createdEngine;
-          state = "ready";
-
+          // Transactional commit: apply all buffered operations BEFORE transitioning to `ready`.
+          // If any buffered operation throws, `catch` frees `candidate` exactly once, resets to
+          // `idle`, and emits a single `error` event so the host never gets stuck.
           if (pendingResize) {
-            engine.resize(Math.max(1, pendingResize.width), Math.max(1, pendingResize.height));
-            pendingResize = null;
+            candidate.resize(Math.max(1, pendingResize.width), Math.max(1, pendingResize.height));
           }
           if (pendingCompositor) {
-            applyCompositor(pendingCompositor);
-            pendingCompositor = null;
+            applyCompositorOn(candidate, pendingCompositor);
           }
           if (pendingDebug) {
-            engine.set_debug_draw_flags(pendingDebug.wireframeAabb, pendingDebug.lightGizmos);
-            pendingDebug = null;
+            candidate.set_debug_draw_flags(
+              pendingDebug.wireframeAabb,
+              pendingDebug.lightGizmos
+            );
           }
-          updateOrbitCamera();
+          updateOrbitCameraOn(candidate);
 
+          if (state !== "initializing" || myGen !== initGeneration) {
+            candidate.free?.();
+            candidate = null;
+            return;
+          }
+
+          const backendName = candidate.backend_name();
+          pendingResize = null;
+          pendingCompositor = null;
+          pendingDebug = null;
+
+          engine = candidate;
+          candidate = null;
+          state = "ready";
           running = true;
-          scope.postMessage({ type: "ready", backend: engine.backend_name() });
-          scheduleNext(tick);
+
+          try {
+            scheduleNext(tick);
+          } catch (schedErr) {
+            cancelLoop();
+            engine.free?.();
+            engine = null;
+            state = "idle";
+            throw schedErr;
+          }
+
+          scope.postMessage({ type: "ready", backend: backendName });
         } catch (err) {
-          if (state === "initializing" && myGen === initGeneration) {
+          if (candidate) {
+            candidate.free?.();
+            candidate = null;
+          }
+          pendingResize = null;
+          pendingCompositor = null;
+          pendingDebug = null;
+          if ((state as WorkerHostState) !== "disposed" && myGen === initGeneration) {
             state = "idle";
             scope.postMessage({
               type: "error",
@@ -297,10 +341,10 @@ export function attachOgreWorkerHost(
         yaw += msg.deltaYaw;
         pitch += msg.deltaPitch;
         distance += msg.zoomDelta;
-        updateOrbitCamera();
+        updateOrbitCameraOn(engine);
         break;
       case "compositor":
-        applyCompositor(msg.options);
+        applyCompositorOn(engine, msg.options);
         break;
       case "debug":
         engine.set_debug_draw_flags(msg.wireframeAabb, msg.lightGizmos);

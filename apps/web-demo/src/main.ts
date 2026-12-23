@@ -36,10 +36,11 @@ toggleInspectorBtn?.addEventListener("click", () => {
 });
 closeInspectorBtn?.addEventListener("click", () => setInspectorOpen(false));
 
+let activeCanvas: HTMLCanvasElement = canvas;
 const syncCanvasBackingSize = () => {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
-  canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+  activeCanvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
+  activeCanvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
 };
 
 syncCanvasBackingSize();
@@ -73,14 +74,28 @@ async function bootstrap() {
 
   try {
     root = await OgreRoot.create({
-      canvas: canvas!,
+      canvas: activeCanvas,
       sceneName: "OgreWMPlayground",
       preferredBackend,
       loadWebGpuWasm: () =>
         import("@ogre-wm/sdk/wasm-webgpu") as unknown as Promise<WasmModuleExports>,
       loadWebGlWasm: () =>
         import("@ogre-wm/sdk/wasm-webgl") as unknown as Promise<WasmModuleExports>,
+      createFallbackCanvas: (failed) => {
+        const fresh = document.createElement("canvas");
+        fresh.id = failed.id;
+        fresh.className = failed.className;
+        fresh.style.cssText = failed.style.cssText;
+        fresh.width = failed.width;
+        fresh.height = failed.height;
+        failed.parentNode?.replaceChild(fresh, failed);
+        activeCanvas = fresh;
+        return fresh;
+      },
     });
+    if (root.canvas) {
+      activeCanvas = root.canvas;
+    }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     if (hudMetrics) {
@@ -102,7 +117,7 @@ async function bootstrap() {
 
   root.setClearColor(0.012, 0.02, 0.042, 1.0);
 
-  const orbit = new OrbitCameraController(root, canvas!, {
+  const orbit = new OrbitCameraController(root, activeCanvas, {
     yaw: 0.55,
     pitch: 0.42,
     distance: 6.2,
@@ -279,15 +294,15 @@ async function bootstrap() {
 
   // Click-to-pick 3D world raycasting (ignores drags > 5px)
   let downPos: [number, number] | null = null;
-  canvas!.addEventListener("pointerdown", (e) => {
+  activeCanvas.addEventListener("pointerdown", (e) => {
     downPos = [e.clientX, e.clientY];
   });
-  canvas!.addEventListener("pointerup", (e) => {
+  activeCanvas.addEventListener("pointerup", (e) => {
     if (!downPos) return;
     const dist = Math.hypot(e.clientX - downPos[0], e.clientY - downPos[1]);
     downPos = null;
     if (dist > 5) return;
-    const rect = canvas!.getBoundingClientRect();
+    const rect = activeCanvas.getBoundingClientRect();
     const nx = (e.clientX - rect.left) / Math.max(rect.width, 1);
     const ny = (e.clientY - rect.top) / Math.max(rect.height, 1);
     const hit = sceneManager.pickEntityAtScreen(nx, ny);
@@ -354,7 +369,7 @@ async function bootstrap() {
 
   window.addEventListener("resize", () => {
     syncCanvasBackingSize();
-    root.resize(canvas!.width, canvas!.height);
+    root.resize(activeCanvas.width, activeCanvas.height);
   });
 
   let elapsed = 0;

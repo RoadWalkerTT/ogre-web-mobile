@@ -129,6 +129,7 @@ export class SceneManager {
    *
    * Safe for concurrent `Promise.all` calls: drains and clears the WASM pending-image queue
    * synchronously before yielding to async image decoding so parallel imports never collide.
+   * Enforces per-texture and cumulative decoded pixel budgets and explicit error/cancellation semantics.
    */
   async loadGltfWithTextures(
     bytes: Uint8Array,
@@ -139,9 +140,12 @@ export class SceneManager {
       throw new Error("Cannot load glTF asset into a disposed OgreRoot");
     }
 
+    const maxTexturePixels = options.maxDecodedTexturePixels ?? 4096 * 4096;
+    const maxTotalDecodedBytes = options.maxTotalDecodedTextureBytes ?? 128 * 1024 * 1024;
     const meshCount = this.bridge.instantiate_gltf_bytes(parent.handle, bytes);
     const pending = this.bridge.pending_embedded_image_count();
     const batch: DrainedEmbeddedImage[] = [];
+    const decodeErrors: { texId: number; error: unknown }[] = [];
 
     if (pending > 0) {
       try {
@@ -149,12 +153,25 @@ export class SceneManager {
           const meta = this.bridge.pending_embedded_image_meta(i);
           const firstSep = meta.indexOf("|");
           const lastSep = meta.lastIndexOf("|");
-          if (firstSep < 0 || lastSep <= firstSep) continue;
+          if (firstSep < 0 || lastSep <= firstSep) {
+            const err = new Error(`Malformed embedded image metadata at index ${i}: '${meta}'`);
+            decodeErrors.push({ texId: -1, error: err });
+            options.onTextureError?.(-1, err);
+            continue;
+          }
           const texId = Number(meta.slice(0, firstSep));
           const mime = meta.slice(firstSep + 1, lastSep);
           const srgb = meta.slice(lastSep + 1) !== "0";
           const encoded = this.bridge.pending_embedded_image_bytes(i);
-          if (!Number.isFinite(texId) || encoded.byteLength === 0) continue;
+          if (!Number.isFinite(texId) || encoded.byteLength === 0) {
+            const safeTexId = Number.isFinite(texId) ? texId : -1;
+            const err = new Error(
+              `Empty or invalid embedded image entry for texture #${safeTexId}`
+            );
+            decodeErrors.push({ texId: safeTexId, error: err });
+            options.onTextureError?.(safeTexId, err);
+            continue;
+          }
           batch.push({ texId, mime, srgb, encoded: new Uint8Array(encoded) });
         }
       } finally {
@@ -164,31 +181,74 @@ export class SceneManager {
       }
     }
 
-    const canDecode =
-      batch.length > 0 &&
-      typeof createImageBitmap === "function" &&
-      (typeof document !== "undefined" || typeof OffscreenCanvas !== "undefined");
-    if (!canDecode) {
+    // Asset genuinely contained zero embedded images.
+    if (pending === 0) {
       return meshCount;
     }
 
-    const decodeErrors: { texId: number; error: unknown }[] = [];
+    const canDecode =
+      typeof createImageBitmap === "function" &&
+      (typeof document !== "undefined" || typeof OffscreenCanvas !== "undefined");
+
+    if (batch.length > 0 && !canDecode) {
+      const unavailableErr = new Error(
+        "Embedded glTF texture decoding is unavailable in this runtime (missing createImageBitmap or Canvas2D)"
+      );
+      for (const item of batch) {
+        decodeErrors.push({ texId: item.texId, error: unavailableErr });
+        options.onTextureError?.(item.texId, unavailableErr);
+      }
+      if (options.strictTextures) {
+        throw unavailableErr;
+      }
+      return meshCount;
+    }
+
+    let totalDecodedBytes = 0;
     for (const item of batch) {
       if (this.isDisposed()) {
-        break;
+        throw new Error("glTF texture loading aborted because OgreRoot was disposed");
       }
       try {
+        const preflight = probeEncodedImageDimensions(item.encoded);
+        if (preflight) {
+          const prePixels = preflight.width * preflight.height;
+          const preBytes = prePixels * 4;
+          if (
+            preflight.width <= 0 ||
+            preflight.height <= 0 ||
+            prePixels > maxTexturePixels ||
+            totalDecodedBytes + preBytes > maxTotalDecodedBytes
+          ) {
+            throw new Error(
+              `Encoded texture #${item.texId} header (${preflight.width}x${preflight.height}, ${preBytes} decoded bytes) exceeds decoded pixel budget before decode`
+            );
+          }
+        }
         const safeCopy = new Uint8Array(item.encoded);
         const blob = new Blob([safeCopy], { type: item.mime || "image/png" });
         const bitmap = await createImageBitmap(blob);
         try {
           if (this.isDisposed()) {
-            break;
+            throw new Error("glTF texture loading aborted because OgreRoot was disposed");
+          }
+          const pixels = bitmap.width * bitmap.height;
+          const decodedBytes = pixels * 4;
+          if (
+            bitmap.width <= 0 ||
+            bitmap.height <= 0 ||
+            pixels > maxTexturePixels ||
+            totalDecodedBytes + decodedBytes > maxTotalDecodedBytes
+          ) {
+            throw new Error(
+              `Decoded texture #${item.texId} (${bitmap.width}x${bitmap.height}, ${decodedBytes} bytes) exceeds decoded pixel budget`
+            );
           }
           const rgba = this.readImageBitmapRgba(bitmap);
           if (!rgba) {
             throw new Error(`Failed to extract RGBA pixels for texture #${item.texId}`);
           }
+          totalDecodedBytes += decodedBytes;
           this.bridge.replace_texture_rgba(
             item.texId,
             bitmap.width,
@@ -200,6 +260,11 @@ export class SceneManager {
           bitmap.close();
         }
       } catch (err) {
+        if (this.isDisposed()) {
+          throw err instanceof Error
+            ? err
+            : new Error("glTF texture loading aborted because OgreRoot was disposed");
+        }
         decodeErrors.push({ texId: item.texId, error: err });
         options.onTextureError?.(item.texId, err);
       }
@@ -241,6 +306,17 @@ export class SceneManager {
 
   playAnimation(clipIndex: number, blendDurationSec = 0.35): boolean {
     return this.bridge.play_animation(clipIndex, blendDurationSec);
+  }
+
+  getSkeletonCount(): number {
+    return this.bridge.skeleton_count();
+  }
+
+  /**
+   * Switches or cross-fades a single skeleton (`skinSlot` is 1-based) to `clipIndex`.
+   */
+  playSkeletonAnimation(skinSlot: number, clipIndex: number, blendDurationSec = 0.35): boolean {
+    return this.bridge.play_skeleton_animation(skinSlot, clipIndex, blendDurationSec);
   }
 
   stepAnimation(dtSec: number): number {
@@ -330,4 +406,118 @@ export class SceneManager {
   getSceneTreeText(maxLines = 28): string {
     return this.bridge.scene_tree_text(maxLines);
   }
+}
+
+/**
+ * Lightweight pre-decode image header dimension probe (PNG, JPEG, WebP, GIF)
+ * used to reject decompression bombs before `createImageBitmap` allocates pixels.
+ */
+function probeEncodedImageDimensions(
+  bytes: Uint8Array
+): { width: number; height: number } | null {
+  const len = bytes.byteLength;
+  if (len < 10) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+
+  // PNG: 8-byte signature + IHDR chunk (width @ 16, height @ 20)
+  if (
+    len >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a &&
+    bytes[12] === 0x49 &&
+    bytes[13] === 0x48 &&
+    bytes[14] === 0x44 &&
+    bytes[15] === 0x52
+  ) {
+    return { width: view.getUint32(16, false), height: view.getUint32(20, false) };
+  }
+
+  // GIF87a / GIF89a
+  if (
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return { width: view.getUint16(6, true), height: view.getUint16(8, true) };
+  }
+
+  // WebP: RIFF....WEBP (VP8X / VP8L / VP8 )
+  if (
+    len >= 30 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50 &&
+    bytes[12] === 0x56 &&
+    bytes[13] === 0x50 &&
+    bytes[14] === 0x38
+  ) {
+    if (bytes[15] === 0x58) {
+      // VP8X
+      const width = 1 + (bytes[24]! | (bytes[25]! << 8) | (bytes[26]! << 16));
+      const height = 1 + (bytes[27]! | (bytes[28]! << 8) | (bytes[29]! << 16));
+      return { width, height };
+    }
+    if (bytes[15] === 0x4c && bytes[20] === 0x2f) {
+      // VP8L
+      const b0 = bytes[21]!;
+      const b1 = bytes[22]!;
+      const b2 = bytes[23]!;
+      const b3 = bytes[24]!;
+      const width = 1 + (b0 | ((b1 & 0x3f) << 8));
+      const height = 1 + (((b1 & 0xc0) >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10));
+      return { width, height };
+    }
+    if (bytes[15] === 0x20 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      // VP8 lossy
+      const width = view.getUint16(26, true) & 0x3fff;
+      const height = view.getUint16(28, true) & 0x3fff;
+      return { width, height };
+    }
+  }
+
+  // JPEG: SOI (FF D8) followed by SOFn marker segments
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 4 <= len) {
+      while (offset < len && bytes[offset] === 0xff) {
+        offset++;
+      }
+      if (offset >= len) break;
+      const marker = bytes[offset]!;
+      offset++;
+      if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+      if (offset + 2 > len) break;
+      const segLen = view.getUint16(offset, false);
+      if (segLen < 2 || offset + segLen > len) break;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && segLen >= 7) {
+        return {
+          height: view.getUint16(offset + 3, false),
+          width: view.getUint16(offset + 5, false),
+        };
+      }
+      offset += segLen;
+    }
+  }
+
+  return null;
 }

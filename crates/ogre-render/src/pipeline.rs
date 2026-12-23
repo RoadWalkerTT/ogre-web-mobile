@@ -381,6 +381,9 @@ pub struct PbrRenderer {
 
 impl PbrRenderer {
     /// Initializes a `PbrRenderer` bound to an HTML `<canvas>` on Web targets.
+    ///
+    /// On WebGPU, acquires the adapter and logical device BEFORE calling `create_surface(canvas)`
+    /// so adapter/device failures never lock the HTMLCanvasElement into WebGPU context mode.
     #[cfg(target_arch = "wasm32")]
     pub async fn from_canvas(
         canvas: web_sys::HtmlCanvasElement,
@@ -417,6 +420,17 @@ impl PbrRenderer {
             ..Default::default()
         });
 
+        if chosen_backends == wgpu::Backends::BROWSER_WEBGPU {
+            let (adapter, device, queue, backend) =
+                Self::request_adapter_and_device(&instance, None, config).await?;
+            let surface = instance
+                .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+                .map_err(|err| RenderError::SurfaceError(err.to_string()))?;
+            return Self::from_surface_with_device(
+                instance, surface, adapter, device, queue, backend, config,
+            );
+        }
+
         let surface = instance
             .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
             .map_err(|err| RenderError::SurfaceError(err.to_string()))?;
@@ -425,6 +439,9 @@ impl PbrRenderer {
     }
 
     /// Initializes a `PbrRenderer` bound to a Web Worker `OffscreenCanvas` on Web targets.
+    ///
+    /// On WebGPU, acquires the adapter and logical device BEFORE calling `create_surface(canvas)`
+    /// so adapter/device failures never lock the OffscreenCanvas into WebGPU context mode.
     #[cfg(target_arch = "wasm32")]
     pub async fn from_offscreen_canvas(
         canvas: web_sys::OffscreenCanvas,
@@ -461,6 +478,17 @@ impl PbrRenderer {
             ..Default::default()
         });
 
+        if chosen_backends == wgpu::Backends::BROWSER_WEBGPU {
+            let (adapter, device, queue, backend) =
+                Self::request_adapter_and_device(&instance, None, config).await?;
+            let surface = instance
+                .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas))
+                .map_err(|err| RenderError::SurfaceError(err.to_string()))?;
+            return Self::from_surface_with_device(
+                instance, surface, adapter, device, queue, backend, config,
+            );
+        }
+
         let surface = instance
             .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas))
             .map_err(|err| RenderError::SurfaceError(err.to_string()))?;
@@ -468,16 +496,15 @@ impl PbrRenderer {
         Self::from_surface(instance, surface, config).await
     }
 
-    /// Initializes a `PbrRenderer` from an existing `wgpu::Instance` and `wgpu::Surface`.
-    pub async fn from_surface(
-        instance: wgpu::Instance,
-        surface: wgpu::Surface<'static>,
+    async fn request_adapter_and_device(
+        instance: &wgpu::Instance,
+        compatible_surface: Option<&wgpu::Surface<'static>>,
         config: &RenderConfig,
-    ) -> Result<Self, RenderError> {
+    ) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue, BackendKind), RenderError> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
+                compatible_surface,
                 force_fallback_adapter: false,
             })
             .await
@@ -507,6 +534,29 @@ impl PbrRenderer {
             .await
             .map_err(|err| RenderError::DeviceRequestFailed(err.to_string()))?;
 
+        Ok((adapter, device, queue, backend))
+    }
+
+    /// Initializes a `PbrRenderer` from an existing `wgpu::Instance` and `wgpu::Surface`.
+    pub async fn from_surface(
+        instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        config: &RenderConfig,
+    ) -> Result<Self, RenderError> {
+        let (adapter, device, queue, backend) =
+            Self::request_adapter_and_device(&instance, Some(&surface), config).await?;
+        Self::from_surface_with_device(instance, surface, adapter, device, queue, backend, config)
+    }
+
+    fn from_surface_with_device(
+        _instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        backend: BackendKind,
+        config: &RenderConfig,
+    ) -> Result<Self, RenderError> {
         let surface_caps = surface.get_capabilities(&adapter);
         let surface_format = surface_caps
             .formats

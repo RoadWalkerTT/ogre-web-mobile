@@ -3,6 +3,7 @@ export {
   supportsOffscreenCanvas,
 } from "./worker/ogre-worker.js";
 export type {
+  OgreWorkerClientOptions,
   OgreWorkerInboundMessage,
   OgreWorkerOutboundMessage,
 } from "./worker/ogre-worker.js";
