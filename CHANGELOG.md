@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.0.4 (2026-12-23)
+
+### glTF 迭代遍歷與配置前預算、後期新畫布降級、Worker 交易式初始化與原生世代防護
+* **glTF 深度階層安全與配置前預算（P1）**：
+  * 將 [gltf_loader.rs](crates/ogre-assets/src/gltf_loader.rs)、[scene_node.rs](crates/ogre-core/src/scene_node.rs) 與 [skeleton.rs](crates/ogre-assets/src/skeleton.rs) 之環路偵測、節點展開、世界矩陣解析、場景樹輸出與關節變換全面改為顯式堆疊迭代，實測於 `wasm-webgpu` 與 `wasm-webgl` 雙套件皆可安全匯入並渲染 8,192 層合法階層。
+  * 於 [gltf_loader.rs](crates/ogre-assets/src/gltf_loader.rs) 導入配置前預檢（含 Sparse Accessor、索引展開、Base64 Data URI、Morph、Skin、關鍵影格與內嵌影像）及 `Vec::try_reserve_exact`；並於 [scene-manager.ts](packages/sdk/src/scene-manager.ts)（PNG / JPEG / WebP / GIF 標頭）、[OgreMetalView.swift](apps/mobile-shell/ios/OgreMetalView.swift)（`CGImageSourceCopyPropertiesAtIndex`）與 [OgreSurfaceView.kt](apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt)（`inJustDecodeBounds`）落實解碼前像素與累計記憶體預算攔截。
+* **WebGPU 前置裝置初始化與雙路徑新畫布自動降級（P1）**：
+  * [pipeline.rs](crates/ogre-render/src/pipeline.rs) 於 `BROWSER_WEBGPU` 改為先完成 Adapter / Device 請求再呼叫 `create_surface`，避免裝置初始化失敗鎖死畫布情境。
+  * [engine.ts](packages/sdk/src/engine.ts)、[main.ts](apps/web-demo/src/main.ts)、[ogre-worker-host.ts](packages/sdk/src/worker/ogre-worker-host.ts) 與 [ogre-worker.ts](packages/sdk/src/worker/ogre-worker.ts) 支援 `createFallbackCanvas` / `root.canvas` 與 `fallback_required` 協定，在 `auto` 模式後期失敗時自動替換全新畫布並切換至 WebGL 2（嚴格 `webgpu` 模式絕不降級）。
+* **Worker 交易式初始化與嚴格貼圖語意（P2）**：
+  * [ogre-worker-host.ts](packages/sdk/src/worker/ogre-worker-host.ts) 僅於全數暫存指令與排程成功後才提交 `ready` 狀態；任一失敗即釋放候選引擎一次、清空緩衝並回報單一 `error`，維持可重試狀態。
+  * [scene-manager.ts](packages/sdk/src/scene-manager.ts) 明確區分零紋理與缺少解碼器、畸形中繼資料、標頭尺寸炸彈與中途 `dispose()` 取消錯誤。
+* **原生世代防護、多骨架獨立動畫槽位與支援矩陣（P2）**：
+  * Android [OgreSurfaceView.kt](apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt) 加入 `engineGeneration` 防護重建後上傳過期紋理；iOS [OgreMetalView.swift](apps/mobile-shell/ios/OgreMetalView.swift) 於銷毀後明確回傳 `-1`，並於 [Package.swift](Package.swift) 補齊 `ImageIO` 連結設定。
+  * [gltf_loader.rs](crates/ogre-assets/src/gltf_loader.rs) 維持多骨架 `gltf.animations()` 1 對 1 槽位對齊，並跨 Rust、WASM、C-ABI、JNI、Swift、Kotlin 與 TypeScript 新增 `playSkeletonAnimation(skinSlot, clipIndex, blendDurationSec)` 與 `getSkeletonCount()`；同步更新 [API.md](docs/API.md) 與 [MIGRATION_FROM_OGRE.md](docs/MIGRATION_FROM_OGRE.md)。
+
 ## v1.0.3 (2026-12-23)
 
 ### 安全硬化、glTF / Worker 正確性修復與可重現發佈

@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "ogre-assets"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "bytemuck",
  "glam",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "ogre-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "glam",
  "thiserror 2.0.21",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "ogre-mobile"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "jni",
  "ndk-sys",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "ogre-render"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "bytemuck",
  "glam",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "ogre-wasm"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "ogre-assets",
  "ogre-core",
