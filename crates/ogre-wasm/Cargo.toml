@@ -15,9 +15,9 @@ default = []
 webgl = ["ogre-render/webgl"]
 
 [dependencies]
-ogre-assets = { version = "1.0.5", path = "../ogre-assets" }
-ogre-core = { version = "1.0.5", path = "../ogre-core" }
-ogre-render = { version = "1.0.5", path = "../ogre-render" }
+ogre-assets = { version = "1.0.6", path = "../ogre-assets" }
+ogre-core = { version = "1.0.6", path = "../ogre-core" }
+ogre-render = { version = "1.0.6", path = "../ogre-render" }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = ["HtmlCanvasElement", "OffscreenCanvas"] }

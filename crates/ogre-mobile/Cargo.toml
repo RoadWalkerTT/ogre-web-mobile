@@ -11,9 +11,9 @@ description = "C-ABI and Android JNI native bridge for iOS (Metal) and Android (
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
-ogre-assets = { version = "1.0.5", path = "../ogre-assets" }
-ogre-core = { version = "1.0.5", path = "../ogre-core" }
-ogre-render = { version = "1.0.5", path = "../ogre-render" }
+ogre-assets = { version = "1.0.6", path = "../ogre-assets" }
+ogre-core = { version = "1.0.6", path = "../ogre-core" }
+ogre-render = { version = "1.0.6", path = "../ogre-render" }
 
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 pollster.workspace = true
