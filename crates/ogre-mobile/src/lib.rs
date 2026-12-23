@@ -13,8 +13,8 @@ mod android_jni;
 
 use ogre_assets::{
     load_gltf_from_slice, parse_ogre_compositor_script, parse_ogre_material_script,
-    parse_ogre_particle_script, AnimationClip, AnimationPlayer, MeshData, ParticleSystem,
-    PbrMaterial, Skeleton, TextureData, TextureFormat,
+    parse_ogre_particle_script, AnimationPlayer, MeshData, ParticleSystem, PbrMaterial, Skeleton,
+    SkinAnimationTable, TextureData, TextureFormat,
 };
 use ogre_core::{Aabb, EulerRot, Light, MaterialId, MeshId, NodeHandle, Quat, SceneManager, Vec3};
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -34,6 +34,9 @@ pub enum SurfaceLifecycleState {
     Paused = 2,
 }
 
+/// Default engine-wide cumulative resident asset byte budget on mobile (256 MiB).
+const DEFAULT_MOBILE_RESIDENT_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
 /// Opaque engine handle owned by iOS (Swift) or Android (Kotlin / JNI).
 pub struct MobileEngineHandle {
     scene: SceneManager,
@@ -41,6 +44,8 @@ pub struct MobileEngineHandle {
     materials: Vec<PbrMaterial>,
     textures: Vec<TextureData>,
     pending_embedded_images: Vec<(u32, String, bool, Vec<u8>)>,
+    resident_asset_bytes: usize,
+    max_resident_asset_bytes: usize,
     queue: RenderQueue,
     renderer: Option<PbrRenderer>,
     lifecycle: SurfaceLifecycleState,
@@ -54,7 +59,7 @@ pub struct MobileEngineHandle {
     orbit_distance: f32,
     demo_pivot: Option<NodeHandle>,
     demo_satellite: Option<NodeHandle>,
-    skeletons: Vec<(Skeleton, Vec<AnimationClip>, AnimationPlayer)>,
+    skeletons: Vec<(Skeleton, SkinAnimationTable, AnimationPlayer)>,
     frame_counter: u64,
     width: u32,
     height: u32,
@@ -181,6 +186,8 @@ impl MobileEngineHandle {
             materials,
             textures,
             pending_embedded_images: Vec::new(),
+            resident_asset_bytes: 0,
+            max_resident_asset_bytes: DEFAULT_MOBILE_RESIDENT_BUDGET_BYTES,
             queue: RenderQueue::new(),
             renderer: None,
             lifecycle: SurfaceLifecycleState::Detached,
@@ -194,7 +201,11 @@ impl MobileEngineHandle {
             orbit_distance: 6.0,
             demo_pivot,
             demo_satellite,
-            skeletons: vec![(skeleton, animations, anim_player)],
+            skeletons: vec![(
+                skeleton,
+                SkinAnimationTable::from_dense(animations),
+                anim_player,
+            )],
             frame_counter: 0,
             width: w,
             height: h,
@@ -375,8 +386,8 @@ impl MobileEngineHandle {
         let mut evaluated_palettes: Vec<Vec<ogre_core::Mat4>> =
             Vec::with_capacity(self.skeletons.len());
         for (skel, clips, player) in &mut self.skeletons {
-            player.advance(0.016, clips);
-            evaluated_palettes.push(player.evaluate_skin_matrices(skel, clips));
+            player.advance_sparse(0.016, clips);
+            evaluated_palettes.push(player.evaluate_skin_matrices_sparse(skel, clips));
         }
 
         self.scene.update_scene_graph();
@@ -718,6 +729,17 @@ pub unsafe extern "C" fn ogre_mobile_load_gltf(
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
     match load_gltf_from_slice(bytes) {
         Ok(mut asset) => {
+            let Some(next_resident) = handle
+                .resident_asset_bytes
+                .checked_add(asset.estimated_decoded_bytes)
+            else {
+                return -2;
+            };
+            if next_resident > handle.max_resident_asset_bytes {
+                return -2;
+            }
+            handle.resident_asset_bytes = next_resident;
+
             let mesh_base = handle.meshes.len() as u32;
             let mat_base = handle.materials.len() as u32;
             let tex_base = handle.textures.len() as u32;
@@ -903,6 +925,14 @@ pub unsafe extern "C" fn ogre_mobile_load_ktx2_texture(
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
     match TextureData::from_ktx2_bytes(format!("MobileKtx2_{}", handle.textures.len()), bytes) {
         Ok(tex) => {
+            let Some(next_resident) = handle.resident_asset_bytes.checked_add(tex.bytes.len())
+            else {
+                return -2;
+            };
+            if next_resident > handle.max_resident_asset_bytes {
+                return -2;
+            }
+            handle.resident_asset_bytes = next_resident;
             let id = handle.textures.len() as i32;
             handle.textures.push(tex);
             id
@@ -934,7 +964,7 @@ pub unsafe extern "C" fn ogre_mobile_play_animation(
     };
     let mut switched = false;
     for (_, clips, player) in &mut handle.skeletons {
-        if idx < clips.len() {
+        if idx < clips.slot_count() {
             if blend > 0.0 {
                 player.blend_to(idx, blend);
             } else {
@@ -973,7 +1003,7 @@ pub unsafe extern "C" fn ogre_mobile_play_skeleton_animation(
         return -2;
     };
     let idx = clip_index as usize;
-    if idx >= clips.len() {
+    if idx >= clips.slot_count() {
         return -2;
     }
     let blend = if blend_duration_sec.is_finite() {
@@ -1201,9 +1231,20 @@ pub unsafe extern "C" fn ogre_mobile_replace_texture_rgba(
     // SAFETY: Caller guarantees `rgba_data` is valid for `len` bytes.
     let handle = unsafe { &mut *engine };
     let bytes = unsafe { std::slice::from_raw_parts(rgba_data, expected) };
-    let Some(slot) = handle.textures.get_mut(texture_id as usize) else {
-        return -3;
+    let existing_len = match handle.textures.get(texture_id as usize) {
+        Some(s) => s.bytes.len(),
+        None => return -3,
     };
+    let added = expected.saturating_sub(existing_len);
+    let Some(next_resident) = handle.resident_asset_bytes.checked_add(added) else {
+        return -2;
+    };
+    if next_resident > handle.max_resident_asset_bytes {
+        return -2;
+    }
+    handle.resident_asset_bytes =
+        next_resident.saturating_sub(existing_len.saturating_sub(expected));
+    let slot = &mut handle.textures[texture_id as usize];
     slot.width = width;
     slot.height = height;
     slot.format = if srgb {

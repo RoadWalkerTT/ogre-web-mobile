@@ -26,6 +26,7 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private val nativeLock = Any()
     private var enginePtr: Long = 0L
     private var engineGeneration: Long = 0L
+    private var residentDecodedTextureBytes: Long = 0L
     private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var lastTouchX: Float = 0f
     private var lastTouchY: Float = 0f
@@ -88,6 +89,7 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             if (enginePtr == 0L) {
                 enginePtr = nativeCreate(w, h)
                 engineGeneration += 1L
+                residentDecodedTextureBytes = 0L
                 nativeSetDprCap(enginePtr, 2.0f)
             }
             nativeAttachSurface(enginePtr, holder.surface, w, h)
@@ -119,6 +121,7 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             if (ptr != 0L) {
                 enginePtr = 0L
                 engineGeneration += 1L
+                residentDecodedTextureBytes = 0L
                 nativeDetachSurface(ptr)
                 nativeDestroy(ptr)
             }
@@ -153,12 +156,15 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
      * Android `BitmapFactory`, uploading RGBA8 pixels with each texture's exact sRGB/linear format.
      *
      * Atomically drains and clears the native pending-image queue under `nativeLock` while capturing
-     * `engineGeneration`, validates decoded dimensions before allocating full bitmaps, and aborts
-     * upload cleanly if the engine was released or recreated mid-decode.
+     * `engineGeneration`, validates decoded dimensions (max 4096 per edge, 4096x4096 pixels, and
+     * 128 MiB cumulative engine residency) before allocating full bitmaps, and aborts upload cleanly
+     * (`-1`) if the engine was released or recreated mid-decode. Set `strictTextures = true` to
+     * return `-2` if any embedded texture fails decoding or exceeds budgets.
      */
-    fun loadGltfWithTextures(bytes: ByteArray): Int {
+    fun loadGltfWithTextures(bytes: ByteArray, strictTextures: Boolean = false): Int {
         val batch = ArrayList<PendingEmbeddedImage>()
         var capturedGen = 0L
+        var hadInvalidPending = false
         val meshCount = synchronized(nativeLock) {
             val ptr = enginePtr
             if (ptr == 0L) return -1
@@ -174,6 +180,8 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                         val encoded = nativePendingImageBytes(ptr, i)
                         if (texId >= 0 && encoded.isNotEmpty()) {
                             batch.add(PendingEmbeddedImage(texId, srgb, encoded))
+                        } else {
+                            hadInvalidPending = true
                         }
                     }
                 } finally {
@@ -183,7 +191,7 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             loaded
         }
 
-        var totalDecodedBytes = 0L
+        var hadDecodeFailure = hadInvalidPending
         for (item in batch) {
             val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(item.encoded, 0, item.encoded.size, boundsOpts)
@@ -191,7 +199,18 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             val h = boundsOpts.outHeight.toLong()
             val pixels = w * h
             val decodedBytes = pixels * 4L
-            if (w <= 0L || h <= 0L || pixels > MAX_DECODED_TEXTURE_PIXELS || totalDecodedBytes + decodedBytes > MAX_DECODED_TEXTURE_BYTES) {
+            val currentResident = synchronized(nativeLock) {
+                if (enginePtr == 0L || engineGeneration != capturedGen) -1L else residentDecodedTextureBytes
+            }
+            if (currentResident < 0L) {
+                return -1
+            }
+            if (w <= 0L || h <= 0L ||
+                w > MAX_DECODED_TEXTURE_DIMENSION || h > MAX_DECODED_TEXTURE_DIMENSION ||
+                pixels > MAX_DECODED_TEXTURE_PIXELS ||
+                currentResident + decodedBytes > MAX_DECODED_TEXTURE_BYTES
+            ) {
+                hadDecodeFailure = true
                 continue
             }
 
@@ -200,7 +219,11 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
             val decoded =
-                BitmapFactory.decodeByteArray(item.encoded, 0, item.encoded.size, opts) ?: continue
+                BitmapFactory.decodeByteArray(item.encoded, 0, item.encoded.size, opts)
+            if (decoded == null) {
+                hadDecodeFailure = true
+                continue
+            }
             val rgbaBitmap = if (decoded.config == Bitmap.Config.ARGB_8888) {
                 decoded
             } else {
@@ -209,12 +232,12 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             try {
                 val buf = ByteBuffer.allocate(rgbaBitmap.byteCount)
                 rgbaBitmap.copyPixelsToBuffer(buf)
-                val uploaded = synchronized(nativeLock) {
+                val uploadStatus = synchronized(nativeLock) {
                     val ptr = enginePtr
                     if (ptr == 0L || engineGeneration != capturedGen) {
-                        false
+                        -1
                     } else {
-                        nativeReplaceTextureRgba(
+                        val rc = nativeReplaceTextureRgba(
                             ptr,
                             item.texId,
                             rgbaBitmap.width,
@@ -222,16 +245,24 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                             buf.array(),
                             if (item.srgb) 1 else 0
                         )
-                        true
+                        if (rc == 0) {
+                            residentDecodedTextureBytes += decodedBytes
+                        }
+                        rc
                     }
                 }
-                if (!uploaded) {
+                if (uploadStatus == -1) {
                     return -1
                 }
-                totalDecodedBytes += decodedBytes
+                if (uploadStatus != 0) {
+                    hadDecodeFailure = true
+                }
             } finally {
                 rgbaBitmap.recycle()
             }
+        }
+        if (strictTextures && hadDecodeFailure) {
+            return -2
         }
         return meshCount
     }
@@ -374,6 +405,7 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private external fun nativeDestroy(enginePtr: Long)
 
     companion object {
+        private const val MAX_DECODED_TEXTURE_DIMENSION: Long = 4096L
         private const val MAX_DECODED_TEXTURE_PIXELS: Long = 4096L * 4096L
         private const val MAX_DECODED_TEXTURE_BYTES: Long = 128L * 1024L * 1024L
 

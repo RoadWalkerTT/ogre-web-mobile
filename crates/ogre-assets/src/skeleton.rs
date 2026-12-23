@@ -1,4 +1,9 @@
 use glam::{Mat4, Quat, Vec3};
+use std::collections::HashMap;
+
+/// Maximum number of GPU skinning joint matrices supported per skeleton palette
+/// (`64 * 64 = 4096 bytes`, WebGL 2 UBO compliant; asserted equal to `ogre_render::uniforms::MAX_SKIN_JOINTS`).
+pub const MAX_GPU_SKIN_JOINTS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct Joint {
@@ -39,6 +44,58 @@ pub struct AnimationClip {
     pub name: String,
     pub duration_sec: f32,
     pub channels: Vec<AnimationChannel>,
+}
+
+/// Sparse per-skeleton animation clip table preserving stable 1-to-1 global clip slot indices
+/// without allocating `O(skins * clips)` dense no-op entries for unaffected skins.
+#[derive(Debug, Clone, Default)]
+pub struct SkinAnimationTable {
+    slot_count: usize,
+    clips_by_slot: HashMap<usize, AnimationClip>,
+}
+
+impl SkinAnimationTable {
+    pub fn new(slot_count: usize) -> Self {
+        Self {
+            slot_count,
+            clips_by_slot: HashMap::new(),
+        }
+    }
+
+    pub fn from_dense(clips: Vec<AnimationClip>) -> Self {
+        let slot_count = clips.len();
+        let mut clips_by_slot = HashMap::with_capacity(slot_count);
+        for (slot, clip) in clips.into_iter().enumerate() {
+            clips_by_slot.insert(slot, clip);
+        }
+        Self {
+            slot_count,
+            clips_by_slot,
+        }
+    }
+
+    pub fn insert(&mut self, slot: usize, clip: AnimationClip) {
+        if slot >= self.slot_count {
+            self.slot_count = slot + 1;
+        }
+        self.clips_by_slot.insert(slot, clip);
+    }
+
+    pub fn get(&self, slot: usize) -> Option<&AnimationClip> {
+        self.clips_by_slot.get(&slot)
+    }
+
+    pub const fn slot_count(&self) -> usize {
+        self.slot_count
+    }
+
+    pub fn active_clip_count(&self) -> usize {
+        self.clips_by_slot.len()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.slot_count == 0
+    }
 }
 
 /// Skeletal hierarchy supporting linear / slerp keyframe evaluation for GPU skinning.
@@ -386,6 +443,51 @@ impl AnimationPlayer {
         let target = clips.get(self.active_clip);
         if let Some(from_idx) = self.blend_from_clip {
             let from_clip = clips.get(from_idx);
+            let alpha = (self.blend_elapsed / self.blend_duration.max(1e-5)).clamp(0.0, 1.0);
+            skeleton.evaluate_blended_skin_matrices(
+                from_clip,
+                self.blend_from_time,
+                target,
+                self.active_time,
+                alpha,
+            )
+        } else {
+            skeleton.evaluate_skin_matrices(target, self.active_time)
+        }
+    }
+
+    /// Advances playback against a sparse [`SkinAnimationTable`] (unaffected clip slots evaluate
+    /// cleanly as no-op rest poses).
+    pub fn advance_sparse(&mut self, dt_sec: f32, table: &SkinAnimationTable) {
+        if !self.playing || dt_sec <= 0.0 {
+            return;
+        }
+        let step = dt_sec * self.speed;
+        self.active_time += step;
+        if let Some(clip) = table.get(self.active_clip) {
+            if !self.looping && clip.duration_sec > 0.0 && self.active_time >= clip.duration_sec {
+                self.active_time = clip.duration_sec;
+                self.playing = false;
+            }
+        }
+        if self.blend_from_clip.is_some() {
+            self.blend_from_time += step;
+            self.blend_elapsed += dt_sec;
+            if self.blend_elapsed >= self.blend_duration {
+                self.blend_from_clip = None;
+            }
+        }
+    }
+
+    /// Evaluates skinning matrices against a sparse [`SkinAnimationTable`].
+    pub fn evaluate_skin_matrices_sparse(
+        &self,
+        skeleton: &Skeleton,
+        table: &SkinAnimationTable,
+    ) -> Vec<Mat4> {
+        let target = table.get(self.active_clip);
+        if let Some(from_idx) = self.blend_from_clip {
+            let from_clip = table.get(from_idx);
             let alpha = (self.blend_elapsed / self.blend_duration.max(1e-5)).clamp(0.0, 1.0);
             skeleton.evaluate_blended_skin_matrices(
                 from_clip,

@@ -73,7 +73,11 @@ export class OrbitCameraController {
     this.dragging = true;
     this.lastX = ev.clientX;
     this.lastY = ev.clientY;
-    this.element.setPointerCapture?.(ev.pointerId);
+    try {
+      this.element.setPointerCapture?.(ev.pointerId);
+    } catch {
+      // Synthetic PointerEvents or detached elements may not have an active pointer ID.
+    }
   };
 
   private readonly onPointerMove = (ev: PointerEvent) => {
@@ -88,8 +92,12 @@ export class OrbitCameraController {
   private readonly onPointerUp = (ev: PointerEvent) => {
     this.activePointers = Math.max(0, this.activePointers - 1);
     this.dragging = false;
-    if (this.element.hasPointerCapture?.(ev.pointerId)) {
-      this.element.releasePointerCapture(ev.pointerId);
+    try {
+      if (this.element.hasPointerCapture?.(ev.pointerId)) {
+        this.element.releasePointerCapture(ev.pointerId);
+      }
+    } catch {
+      // Ignore if element was detached or pointer capture was already released.
     }
   };
 

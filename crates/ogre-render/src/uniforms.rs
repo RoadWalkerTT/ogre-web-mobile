@@ -5,6 +5,7 @@ use ogre_core::{Camera, Light, LightType, Mat4, Vec3};
 
 pub const MAX_LIGHTS: usize = 4;
 pub const MAX_SKIN_JOINTS: usize = 64;
+const _: () = assert!(MAX_SKIN_JOINTS == ogre_assets::MAX_GPU_SKIN_JOINTS);
 pub const SHADOW_CASCADE_COUNT: usize = 3;
 pub const SHADOW_TILE_SIZE: u32 = 512;
 pub const SHADOW_ATLAS_WIDTH: u32 = SHADOW_TILE_SIZE * (SHADOW_CASCADE_COUNT as u32);
