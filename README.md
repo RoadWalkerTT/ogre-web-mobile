@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/RoadWalkerTT/ogre-web-mobile)](https://github.com/RoadWalkerTT/ogre-web-mobile/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotlin 高階封裝的開源跨平台 3D 渲染引擎（目前正式版本：`v1.0.2`）。
+OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotlin 高階封裝的開源跨平台 3D 渲染引擎（目前正式版本：`v1.0.3`）。
 
 * **線上互動 WebGPU / WebGL 2 Playground**：https://roadwalkertt.github.io/ogre-web-mobile/
 * **跨平台正式發行版資產**：https://github.com/RoadWalkerTT/ogre-web-mobile/releases
@@ -60,7 +60,7 @@ ogre-web-mobile/
 
 ```bash
 # 直接透過 GitHub Release 產物安裝（零本機 Rust 工具鏈需求）
-npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.2/ogre-wm-sdk-1.0.2.tgz
+npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.3/ogre-wm-sdk-1.0.3.tgz
 
 # 若已啟用 npm Registry 同步，亦可直接安裝：
 # npm install @ogre-wm/sdk
@@ -70,9 +70,9 @@ npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1
 
 ```toml
 [dependencies]
-ogre-core = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.2" }
-ogre-assets = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.2" }
-ogre-render = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.2" }
+ogre-core = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.3" }
+ogre-assets = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.3" }
+ogre-render = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.3" }
 ```
 
 ### 3. iOS（Swift Package Manager，支援 Metal）
@@ -81,7 +81,7 @@ ogre-render = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/RoadWalkerTT/ogre-web-mobile.git", from: "1.0.2")
+    .package(url: "https://github.com/RoadWalkerTT/ogre-web-mobile.git", from: "1.0.3")
 ]
 ```
 
@@ -98,7 +98,7 @@ repositories {
     }
 }
 dependencies {
-    implementation("org.ogrewm:ogre-sdk:1.0.2")
+    implementation("org.ogrewm:ogre-sdk:1.0.3")
 }
 ```
 
@@ -134,7 +134,7 @@ npm run dev:web
 ./scripts/build-ios.sh
 ./scripts/package-ios-xcframework.sh
 ./scripts/build-android.sh
-./scripts/sync-version.sh 1.0.2
+./scripts/sync-version.sh 1.0.3
 ```
 
 ---
