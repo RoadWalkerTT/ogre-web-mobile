@@ -7,9 +7,107 @@ use crate::skeleton::{
 use glam::{Mat4, Quat, Vec3};
 use std::collections::{HashMap, HashSet};
 
-const MAX_GLTF_VERTICES: usize = 2_000_000;
-const MAX_GLTF_INDICES: usize = 6_000_000;
-const MAX_GLTF_EMBEDDED_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_GLTF_VERTICES: usize = 2_000_000;
+pub const MAX_GLTF_INDICES: usize = 6_000_000;
+pub const MAX_GLTF_DECODED_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_GLTF_EMBEDDED_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_GLTF_NODES: usize = 65_536;
+pub const MAX_GLTF_HIERARCHY_DEPTH: usize = 16_384;
+pub const MAX_GLTF_ENTITIES: usize = 65_536;
+pub const MAX_GLTF_MORPH_TARGETS_PER_PRIMITIVE: usize = 64;
+pub const MAX_GLTF_KEYFRAMES: usize = 1_000_000;
+
+#[derive(Default)]
+struct GltfImportBudget {
+    total_vertices: usize,
+    total_indices: usize,
+    total_decoded_bytes: usize,
+    total_keyframes: usize,
+    total_image_bytes: usize,
+}
+
+impl GltfImportBudget {
+    fn account_bytes(&mut self, bytes: usize, label: &str) -> Result<(), AssetError> {
+        let next = self
+            .total_decoded_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| AssetError::GltfDecode(format!("glTF {label} byte budget overflow")))?;
+        if next > MAX_GLTF_DECODED_BYTES {
+            return Err(AssetError::GltfDecode(format!(
+                "glTF decoded {label} payload ({next} bytes) exceeds import budget ({MAX_GLTF_DECODED_BYTES} bytes)"
+            )));
+        }
+        self.total_decoded_bytes = next;
+        Ok(())
+    }
+
+    fn account_vertices(&mut self, count: usize) -> Result<(), AssetError> {
+        let next = self.total_vertices.checked_add(count).ok_or_else(|| {
+            AssetError::GltfDecode("glTF cumulative vertex count overflow".into())
+        })?;
+        if next > MAX_GLTF_VERTICES {
+            return Err(AssetError::GltfDecode(format!(
+                "glTF vertex count ({next}) exceeds import budget ({MAX_GLTF_VERTICES})"
+            )));
+        }
+        let bytes = count
+            .checked_mul(std::mem::size_of::<Vertex>())
+            .ok_or_else(|| AssetError::GltfDecode("glTF vertex byte size overflow".into()))?;
+        self.account_bytes(bytes, "vertex")?;
+        self.total_vertices = next;
+        Ok(())
+    }
+
+    fn account_indices(&mut self, count: usize) -> Result<(), AssetError> {
+        let next = self
+            .total_indices
+            .checked_add(count)
+            .ok_or_else(|| AssetError::GltfDecode("glTF cumulative index count overflow".into()))?;
+        if next > MAX_GLTF_INDICES {
+            return Err(AssetError::GltfDecode(format!(
+                "glTF index count ({next}) exceeds import budget ({MAX_GLTF_INDICES})"
+            )));
+        }
+        let bytes = count
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| AssetError::GltfDecode("glTF index byte size overflow".into()))?;
+        self.account_bytes(bytes, "index")?;
+        self.total_indices = next;
+        Ok(())
+    }
+
+    fn account_keyframes(&mut self, count: usize, value_bytes: usize) -> Result<(), AssetError> {
+        let next = self
+            .total_keyframes
+            .checked_add(count)
+            .ok_or_else(|| AssetError::GltfDecode("glTF keyframe count overflow".into()))?;
+        if next > MAX_GLTF_KEYFRAMES {
+            return Err(AssetError::GltfDecode(format!(
+                "glTF animation keyframe count ({next}) exceeds import budget ({MAX_GLTF_KEYFRAMES})"
+            )));
+        }
+        let bytes = count
+            .checked_mul(value_bytes.saturating_add(std::mem::size_of::<f32>()))
+            .ok_or_else(|| AssetError::GltfDecode("glTF keyframe byte size overflow".into()))?;
+        self.account_bytes(bytes, "animation")?;
+        self.total_keyframes = next;
+        Ok(())
+    }
+
+    fn account_image_bytes(&mut self, bytes: usize) -> Result<(), AssetError> {
+        let next = self
+            .total_image_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| AssetError::GltfDecode("glTF embedded image size overflow".into()))?;
+        if next > MAX_GLTF_EMBEDDED_IMAGE_BYTES {
+            return Err(AssetError::GltfDecode(format!(
+                "glTF embedded image payload ({next} bytes) exceeds import budget ({MAX_GLTF_EMBEDDED_IMAGE_BYTES} bytes)"
+            )));
+        }
+        self.total_image_bytes = next;
+        Ok(())
+    }
+}
 
 /// Scene graph node definition extracted from glTF 2.0 for direct mapping to OGRE `SceneNode`.
 #[derive(Debug, Clone)]
@@ -55,17 +153,29 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
     let gltf =
         gltf::Gltf::from_slice(bytes).map_err(|err| AssetError::GltfDecode(err.to_string()))?;
 
+    let mut budget = GltfImportBudget::default();
     let mut buffer_storage: Vec<Vec<u8>> = Vec::new();
+    let mut total_buffer_bytes = 0usize;
     for buffer in gltf.buffers() {
         match buffer.source() {
             gltf::buffer::Source::Bin => {
                 let blob = gltf.blob.as_ref().ok_or_else(|| {
                     AssetError::GltfDecode("missing GLB binary chunk".to_string())
                 })?;
+                total_buffer_bytes = total_buffer_bytes
+                    .checked_add(blob.len())
+                    .ok_or_else(|| AssetError::GltfDecode("glTF buffer size overflow".into()))?;
+                if total_buffer_bytes > MAX_GLTF_DECODED_BYTES {
+                    return Err(AssetError::GltfDecode(format!(
+                        "glTF buffer size ({total_buffer_bytes} bytes) exceeds import budget ({MAX_GLTF_DECODED_BYTES} bytes)"
+                    )));
+                }
                 buffer_storage.push(blob.clone());
             }
             gltf::buffer::Source::Uri(uri) => {
-                if let Some(decoded) = decode_data_uri_base64(uri) {
+                let remaining = MAX_GLTF_DECODED_BYTES.saturating_sub(total_buffer_bytes);
+                if let Some(decoded) = decode_data_uri_base64_bounded(uri, remaining)? {
+                    total_buffer_bytes = total_buffer_bytes.saturating_add(decoded.len());
                     buffer_storage.push(decoded);
                 } else {
                     return Err(AssetError::GltfDecode(format!(
@@ -156,8 +266,6 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
     let mut default_material_idx: Option<usize> = None;
     let mut meshes = Vec::new();
     let mut mesh_primitive_ranges: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-    let mut total_vertices = 0usize;
-    let mut total_indices = 0usize;
 
     for mesh in gltf.meshes() {
         let mesh_name = mesh.name().unwrap_or("UnnamedGltfMesh").to_string();
@@ -175,101 +283,150 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                 )));
             }
 
+            // Preflight POSITION accessor count BEFORE reading/collecting any vertex buffers
+            // (including sparse accessors) so oversized inputs never grow heap/WASM memory.
+            let Some(pos_accessor) = primitive.get(&gltf::Semantic::Positions) else {
+                continue;
+            };
+            let vert_count = pos_accessor.count();
+            budget.account_vertices(vert_count)?;
+
+            // Preflight index count and worst-case TriangleStrip/TriangleFan expanded length
+            // BEFORE allocating or expanding any index buffer.
+            let raw_index_count = primitive
+                .indices()
+                .map(|acc| acc.count())
+                .unwrap_or(vert_count);
+            let max_expanded_indices = match mode {
+                gltf::mesh::Mode::Triangles => raw_index_count,
+                gltf::mesh::Mode::TriangleStrip | gltf::mesh::Mode::TriangleFan => {
+                    raw_index_count.saturating_sub(2).saturating_mul(3)
+                }
+                _ => unreachable!(),
+            };
+            budget.account_indices(max_expanded_indices)?;
+
+            // Preflight morph target count & byte budget BEFORE collecting deltas.
+            let morph_target_count = primitive.morph_targets().len();
+            if morph_target_count > MAX_GLTF_MORPH_TARGETS_PER_PRIMITIVE {
+                return Err(AssetError::GltfDecode(format!(
+                    "glTF primitive morph target count ({morph_target_count}) exceeds budget ({MAX_GLTF_MORPH_TARGETS_PER_PRIMITIVE})"
+                )));
+            }
+            if morph_target_count > 0 {
+                let morph_bytes = morph_target_count
+                    .checked_mul(vert_count)
+                    .and_then(|n| n.checked_mul(std::mem::size_of::<[f32; 3]>() * 2))
+                    .ok_or_else(|| {
+                        AssetError::GltfDecode("glTF morph target size overflow".into())
+                    })?;
+                budget.account_bytes(morph_bytes, "morph target")?;
+            }
+
             let reader =
                 primitive.reader(|buffer| buffer_storage.get(buffer.index()).map(Vec::as_slice));
             let Some(positions) = reader.read_positions() else {
                 continue;
             };
-            let pos_vec: Vec<[f32; 3]> = positions.collect();
-            total_vertices = total_vertices.checked_add(pos_vec.len()).ok_or_else(|| {
-                AssetError::GltfDecode("glTF cumulative vertex count overflow".to_string())
+
+            // Stream vertex attributes directly into a single fallibly-reserved Vec<Vertex>
+            // rather than materializing five parallel attribute Vecs.
+            let mut vertices: Vec<Vertex> = Vec::new();
+            vertices.try_reserve_exact(vert_count).map_err(|_| {
+                AssetError::GltfDecode("failed to allocate glTF vertex buffer".to_string())
             })?;
-            if total_vertices > MAX_GLTF_VERTICES {
-                return Err(AssetError::GltfDecode(format!(
-                    "glTF vertex count ({total_vertices}) exceeds import budget ({MAX_GLTF_VERTICES})"
-                )));
+            for position in positions.take(vert_count) {
+                vertices.push(Vertex {
+                    position,
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.0, 0.0],
+                    joints: [0; 4],
+                    weights: [0.0; 4],
+                });
+            }
+            if let Some(normals) = reader.read_normals() {
+                for (v, normal) in vertices.iter_mut().zip(normals) {
+                    v.normal = normal;
+                }
+            }
+            if let Some(uvs) = reader.read_tex_coords(0) {
+                for (v, uv) in vertices.iter_mut().zip(uvs.into_f32()) {
+                    v.uv = uv;
+                }
+            }
+            if let Some(joints) = reader.read_joints(0) {
+                for (v, j) in vertices.iter_mut().zip(joints.into_u16()) {
+                    v.joints = j;
+                }
+            }
+            if let Some(weights) = reader.read_weights(0) {
+                for (v, mut arr) in vertices.iter_mut().zip(weights.into_f32()) {
+                    let sum = arr[0] + arr[1] + arr[2] + arr[3];
+                    if sum > 1e-6 {
+                        arr[0] /= sum;
+                        arr[1] /= sum;
+                        arr[2] /= sum;
+                        arr[3] /= sum;
+                    }
+                    v.weights = arr;
+                }
             }
 
-            let norm_vec: Vec<[f32; 3]> = reader
-                .read_normals()
-                .map(|iter| iter.collect())
-                .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; pos_vec.len()]);
-            let uv_vec: Vec<[f32; 2]> = reader
-                .read_tex_coords(0)
-                .map(|coords| coords.into_f32().collect())
-                .unwrap_or_else(|| vec![[0.0, 0.0]; pos_vec.len()]);
-            let joints_vec: Vec<[u16; 4]> = reader
-                .read_joints(0)
-                .map(|j| j.into_u16().collect())
-                .unwrap_or_else(|| vec![[0; 4]; pos_vec.len()]);
-            let weights_vec: Vec<[f32; 4]> = reader
-                .read_weights(0)
-                .map(|w| {
-                    w.into_f32()
-                        .map(|mut arr| {
-                            let sum = arr[0] + arr[1] + arr[2] + arr[3];
-                            if sum > 1e-6 {
-                                arr[0] /= sum;
-                                arr[1] /= sum;
-                                arr[2] /= sum;
-                                arr[3] /= sum;
-                            }
-                            arr
-                        })
-                        .collect()
-                })
-                .unwrap_or_else(|| vec![[0.0; 4]; pos_vec.len()]);
-
-            let vertices: Vec<Vertex> = pos_vec
-                .into_iter()
-                .enumerate()
-                .map(|(i, position)| Vertex {
-                    position,
-                    normal: norm_vec.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
-                    uv: uv_vec.get(i).copied().unwrap_or([0.0, 0.0]),
-                    joints: joints_vec.get(i).copied().unwrap_or([0; 4]),
-                    weights: weights_vec.get(i).copied().unwrap_or([0.0; 4]),
-                })
-                .collect();
-
-            let raw_indices: Vec<u32> = reader
-                .read_indices()
-                .map(|idx| idx.into_u32().collect())
-                .unwrap_or_else(|| (0..vertices.len() as u32).collect());
-            for &idx in &raw_indices {
-                if idx as usize >= vertices.len() {
-                    return Err(AssetError::GltfDecode(format!(
-                        "glTF primitive index {idx} out of bounds for vertex count {}",
-                        vertices.len()
-                    )));
+            let mut raw_indices: Vec<u32> = Vec::new();
+            raw_indices
+                .try_reserve_exact(raw_index_count)
+                .map_err(|_| {
+                    AssetError::GltfDecode("failed to allocate glTF index buffer".to_string())
+                })?;
+            if let Some(idx_reader) = reader.read_indices() {
+                for idx in idx_reader.into_u32().take(raw_index_count) {
+                    if idx as usize >= vertices.len() {
+                        return Err(AssetError::GltfDecode(format!(
+                            "glTF primitive index {idx} out of bounds for vertex count {}",
+                            vertices.len()
+                        )));
+                    }
+                    raw_indices.push(idx);
                 }
+            } else {
+                raw_indices.extend(0..vertices.len() as u32);
             }
 
             let indices = match mode {
                 gltf::mesh::Mode::Triangles => raw_indices,
-                gltf::mesh::Mode::TriangleStrip => expand_triangle_strip(&raw_indices),
-                gltf::mesh::Mode::TriangleFan => expand_triangle_fan(&raw_indices),
+                gltf::mesh::Mode::TriangleStrip => expand_triangle_strip(&raw_indices)?,
+                gltf::mesh::Mode::TriangleFan => expand_triangle_fan(&raw_indices)?,
                 _ => unreachable!(),
             };
-            total_indices = total_indices.checked_add(indices.len()).ok_or_else(|| {
-                AssetError::GltfDecode("glTF cumulative index count overflow".to_string())
-            })?;
-            if total_indices > MAX_GLTF_INDICES {
-                return Err(AssetError::GltfDecode(format!(
-                    "glTF index count ({total_indices}) exceeds import budget ({MAX_GLTF_INDICES})"
-                )));
-            }
 
             let mut morph_targets = Vec::new();
             for (mt_idx, (pos_iter, norm_iter, _tan_iter)) in
                 reader.read_morph_targets().enumerate()
             {
-                let position_deltas: Vec<[f32; 3]> = pos_iter
-                    .map(|it| it.collect())
-                    .unwrap_or_else(|| vec![[0.0; 3]; vertices.len()]);
-                let normal_deltas: Vec<[f32; 3]> = norm_iter
-                    .map(|it| it.collect())
-                    .unwrap_or_else(|| vec![[0.0; 3]; vertices.len()]);
+                let mut position_deltas = Vec::new();
+                position_deltas
+                    .try_reserve_exact(vertices.len())
+                    .map_err(|_| {
+                        AssetError::GltfDecode(
+                            "failed to allocate glTF morph positions".to_string(),
+                        )
+                    })?;
+                if let Some(it) = pos_iter {
+                    position_deltas.extend(it.take(vertices.len()));
+                }
+                position_deltas.resize(vertices.len(), [0.0; 3]);
+
+                let mut normal_deltas = Vec::new();
+                normal_deltas
+                    .try_reserve_exact(vertices.len())
+                    .map_err(|_| {
+                        AssetError::GltfDecode("failed to allocate glTF morph normals".to_string())
+                    })?;
+                if let Some(it) = norm_iter {
+                    normal_deltas.extend(it.take(vertices.len()));
+                }
+                normal_deltas.resize(vertices.len(), [0.0; 3]);
+
                 morph_targets.push(crate::mesh::MorphTarget {
                     name: format!("Morph_{mt_idx}"),
                     position_deltas,
@@ -312,13 +469,28 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
         mesh_primitive_ranges.insert(mesh.index(), prim_entries);
     }
 
-    // Validate glTF node graph (unique single parent per node, acyclic) and build lookups.
+    // Preflight node count budget BEFORE materializing node arrays.
+    let node_count = gltf.nodes().len();
+    if node_count > MAX_GLTF_NODES {
+        return Err(AssetError::GltfDecode(format!(
+            "glTF node count ({node_count}) exceeds import budget ({MAX_GLTF_NODES})"
+        )));
+    }
+
+    // Validate glTF node graph (unique single parent per node, acyclic) iteratively.
     let all_nodes: Vec<gltf::Node<'_>> = gltf.nodes().collect();
     let mut children_map: Vec<Vec<usize>> = vec![Vec::new(); all_nodes.len()];
     let mut parent_map: HashMap<usize, usize> = HashMap::new();
+    let mut edge_count = 0usize;
     for node in &all_nodes {
         let p_idx = node.index();
         for child in node.children() {
+            edge_count += 1;
+            if edge_count > MAX_GLTF_NODES {
+                return Err(AssetError::GltfDecode(format!(
+                    "glTF node edge count ({edge_count}) exceeds import budget ({MAX_GLTF_NODES})"
+                )));
+            }
             let c_idx = child.index();
             if c_idx >= all_nodes.len() {
                 return Err(AssetError::GltfDecode(format!(
@@ -333,7 +505,7 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             children_map[p_idx].push(c_idx);
         }
     }
-    detect_node_cycles(&children_map)?;
+    detect_node_cycles_iterative(&children_map)?;
 
     // Follow the selected scene (`default_scene` or first scene) rather than silently instantiating
     // nodes from unused scenes; fall back to root nodes only when the file declares no scenes.
@@ -361,30 +533,61 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                 .collect()
         };
 
-    // Emit nodes in strict parent-first pre-order so child-before-parent glTF node arrays always
-    // preserve full parent-child transform hierarchy (`parent_out_idx < child_out_idx`).
+    // Emit nodes iteratively in strict parent-first pre-order (`parent_out_idx < child_out_idx`)
+    // with explicit depth and entity budgets (zero recursion / zero stack overflow risk).
     let mut nodes = Vec::new();
     let mut visited_nodes = HashSet::new();
+    let mut total_entities = 0usize;
     for root_idx in selected_roots {
-        emit_node_subtree(
+        emit_node_subtree_iterative(
             root_idx,
-            None,
             &all_nodes,
             &children_map,
             &mesh_primitive_ranges,
             &mut visited_nodes,
+            &mut total_entities,
             &mut nodes,
-        );
+        )?;
     }
 
-    // Extract skins -> Skeletons with isolated per-skin node->local-joint maps.
+    // Extract skins -> Skeletons with preflight joint/IBM budgets and isolated per-skin maps.
     let mut skeletons = Vec::new();
     let mut skin_joint_maps: Vec<HashMap<usize, usize>> = Vec::new();
+    let mut total_skin_joints = 0usize;
     for skin in gltf.skins() {
+        let joint_count = skin.joints().len();
+        total_skin_joints = total_skin_joints
+            .checked_add(joint_count)
+            .ok_or_else(|| AssetError::GltfDecode("glTF skin joint count overflow".into()))?;
+        if total_skin_joints > MAX_GLTF_NODES {
+            return Err(AssetError::GltfDecode(format!(
+                "glTF skin joint count ({total_skin_joints}) exceeds budget ({MAX_GLTF_NODES})"
+            )));
+        }
+        let ibm_count = skin
+            .inverse_bind_matrices()
+            .map(|acc| acc.count())
+            .unwrap_or(0);
+        if ibm_count > MAX_GLTF_NODES {
+            return Err(AssetError::GltfDecode(format!(
+                "glTF inverse bind matrix count ({ibm_count}) exceeds budget ({MAX_GLTF_NODES})"
+            )));
+        }
+        budget.account_bytes(
+            ibm_count
+                .saturating_mul(std::mem::size_of::<Mat4>())
+                .saturating_add(joint_count.saturating_mul(std::mem::size_of::<Joint>())),
+            "skin",
+        )?;
+
         let reader = skin.reader(|buffer| buffer_storage.get(buffer.index()).map(Vec::as_slice));
         let inv_binds: Vec<Mat4> = reader
             .read_inverse_bind_matrices()
-            .map(|iter| iter.map(|m| Mat4::from_cols_array_2d(&m)).collect())
+            .map(|iter| {
+                iter.take(ibm_count)
+                    .map(|m| Mat4::from_cols_array_2d(&m))
+                    .collect()
+            })
             .unwrap_or_default();
 
         let joint_nodes: Vec<gltf::Node<'_>> = skin.joints().collect();
@@ -422,8 +625,9 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
         skin_joint_maps.push(local_map);
     }
 
-    // Extract animation clips isolated per skin so multi-skeleton scenes never cross-talk on
-    // local joint indices; explicitly reject unsupported interpolation and non-skin channels.
+    // Extract animation clips isolated per skin while preserving stable 1-to-1 clip slot alignment
+    // with `gltf.animations()` (skins unaffected by clip `k` receive an empty no-op clip at slot `k`
+    // so global `play_animation(k)` never cross-triggers disjoint clips on unrelated skins).
     let mut skin_animations: Vec<Vec<AnimationClip>> = vec![Vec::new(); skeletons.len()];
     let mut animations = Vec::new();
     for anim in gltf.animations() {
@@ -431,9 +635,11 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
         let mut per_skin_channels: Vec<HashMap<usize, AnimationChannel>> =
             vec![HashMap::new(); skeletons.len()];
         let mut per_skin_duration: Vec<f32> = vec![0.0; skeletons.len()];
+        let mut clip_max_duration: f32 = 0.0;
 
         for channel in anim.channels() {
-            let interp = match channel.sampler().interpolation() {
+            let sampler = channel.sampler();
+            let interp = match sampler.interpolation() {
                 gltf::animation::Interpolation::Linear => InterpolationMode::Linear,
                 gltf::animation::Interpolation::Step => InterpolationMode::Step,
                 gltf::animation::Interpolation::CubicSpline => {
@@ -459,20 +665,40 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                 )));
             }
 
+            // Preflight keyframe input/output counts BEFORE collecting.
+            let key_count = sampler.input().count().min(sampler.output().count());
+            let total_channel_keys =
+                key_count.checked_mul(matching_skins.len()).ok_or_else(|| {
+                    AssetError::GltfDecode("glTF animation keyframe count overflow".into())
+                })?;
+            let value_bytes = match channel.target().property() {
+                gltf::animation::Property::Rotation => std::mem::size_of::<Quat>(),
+                gltf::animation::Property::Translation | gltf::animation::Property::Scale => {
+                    std::mem::size_of::<Vec3>()
+                }
+                gltf::animation::Property::MorphTargetWeights => {
+                    return Err(AssetError::GltfDecode(format!(
+                        "glTF animation '{anim_name}' targets morph weights, which is not supported"
+                    )));
+                }
+            };
+            budget.account_keyframes(total_channel_keys, value_bytes)?;
+
             let reader =
                 channel.reader(|buffer| buffer_storage.get(buffer.index()).map(Vec::as_slice));
             let Some(inputs) = reader.read_inputs() else {
                 continue;
             };
-            let times: Vec<f32> = inputs.collect();
+            let times: Vec<f32> = inputs.take(key_count).collect();
             let last_t = times.last().copied().unwrap_or(0.0);
+            clip_max_duration = clip_max_duration.max(last_t);
             let Some(outputs) = reader.read_outputs() else {
                 continue;
             };
 
             match outputs {
                 gltf::animation::util::ReadOutputs::Translations(iter) => {
-                    let vals: Vec<[f32; 3]> = iter.collect();
+                    let vals: Vec<[f32; 3]> = iter.take(times.len()).collect();
                     for &(skin_idx, joint_idx) in &matching_skins {
                         per_skin_duration[skin_idx] = per_skin_duration[skin_idx].max(last_t);
                         let entry =
@@ -492,7 +718,7 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                     }
                 }
                 gltf::animation::util::ReadOutputs::Rotations(rot) => {
-                    let vals: Vec<[f32; 4]> = rot.into_f32().collect();
+                    let vals: Vec<[f32; 4]> = rot.into_f32().take(times.len()).collect();
                     for &(skin_idx, joint_idx) in &matching_skins {
                         per_skin_duration[skin_idx] = per_skin_duration[skin_idx].max(last_t);
                         let entry =
@@ -512,7 +738,7 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                     }
                 }
                 gltf::animation::util::ReadOutputs::Scales(iter) => {
-                    let vals: Vec<[f32; 3]> = iter.collect();
+                    let vals: Vec<[f32; 3]> = iter.take(times.len()).collect();
                     for &(skin_idx, joint_idx) in &matching_skins {
                         per_skin_duration[skin_idx] = per_skin_duration[skin_idx].max(last_t);
                         let entry =
@@ -539,27 +765,35 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             }
         }
 
+        let mut merged_clip_channels = Vec::new();
         for (skin_idx, ch_map) in per_skin_channels.into_iter().enumerate() {
-            if ch_map.is_empty() {
-                continue;
-            }
             let mut channels: Vec<AnimationChannel> = ch_map.into_values().collect();
             channels.sort_by_key(|c| c.joint_index);
-            let clip = AnimationClip {
-                name: anim_name.clone(),
-                duration_sec: per_skin_duration[skin_idx],
-                channels,
+            if !channels.is_empty() {
+                merged_clip_channels.extend(channels.iter().cloned());
+            }
+            // Keep exact 1-to-1 animation slot indexing across all skins.
+            let duration_sec = if channels.is_empty() {
+                clip_max_duration
+            } else {
+                per_skin_duration[skin_idx]
             };
-            skin_animations[skin_idx].push(clip.clone());
-            animations.push(clip);
+            skin_animations[skin_idx].push(AnimationClip {
+                name: anim_name.clone(),
+                duration_sec,
+                channels,
+            });
         }
+        animations.push(AnimationClip {
+            name: anim_name,
+            duration_sec: clip_max_duration,
+            channels: merged_clip_channels,
+        });
     }
 
-    // Extract raw embedded image slices (PNG/JPEG/KTX2) without decoding in Rust WASM.
-    // Preserve exact 1-to-1 `gltf.images()` indexing so `tex_base + img_idx` always aligns with
-    // `t.texture().source().index()` even if an earlier image uses an unsupported external URI.
+    // Extract raw embedded image slices (PNG/JPEG/KTX2) with preflight byte budget checks
+    // BEFORE copying view slices or decoding base64 data URIs.
     let mut images = Vec::new();
-    let mut total_image_bytes = 0usize;
     for img in gltf.images() {
         let img_idx = img.index();
         // Color textures (albedo/emissive) use sRGB; normal/ORM data maps remain linear.
@@ -571,26 +805,36 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             .unwrap_or_else(|| format!("Image_{img_idx}"));
         let (mime_type, bytes) = match img.source() {
             gltf::image::Source::View { view, mime_type } => {
+                let len = view.length();
+                budget.account_image_bytes(len)?;
                 let slice = buffer_storage.get(view.buffer().index()).and_then(|buf| {
                     let start = view.offset();
-                    let end = start.checked_add(view.length())?;
-                    buf.get(start..end).map(|s| s.to_vec())
+                    let end = start.checked_add(len)?;
+                    buf.get(start..end)
                 });
-                (mime_type.to_string(), slice.unwrap_or_default())
+                let bytes = if let Some(s) = slice {
+                    let mut v = Vec::new();
+                    v.try_reserve_exact(s.len()).map_err(|_| {
+                        AssetError::GltfDecode("failed to allocate embedded image buffer".into())
+                    })?;
+                    v.extend_from_slice(s);
+                    v
+                } else {
+                    Vec::new()
+                };
+                (mime_type.to_string(), bytes)
             }
-            gltf::image::Source::Uri { uri, mime_type } => (
-                mime_type.unwrap_or("application/octet-stream").to_string(),
-                decode_data_uri_base64(uri).unwrap_or_default(),
-            ),
+            gltf::image::Source::Uri { uri, mime_type } => {
+                let remaining =
+                    MAX_GLTF_EMBEDDED_IMAGE_BYTES.saturating_sub(budget.total_image_bytes);
+                let decoded = decode_data_uri_base64_bounded(uri, remaining)?.unwrap_or_default();
+                budget.account_image_bytes(decoded.len())?;
+                (
+                    mime_type.unwrap_or("application/octet-stream").to_string(),
+                    decoded,
+                )
+            }
         };
-        total_image_bytes = total_image_bytes.checked_add(bytes.len()).ok_or_else(|| {
-            AssetError::GltfDecode("glTF embedded image size overflow".to_string())
-        })?;
-        if total_image_bytes > MAX_GLTF_EMBEDDED_IMAGE_BYTES {
-            return Err(AssetError::GltfDecode(format!(
-                "glTF embedded image payload ({total_image_bytes} bytes) exceeds import budget ({MAX_GLTF_EMBEDDED_IMAGE_BYTES} bytes)"
-            )));
-        }
         images.push(EmbeddedImage {
             name,
             mime_type,
@@ -610,11 +854,17 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
     })
 }
 
-fn expand_triangle_strip(raw: &[u32]) -> Vec<u32> {
+fn expand_triangle_strip(raw: &[u32]) -> Result<Vec<u32>, AssetError> {
     if raw.len() < 3 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let mut out = Vec::with_capacity((raw.len() - 2) * 3);
+    let cap = (raw.len() - 2)
+        .checked_mul(3)
+        .ok_or_else(|| AssetError::GltfDecode("triangle strip index count overflow".into()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap).map_err(|_| {
+        AssetError::GltfDecode("failed to allocate triangle strip index buffer".into())
+    })?;
     for k in 0..(raw.len() - 2) {
         let (a, b, c) = if k % 2 == 0 {
             (raw[k], raw[k + 1], raw[k + 2])
@@ -625,14 +875,20 @@ fn expand_triangle_strip(raw: &[u32]) -> Vec<u32> {
             out.extend_from_slice(&[a, b, c]);
         }
     }
-    out
+    Ok(out)
 }
 
-fn expand_triangle_fan(raw: &[u32]) -> Vec<u32> {
+fn expand_triangle_fan(raw: &[u32]) -> Result<Vec<u32>, AssetError> {
     if raw.len() < 3 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let mut out = Vec::with_capacity((raw.len() - 2) * 3);
+    let cap = (raw.len() - 2)
+        .checked_mul(3)
+        .ok_or_else(|| AssetError::GltfDecode("triangle fan index count overflow".into()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap).map_err(|_| {
+        AssetError::GltfDecode("failed to allocate triangle fan index buffer".into())
+    })?;
     let hub = raw[0];
     for k in 1..(raw.len() - 1) {
         let (b, c) = (raw[k], raw[k + 1]);
@@ -640,93 +896,133 @@ fn expand_triangle_fan(raw: &[u32]) -> Vec<u32> {
             out.extend_from_slice(&[hub, b, c]);
         }
     }
-    out
+    Ok(out)
 }
 
-fn detect_node_cycles(children_map: &[Vec<usize>]) -> Result<(), AssetError> {
+fn detect_node_cycles_iterative(children_map: &[Vec<usize>]) -> Result<(), AssetError> {
     let mut state = vec![0u8; children_map.len()]; // 0 = unvisited, 1 = visiting, 2 = done
-    fn dfs(idx: usize, children_map: &[Vec<usize>], state: &mut [u8]) -> Result<(), AssetError> {
-        state[idx] = 1;
-        for &child in &children_map[idx] {
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+
+    for start in 0..children_map.len() {
+        if state[start] != 0 {
+            continue;
+        }
+        state[start] = 1;
+        stack.push((start, 0));
+        while let Some((node_idx, next_child)) = stack.last_mut() {
+            let children = &children_map[*node_idx];
+            if *next_child >= children.len() {
+                state[*node_idx] = 2;
+                stack.pop();
+                continue;
+            }
+            let child = children[*next_child];
+            *next_child += 1;
             match state[child] {
                 1 => {
                     return Err(AssetError::GltfDecode(format!(
                         "glTF node hierarchy contains a cycle involving node {child}"
                     )));
                 }
-                0 => dfs(child, children_map, state)?,
+                0 => {
+                    state[child] = 1;
+                    stack.push((child, 0));
+                }
                 _ => {}
             }
-        }
-        state[idx] = 2;
-        Ok(())
-    }
-    for i in 0..children_map.len() {
-        if state[i] == 0 {
-            dfs(i, children_map, &mut state)?;
         }
     }
     Ok(())
 }
 
-fn emit_node_subtree(
-    gltf_idx: usize,
-    out_parent: Option<usize>,
+fn emit_node_subtree_iterative(
+    root_gltf_idx: usize,
     all_nodes: &[gltf::Node<'_>],
     children_map: &[Vec<usize>],
     mesh_primitive_ranges: &HashMap<usize, Vec<(usize, usize)>>,
     visited: &mut HashSet<usize>,
+    total_entities: &mut usize,
     out_nodes: &mut Vec<SceneNodeDef>,
-) {
-    if !visited.insert(gltf_idx) {
-        return;
-    }
-    let node = &all_nodes[gltf_idx];
-    let (translation, rotation, scale) = node.transform().decomposed();
-    let (mesh_indices, material_indices) = if let Some(m) = node.mesh() {
-        if let Some(entries) = mesh_primitive_ranges.get(&m.index()) {
-            (
-                entries.iter().map(|(mi, _)| *mi).collect(),
-                entries.iter().map(|(_, mati)| *mati).collect(),
-            )
+) -> Result<(), AssetError> {
+    let mut stack: Vec<(usize, Option<usize>, usize)> = vec![(root_gltf_idx, None, 0)];
+    while let Some((gltf_idx, out_parent, depth)) = stack.pop() {
+        if depth > MAX_GLTF_HIERARCHY_DEPTH {
+            return Err(AssetError::GltfDecode(format!(
+                "glTF node hierarchy depth ({depth}) exceeds maximum supported depth ({MAX_GLTF_HIERARCHY_DEPTH})"
+            )));
+        }
+        if !visited.insert(gltf_idx) {
+            continue;
+        }
+        let node = &all_nodes[gltf_idx];
+        let (translation, rotation, scale) = node.transform().decomposed();
+        let (mesh_indices, material_indices) = if let Some(m) = node.mesh() {
+            if let Some(entries) = mesh_primitive_ranges.get(&m.index()) {
+                (
+                    entries.iter().map(|(mi, _)| *mi).collect(),
+                    entries.iter().map(|(_, mati)| *mati).collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            }
         } else {
             (Vec::new(), Vec::new())
+        };
+
+        *total_entities = total_entities
+            .checked_add(mesh_indices.len())
+            .ok_or_else(|| AssetError::GltfDecode("glTF entity count overflow".into()))?;
+        if *total_entities > MAX_GLTF_ENTITIES {
+            return Err(AssetError::GltfDecode(format!(
+                "glTF instantiated entity count ({total_entities}) exceeds import budget ({MAX_GLTF_ENTITIES})"
+            )));
         }
-    } else {
-        (Vec::new(), Vec::new())
-    };
 
-    let out_idx = out_nodes.len();
-    out_nodes.push(SceneNodeDef {
-        name: node
-            .name()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("Node_{gltf_idx}")),
-        parent: out_parent,
-        translation,
-        rotation,
-        scale,
-        mesh_indices,
-        material_indices,
-        skin_index: node.skin().map(|s| s.index()),
-    });
+        let out_idx = out_nodes.len();
+        out_nodes.push(SceneNodeDef {
+            name: node
+                .name()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("Node_{gltf_idx}")),
+            parent: out_parent,
+            translation,
+            rotation,
+            scale,
+            mesh_indices,
+            material_indices,
+            skin_index: node.skin().map(|s| s.index()),
+        });
 
-    for &child_gltf_idx in &children_map[gltf_idx] {
-        emit_node_subtree(
-            child_gltf_idx,
-            Some(out_idx),
-            all_nodes,
-            children_map,
-            mesh_primitive_ranges,
-            visited,
-            out_nodes,
-        );
+        // Push children in reverse order so popping visits them in original glTF declaration order.
+        for &child_gltf_idx in children_map[gltf_idx].iter().rev() {
+            stack.push((child_gltf_idx, Some(out_idx), depth + 1));
+        }
     }
+    Ok(())
 }
 
-fn decode_data_uri_base64(uri: &str) -> Option<Vec<u8>> {
-    let (_, b64) = uri.split_once(";base64,")?;
-    let mut out = Vec::with_capacity(b64.len() * 3 / 4);
+fn decode_data_uri_base64_bounded(
+    uri: &str,
+    max_decoded_bytes: usize,
+) -> Result<Option<Vec<u8>>, AssetError> {
+    let Some((_, b64)) = uri.split_once(";base64,") else {
+        return Ok(None);
+    };
+    // Preflight decoded length upper bound BEFORE allocating output Vec.
+    let non_ws_len = b64
+        .bytes()
+        .filter(|b| !matches!(b, b'=' | b'\n' | b'\r' | b' '))
+        .count();
+    let estimated_bytes = (non_ws_len / 4) * 3 + (non_ws_len % 4).saturating_sub(1);
+    if estimated_bytes > max_decoded_bytes {
+        return Err(AssetError::GltfDecode(format!(
+            "glTF data URI decoded size ({estimated_bytes} bytes) exceeds budget ({max_decoded_bytes} bytes)"
+        )));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(estimated_bytes).map_err(|_| {
+        AssetError::GltfDecode("failed to allocate glTF data URI buffer".to_string())
+    })?;
     let mut buf = 0u32;
     let mut bits = 0u32;
     for byte in b64.bytes() {
@@ -737,7 +1033,7 @@ fn decode_data_uri_base64(uri: &str) -> Option<Vec<u8>> {
             b'+' => 62,
             b'/' => 63,
             b'=' | b'\n' | b'\r' | b' ' => continue,
-            _ => return None,
+            _ => return Ok(None),
         };
         buf = (buf << 6) | u32::from(val);
         bits += 6;
@@ -746,7 +1042,7 @@ fn decode_data_uri_base64(uri: &str) -> Option<Vec<u8>> {
             out.push((buf >> bits) as u8);
         }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 #[cfg(test)]
@@ -1163,18 +1459,32 @@ mod tests {
         let loaded = load_gltf_from_slice(&pack_glb(&json, &bin)).expect("multi-skin glTF");
         assert_eq!(loaded.skeletons.len(), 2);
         assert_eq!(loaded.skin_animations.len(), 2);
-        assert_eq!(loaded.skin_animations[0].len(), 1);
+        // Stable 1-to-1 clip slot alignment: both skins have 2 slots matching glTF animations[0..2];
+        // unaffected skins hold an empty no-op clip at the other skin's slot index.
+        assert_eq!(loaded.skin_animations[0].len(), 2);
         assert_eq!(loaded.skin_animations[0][0].name, "AnimA_Step");
-        assert_eq!(loaded.skin_animations[1].len(), 1);
-        assert_eq!(loaded.skin_animations[1][0].name, "AnimB_Linear");
+        assert_eq!(loaded.skin_animations[0][0].channels.len(), 1);
+        assert!(loaded.skin_animations[0][1].channels.is_empty());
 
-        // At t = 0.5: Skin A (STEP) stays at [0,0,0], Skin B (LINEAR) reaches [0,10,0].
-        let mats_a =
+        assert_eq!(loaded.skin_animations[1].len(), 2);
+        assert!(loaded.skin_animations[1][0].channels.is_empty());
+        assert_eq!(loaded.skin_animations[1][1].name, "AnimB_Linear");
+        assert_eq!(loaded.skin_animations[1][1].channels.len(), 1);
+
+        // Clip 0 at t=0.5: Skin A (STEP) stays at [0,0,0]; Skin B has no channels -> identity rest pose.
+        // Clip 1 at t=0.5: Skin A has no channels -> rest pose; Skin B (LINEAR) reaches [0,10,0].
+        let mats_a_c0 =
             loaded.skeletons[0].evaluate_skin_matrices(Some(&loaded.skin_animations[0][0]), 0.5);
-        let mats_b =
+        let mats_b_c0 =
             loaded.skeletons[1].evaluate_skin_matrices(Some(&loaded.skin_animations[1][0]), 0.5);
-        assert!((mats_a[0].w_axis.x - 0.0).abs() < 1e-4);
-        assert!((mats_b[0].w_axis.y - 10.0).abs() < 1e-4);
+        let mats_a_c1 =
+            loaded.skeletons[0].evaluate_skin_matrices(Some(&loaded.skin_animations[0][1]), 0.5);
+        let mats_b_c1 =
+            loaded.skeletons[1].evaluate_skin_matrices(Some(&loaded.skin_animations[1][1]), 0.5);
+        assert!((mats_a_c0[0].w_axis.x - 0.0).abs() < 1e-4);
+        assert!((mats_b_c0[0].w_axis.y - 0.0).abs() < 1e-4);
+        assert!((mats_a_c1[0].w_axis.x - 0.0).abs() < 1e-4);
+        assert!((mats_b_c1[0].w_axis.y - 10.0).abs() < 1e-4);
 
         // CUBICSPLINE must be explicitly rejected.
         let cubic_json = json.replace(r#""LINEAR""#, r#""CUBICSPLINE""#);
@@ -1186,5 +1496,70 @@ mod tests {
             r#""node": 2, "path": "translation""#,
         );
         assert!(load_gltf_from_slice(&pack_glb(&non_joint_json, &bin)).is_err());
+    }
+
+    #[test]
+    fn imports_8192_deep_valid_hierarchy_iteratively_and_rejects_oversized_sparse_accessor_preflight(
+    ) {
+        // Build an 8,192-node valid chain (0 -> 1 -> ... -> 8191) and verify zero stack overflow.
+        let depth = 8_192usize;
+        let mut nodes_json = String::with_capacity(depth * 32);
+        nodes_json.push('[');
+        for i in 0..depth {
+            if i > 0 {
+                nodes_json.push(',');
+            }
+            if i + 1 < depth {
+                nodes_json.push_str(&format!(r#"{{"name":"N{i}","children":[{}]}}"#, i + 1));
+            } else {
+                nodes_json.push_str(&format!(r#"{{"name":"N{i}"}}"#));
+            }
+        }
+        nodes_json.push(']');
+        let deep_json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":{nodes_json}}}"#
+        );
+        let deep_loaded =
+            load_gltf_from_slice(&pack_glb(&deep_json, &[])).expect("8,192-deep valid chain");
+        assert_eq!(deep_loaded.nodes.len(), depth);
+        assert_eq!(deep_loaded.nodes[depth - 1].parent, Some(depth - 2));
+
+        // Build a tiny sparse accessor claiming MAX_GLTF_VERTICES + 1 vertices (preflight reject).
+        let mut sparse_bin = Vec::new();
+        sparse_bin.extend_from_slice(&0u32.to_le_bytes()); // sparse index 0
+        sparse_bin.extend_from_slice(&[0u8; 12]); // sparse value vec3(0)
+        let sparse_json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "scene": 0,
+                "scenes": [{{"nodes": [0]}}],
+                "nodes": [{{"name": "SparseBomb", "mesh": 0}}],
+                "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}}}]}}],
+                "buffers": [{{"byteLength": {}}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": 0, "byteLength": 4}},
+                    {{"buffer": 0, "byteOffset": 4, "byteLength": 12}}
+                ],
+                "accessors": [{{
+                    "componentType": 5126,
+                    "count": {},
+                    "type": "VEC3",
+                    "min": [0.0, 0.0, 0.0],
+                    "max": [0.0, 0.0, 0.0],
+                    "sparse": {{
+                        "count": 1,
+                        "indices": {{"bufferView": 0, "componentType": 5125}},
+                        "values": {{"bufferView": 1}}
+                    }}
+                }}]
+            }}"#,
+            sparse_bin.len(),
+            MAX_GLTF_VERTICES + 1
+        );
+        let err = load_gltf_from_slice(&pack_glb(&sparse_json, &sparse_bin)).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds import budget"),
+            "unexpected sparse accessor error: {err}"
+        );
     }
 }

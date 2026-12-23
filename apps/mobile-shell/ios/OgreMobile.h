@@ -97,6 +97,12 @@ int32_t ogre_mobile_play_animation(
     uint32_t clip_index,
     float blend_duration_sec
 );
+int32_t ogre_mobile_play_skeleton_animation(
+    MobileEngineHandle* engine,
+    uint32_t skin_slot,
+    uint32_t clip_index,
+    float blend_duration_sec
+);
 uint64_t ogre_mobile_pick_screen_point(
     MobileEngineHandle* engine,
     float norm_x,

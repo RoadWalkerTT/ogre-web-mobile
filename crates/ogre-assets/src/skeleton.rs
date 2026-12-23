@@ -444,24 +444,32 @@ fn resolve_joint_global(
     globals: &mut [Mat4],
     visit_state: &mut [u8],
 ) {
-    // 0 = unvisited, 1 = visiting (cycle guard), 2 = resolved
+    // 0 = unvisited, 1 = visiting (cycle guard), 2 = resolved.
+    // Iterative ancestor walk avoids stack overflow on deep rigs while breaking cycles cleanly.
     if visit_state[idx] != 0 {
         return;
     }
-    visit_state[idx] = 1;
-    let parent_mat = if let Some(p) = joints[idx].parent {
-        if p < joints.len() && p != idx && visit_state[p] != 1 {
-            resolve_joint_global(p, joints, t, r, s, globals, visit_state);
-            globals[p]
-        } else {
-            Mat4::IDENTITY
+    let mut chain = Vec::new();
+    let mut cur = idx;
+    loop {
+        visit_state[cur] = 1;
+        chain.push(cur);
+        match joints[cur].parent {
+            Some(p) if p < joints.len() && p != cur && visit_state[p] == 0 => {
+                cur = p;
+            }
+            _ => break,
         }
-    } else {
-        Mat4::IDENTITY
-    };
-    let local = Mat4::from_scale_rotation_translation(s[idx], r[idx].normalize(), t[idx]);
-    globals[idx] = parent_mat * local;
-    visit_state[idx] = 2;
+    }
+    for j in chain.into_iter().rev() {
+        let parent_mat = match joints[j].parent {
+            Some(p) if p < joints.len() && p != j && visit_state[p] == 2 => globals[p],
+            _ => Mat4::IDENTITY,
+        };
+        let local = Mat4::from_scale_rotation_translation(s[j], r[j].normalize(), t[j]);
+        globals[j] = parent_mat * local;
+        visit_state[j] = 2;
+    }
 }
 
 fn sample_vec3(frames: &[Keyframe<Vec3>], t: f32, mode: InterpolationMode) -> Option<Vec3> {

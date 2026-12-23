@@ -520,4 +520,423 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
     assert.equal(typeof hit.entityHandle, "bigint");
     assert.ok(hit.entityHandle > 0n);
   });
+
+  it("replaces a tainted WebGPU canvas with a fresh canvas on late auto fallback, while strict webgpu never falls back", async () => {
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        gpu: {
+          requestAdapter: async () => ({}),
+        },
+      },
+    });
+    try {
+      const initialCanvas = { width: 640, height: 360, id: "initial" } as unknown as HTMLCanvasElement;
+      const freshCanvas = { width: 640, height: 360, id: "fresh" } as unknown as HTMLCanvasElement;
+      let fallbackCanvasRequested = 0;
+      let webglReceivedCanvas: HTMLCanvasElement | null = null;
+
+      const root = await OgreRoot.create({
+        canvas: initialCanvas,
+        preferredBackend: "auto",
+        createFallbackCanvas: (failed) => {
+          fallbackCanvasRequested += 1;
+          assert.strictEqual(failed, initialCanvas);
+          return freshCanvas;
+        },
+        loadWebGpuWasm: async () => ({
+          default: async () => undefined,
+          WasmOgreEngine: Object.assign(
+            function () {
+              return new InMemoryEngineBridge("GpuFail", 640, 360);
+            } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+            {
+              create_with_canvas: async () => {
+                throw new Error("simulated post-context WebGPU device init failure");
+              },
+            }
+          ),
+        }),
+        loadWebGlWasm: async () => ({
+          default: async () => undefined,
+          WasmOgreEngine: Object.assign(
+            function () {
+              return new InMemoryEngineBridge("GlOk", 640, 360);
+            } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+            {
+              create_with_canvas: async (c: HTMLCanvasElement) => {
+                webglReceivedCanvas = c;
+                const b = new InMemoryEngineBridge("GlOk", 640, 360);
+                b.backend_name = () => "webgl2";
+                return b;
+              },
+            }
+          ),
+        }),
+      });
+
+      assert.equal(fallbackCanvasRequested, 1);
+      assert.strictEqual(webglReceivedCanvas, freshCanvas);
+      assert.strictEqual(root.canvas, freshCanvas);
+      assert.equal(root.backend, "webgl2");
+
+      // Strict "webgpu" must reject without calling createFallbackCanvas or loadWebGlWasm.
+      let strictFallbackCalled = false;
+      let strictWebglCalled = false;
+      await assert.rejects(
+        () =>
+          OgreRoot.create({
+            canvas: initialCanvas,
+            preferredBackend: "webgpu",
+            createFallbackCanvas: () => {
+              strictFallbackCalled = true;
+              return freshCanvas;
+            },
+            loadWebGpuWasm: async () => ({
+              default: async () => undefined,
+              WasmOgreEngine: Object.assign(
+                function () {
+                  return new InMemoryEngineBridge("GpuFail", 640, 360);
+                } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+                {
+                  create_with_canvas: async () => {
+                    throw new Error("strict WebGPU failure");
+                  },
+                }
+              ),
+            }),
+            loadWebGlWasm: async () => {
+              strictWebglCalled = true;
+              throw new Error("must not call webgl");
+            },
+          }),
+        /strict WebGPU failure/
+      );
+      assert.equal(strictFallbackCalled, false);
+      assert.equal(strictWebglCalled, false);
+    } finally {
+      if (origNav) {
+        Object.defineProperty(globalThis, "navigator", origNav);
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator;
+      }
+    }
+  });
+
+  it("recovers Worker late WebGPU post-context failure via fallback_required + fresh canvas transfer", async () => {
+    const outbound: OgreWorkerOutboundMessage[] = [];
+    const clientListeners: ((ev: MessageEvent<OgreWorkerOutboundMessage>) => void)[] = [];
+    let hostListener: ((ev: { data: OgreWorkerInboundMessage }) => void) | null = null;
+    const seenCanvases: OffscreenCanvas[] = [];
+
+    const hostScope: WorkerScopeLike = {
+      postMessage: (msg) => {
+        outbound.push(msg);
+        for (const l of [...clientListeners]) {
+          l({ data: msg } as MessageEvent<OgreWorkerOutboundMessage>);
+        }
+      },
+      addEventListener: (_t, cb) => {
+        hostListener = cb;
+      },
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    };
+
+    attachOgreWorkerHost(hostScope, {
+      probeWebGpuAdapter: async () => true,
+      loadWebGpuWasm: async () => ({
+        default: async () => undefined,
+        WasmOgreEngine: Object.assign(
+          function () {
+            return new InMemoryEngineBridge("WorkerGpuFail", 640, 360);
+          } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+          {
+            create_with_canvas: async () => new InMemoryEngineBridge("unused", 640, 360),
+            create_with_offscreen_canvas: async (c: OffscreenCanvas) => {
+              seenCanvases.push(c);
+              throw new Error("WebGPU surface config failed after acquiring context");
+            },
+          }
+        ),
+      }),
+      loadWebGlWasm: async () => ({
+        default: async () => undefined,
+        WasmOgreEngine: Object.assign(
+          function () {
+            return new InMemoryEngineBridge("WorkerGlOk", 640, 360);
+          } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+          {
+            create_with_canvas: async () => new InMemoryEngineBridge("unused", 640, 360),
+            create_with_offscreen_canvas: async (c: OffscreenCanvas) => {
+              seenCanvases.push(c);
+              const b = new InMemoryEngineBridge("WorkerGlOk", 640, 360);
+              b.backend_name = () => "webgl2";
+              return b;
+            },
+          }
+        ),
+      }),
+    });
+
+    const fakeWorker = {
+      postMessage: (msg: OgreWorkerInboundMessage) => {
+        hostListener?.({ data: msg });
+      },
+      addEventListener: (
+        _t: string,
+        cb: (ev: MessageEvent<OgreWorkerOutboundMessage>) => void
+      ) => {
+        clientListeners.push(cb);
+      },
+      removeEventListener: (
+        _t: string,
+        cb: (ev: MessageEvent<OgreWorkerOutboundMessage>) => void
+      ) => {
+        const idx = clientListeners.indexOf(cb);
+        if (idx >= 0) clientListeners.splice(idx, 1);
+      },
+      terminate: () => {},
+    } as unknown as Worker;
+
+    const offscreen1 = { width: 640, height: 360, tag: "first" } as unknown as OffscreenCanvas;
+    const offscreen2 = { width: 640, height: 360, tag: "fresh" } as unknown as OffscreenCanvas;
+    const canvas1 = {
+      width: 640,
+      height: 360,
+      transferControlToOffscreen: () => offscreen1,
+    } as unknown as HTMLCanvasElement;
+    const canvas2 = {
+      width: 640,
+      height: 360,
+      transferControlToOffscreen: () => offscreen2,
+    } as unknown as HTMLCanvasElement;
+
+    const client = new OgreOffscreenWorkerClient(fakeWorker, canvas1, {
+      preferredBackend: "auto",
+      recreateCanvas: () => canvas2,
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(outbound.some((m) => m.type === "fallback_required"), true);
+    assert.equal(
+      outbound.some((m) => m.type === "ready" && m.backend === "webgl2"),
+      true
+    );
+    assert.equal(seenCanvases.length, 2);
+    assert.strictEqual(seenCanvases[0], offscreen1);
+    assert.strictEqual(seenCanvases[1], offscreen2);
+    assert.strictEqual(client.getCanvas(), canvas2);
+    client.dispose();
+  });
+
+  it("commits Worker buffered operations transactionally and recovers cleanly on buffered error", async () => {
+    const outbound: OgreWorkerOutboundMessage[] = [];
+    let listener: ((ev: { data: OgreWorkerInboundMessage }) => void) | null = null;
+    let rafStarted = false;
+    let freeCount = 0;
+    let attempt = 0;
+    let resolveFactory!: (engine: InMemoryEngineBridge) => void;
+
+    const scope: WorkerScopeLike = {
+      postMessage: (msg) => outbound.push(msg),
+      addEventListener: (_t, cb) => {
+        listener = cb;
+      },
+      requestAnimationFrame: () => {
+        rafStarted = true;
+        return 11;
+      },
+      cancelAnimationFrame: () => {},
+    };
+
+    attachOgreWorkerHost(scope, {
+      probeWebGpuAdapter: async () => true,
+      loadWebGpuWasm: async () => ({
+        default: async () => undefined,
+        WasmOgreEngine: Object.assign(
+          function () {
+            return new InMemoryEngineBridge("TxWorker", 640, 360);
+          } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+          {
+            create_with_canvas: async () => new InMemoryEngineBridge("TxWorker", 640, 360),
+            create_with_offscreen_canvas: () => {
+              attempt += 1;
+              if (attempt === 1) {
+                return new Promise<InMemoryEngineBridge>((resolve) => {
+                  resolveFactory = resolve;
+                });
+              }
+              return Promise.resolve(new InMemoryEngineBridge("TxWorkerRetryOk", 640, 360));
+            },
+          }
+        ),
+      }),
+    });
+
+    const dispatch = (msg: OgreWorkerInboundMessage) =>
+      (listener as (ev: { data: OgreWorkerInboundMessage }) => void)({ data: msg });
+    const fakeCanvas = { width: 640, height: 360 } as unknown as OffscreenCanvas;
+
+    dispatch({ type: "init", canvas: fakeCanvas, width: 640, height: 360 });
+    dispatch({ type: "resize", width: 1024, height: 768 });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const throwingEngine = Object.assign(
+      Object.create(Object.getPrototypeOf(new InMemoryEngineBridge("BadResize", 640, 360))),
+      new InMemoryEngineBridge("BadResize", 640, 360),
+      {
+        resize() {
+          throw new Error("buffered resize boom");
+        },
+        free() {
+          freeCount += 1;
+        },
+      }
+    ) as InMemoryEngineBridge;
+    resolveFactory(throwingEngine);
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(freeCount, 1, "failed buffered op must free candidate engine exactly once");
+    assert.equal(outbound.filter((m) => m.type === "ready").length, 0);
+    assert.equal(outbound.filter((m) => m.type === "error").length, 1);
+    assert.equal(rafStarted, false);
+
+    // Host must have returned to idle so a fresh retry init succeeds cleanly.
+    dispatch({ type: "init", canvas: fakeCanvas, width: 640, height: 360 });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(outbound.filter((m) => m.type === "ready").length, 1);
+    assert.equal(rafStarted, true);
+    dispatch({ type: "dispose" });
+  });
+
+  it("enforces strictTextures for missing decoder, malformed metadata, zero textures, and decoded pixel budget", async () => {
+    const baseBridge = new InMemoryEngineBridge("StrictTexTest", 640, 360);
+    let pendingCount = 1;
+    let pendingMeta = "2|image/png|1";
+    let pendingBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+
+    const bridge = Object.assign(
+      Object.create(Object.getPrototypeOf(baseBridge)),
+      baseBridge,
+      {
+        instantiate_gltf_bytes: () => 1,
+        pending_embedded_image_count: () => pendingCount,
+        pending_embedded_image_meta: () => pendingMeta,
+        pending_embedded_image_bytes: () => pendingBytes,
+        clear_pending_embedded_images: () => {
+          pendingCount = 0;
+        },
+      }
+    ) as InMemoryEngineBridge;
+
+    const root = new OgreRoot({ wasmEngine: bridge });
+    const sm = root.getSceneManager();
+
+    // 1) Missing decoder (Node without createImageBitmap) + strictTextures: true MUST reject.
+    const errors1: number[] = [];
+    await assert.rejects(
+      () =>
+        sm.loadGltfWithTextures(new Uint8Array([1, 2, 3]), undefined, {
+          strictTextures: true,
+          onTextureError: (id) => errors1.push(id),
+        }),
+      /unavailable/
+    );
+    assert.deepEqual(errors1, [2]);
+
+    // 2) Zero embedded textures + strictTextures: true MUST succeed with zero error callbacks.
+    pendingCount = 0;
+    const errors2: number[] = [];
+    const countZero = await sm.loadGltfWithTextures(new Uint8Array([1, 2, 3]), undefined, {
+      strictTextures: true,
+      onTextureError: (id) => errors2.push(id),
+    });
+    assert.equal(countZero, 1);
+    assert.equal(errors2.length, 0);
+
+    // 3) Malformed metadata + strictTextures: true MUST reject and invoke onTextureError.
+    pendingCount = 1;
+    pendingMeta = "bad_meta_without_separators";
+    const errors3: number[] = [];
+    await assert.rejects(
+      () =>
+        sm.loadGltfWithTextures(new Uint8Array([1, 2, 3]), undefined, {
+          strictTextures: true,
+          onTextureError: (id) => errors3.push(id),
+        }),
+      /Failed to decode embedded glTF textures/
+    );
+    assert.deepEqual(errors3, [-1]);
+
+    // 4) Decoded pixel budget exceeded rejects cleanly and closes bitmap.
+    const origCreateBitmap = (globalThis as Record<string, unknown>).createImageBitmap;
+    const origOffscreen = (globalThis as Record<string, unknown>).OffscreenCanvas;
+    let bitmapClosed = false;
+    try {
+      (globalThis as Record<string, unknown>).createImageBitmap = async () => ({
+        width: 8,
+        height: 8,
+        close: () => {
+          bitmapClosed = true;
+        },
+      });
+      (globalThis as Record<string, unknown>).OffscreenCanvas = class FakeCanvas {
+        getContext() {
+          return {
+            drawImage: () => {},
+            getImageData: () => ({ data: new Uint8ClampedArray(8 * 8 * 4) }),
+          };
+        }
+      };
+      pendingCount = 1;
+      pendingMeta = "2|image/png|1";
+      pendingBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+      await assert.rejects(
+        () =>
+          sm.loadGltfWithTextures(new Uint8Array([1, 2, 3]), undefined, {
+            strictTextures: true,
+            maxDecodedTexturePixels: 16,
+          }),
+        /exceeds decoded pixel budget/
+      );
+      assert.equal(bitmapClosed, true);
+
+      // 5) Forged PNG header declaring 16384x16384 MUST reject BEFORE createImageBitmap is ever called.
+      let decodeCalls = 0;
+      (globalThis as Record<string, unknown>).createImageBitmap = async () => {
+        decodeCalls++;
+        return { width: 1, height: 1, close: () => {} };
+      };
+      const bombPng = new Uint8Array(24);
+      bombPng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+      bombPng.set([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52], 8);
+      const dv = new DataView(bombPng.buffer);
+      dv.setUint32(16, 16_384, false);
+      dv.setUint32(20, 16_384, false);
+      pendingCount = 1;
+      pendingMeta = "3|image/png|1";
+      pendingBytes = bombPng;
+      await assert.rejects(
+        () =>
+          sm.loadGltfWithTextures(new Uint8Array([1, 2, 3]), undefined, {
+            strictTextures: true,
+          }),
+        /exceeds decoded pixel budget before decode/
+      );
+      assert.equal(decodeCalls, 0, "PNG decompression bomb must reject before createImageBitmap");
+    } finally {
+      if (origCreateBitmap === undefined) {
+        delete (globalThis as Record<string, unknown>).createImageBitmap;
+      } else {
+        (globalThis as Record<string, unknown>).createImageBitmap = origCreateBitmap;
+      }
+      if (origOffscreen === undefined) {
+        delete (globalThis as Record<string, unknown>).OffscreenCanvas;
+      } else {
+        (globalThis as Record<string, unknown>).OffscreenCanvas = origOffscreen;
+      }
+    }
+  });
 });

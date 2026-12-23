@@ -754,6 +754,36 @@ impl WasmOgreEngine {
         switched
     }
 
+    /// Returns the number of registered GPU skeletons (`skin_slot` spans `1..=skeleton_count()`).
+    pub fn skeleton_count(&self) -> u32 {
+        self.skeletons.len() as u32
+    }
+
+    /// Switches or cross-fades a single skeleton (`skin_slot` is 1-based) to `clip_index`.
+    pub fn play_skeleton_animation(
+        &mut self,
+        skin_slot: u32,
+        clip_index: u32,
+        blend_duration_sec: f32,
+    ) -> bool {
+        let Some(slot_idx) = skin_slot.checked_sub(1).map(|v| v as usize) else {
+            return false;
+        };
+        let Some((_, clips, player)) = self.skeletons.get_mut(slot_idx) else {
+            return false;
+        };
+        let idx = clip_index as usize;
+        if idx >= clips.len() {
+            return false;
+        }
+        if blend_duration_sec > 0.0 {
+            player.blend_to(idx, blend_duration_sec);
+        } else {
+            player.play(idx, true);
+        }
+        true
+    }
+
     /// Advances all independent skeletal animations by `dt_sec` and uploads each skeleton's joint
     /// palette into its dedicated dynamic GPU skin slot (`1..N`).
     pub fn step_animation(&mut self, dt_sec: f32) -> u32 {

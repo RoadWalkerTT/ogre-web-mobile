@@ -9,9 +9,10 @@ use crate::{
     ogre_mobile_load_ogre_particle, ogre_mobile_orbit_camera, ogre_mobile_pause,
     ogre_mobile_pending_image_count, ogre_mobile_pending_image_is_srgb,
     ogre_mobile_pending_image_len, ogre_mobile_pending_image_tex_id, ogre_mobile_pick_screen_point,
-    ogre_mobile_play_animation, ogre_mobile_render_frame, ogre_mobile_replace_texture_rgba,
-    ogre_mobile_resize, ogre_mobile_resume, ogre_mobile_set_debug_draw, ogre_mobile_set_dpr_cap,
-    ogre_mobile_set_environment, MobileEngineHandle,
+    ogre_mobile_play_animation, ogre_mobile_play_skeleton_animation, ogre_mobile_render_frame,
+    ogre_mobile_replace_texture_rgba, ogre_mobile_resize, ogre_mobile_resume,
+    ogre_mobile_set_debug_draw, ogre_mobile_set_dpr_cap, ogre_mobile_set_environment,
+    MobileEngineHandle,
 };
 use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::sys::{jfloat, jint, jlong};
@@ -273,6 +274,29 @@ pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativePlayA
     unsafe {
         ogre_mobile_play_animation(
             engine_ptr as *mut MobileEngineHandle,
+            clip_index.max(0) as u32,
+            blend_duration_sec,
+        ) as jint
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativePlaySkeletonAnimation(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    engine_ptr: jlong,
+    skin_slot: jint,
+    clip_index: jint,
+    blend_duration_sec: jfloat,
+) -> jint {
+    if engine_ptr == 0 {
+        return -1;
+    }
+    // SAFETY: Validated non-zero pointer from `nativeCreate`.
+    unsafe {
+        ogre_mobile_play_skeleton_animation(
+            engine_ptr as *mut MobileEngineHandle,
+            skin_slot.max(0) as u32,
             clip_index.max(0) as u32,
             blend_duration_sec,
         ) as jint

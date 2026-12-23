@@ -25,6 +25,7 @@ import android.view.SurfaceView
 class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     private val nativeLock = Any()
     private var enginePtr: Long = 0L
+    private var engineGeneration: Long = 0L
     private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var lastTouchX: Float = 0f
     private var lastTouchY: Float = 0f
@@ -86,6 +87,7 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         synchronized(nativeLock) {
             if (enginePtr == 0L) {
                 enginePtr = nativeCreate(w, h)
+                engineGeneration += 1L
                 nativeSetDprCap(enginePtr, 2.0f)
             }
             nativeAttachSurface(enginePtr, holder.surface, w, h)
@@ -116,6 +118,7 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             val ptr = enginePtr
             if (ptr != 0L) {
                 enginePtr = 0L
+                engineGeneration += 1L
                 nativeDetachSurface(ptr)
                 nativeDestroy(ptr)
             }
@@ -131,6 +134,14 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     fun playAnimation(clipIndex: Int, blendDurationSec: Float = 0.35f): Int =
         withEngineLock(-1) { ptr -> nativePlayAnimation(ptr, clipIndex, blendDurationSec) }
 
+    fun playSkeletonAnimation(
+        skinSlot: Int,
+        clipIndex: Int,
+        blendDurationSec: Float = 0.35f
+    ): Int = withEngineLock(-1) { ptr ->
+        nativePlaySkeletonAnimation(ptr, skinSlot, clipIndex, blendDurationSec)
+    }
+
     fun pickScreenPoint(normX: Float, normY: Float): Long =
         withEngineLock(0L) { ptr -> nativePickScreenPoint(ptr, normX, normY) }
 
@@ -141,14 +152,17 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
      * Loads a `.glb` asset and automatically decodes all embedded PNG/JPEG/WebP textures via
      * Android `BitmapFactory`, uploading RGBA8 pixels with each texture's exact sRGB/linear format.
      *
-     * Atomically drains and clears the native pending-image queue under `nativeLock` so parallel
-     * imports or concurrent `releaseEngine()` calls never race on shared native state.
+     * Atomically drains and clears the native pending-image queue under `nativeLock` while capturing
+     * `engineGeneration`, validates decoded dimensions before allocating full bitmaps, and aborts
+     * upload cleanly if the engine was released or recreated mid-decode.
      */
     fun loadGltfWithTextures(bytes: ByteArray): Int {
         val batch = ArrayList<PendingEmbeddedImage>()
+        var capturedGen = 0L
         val meshCount = synchronized(nativeLock) {
             val ptr = enginePtr
             if (ptr == 0L) return -1
+            capturedGen = engineGeneration
             val loaded = nativeLoadGltf(ptr, bytes)
             if (loaded < 0) return loaded
             val pending = nativePendingImageCount(ptr)
@@ -169,7 +183,18 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             loaded
         }
 
+        var totalDecodedBytes = 0L
         for (item in batch) {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(item.encoded, 0, item.encoded.size, boundsOpts)
+            val w = boundsOpts.outWidth.toLong()
+            val h = boundsOpts.outHeight.toLong()
+            val pixels = w * h
+            val decodedBytes = pixels * 4L
+            if (w <= 0L || h <= 0L || pixels > MAX_DECODED_TEXTURE_PIXELS || totalDecodedBytes + decodedBytes > MAX_DECODED_TEXTURE_BYTES) {
+                continue
+            }
+
             val opts = BitmapFactory.Options().apply {
                 inPremultiplied = false
                 inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -184,13 +209,26 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             try {
                 val buf = ByteBuffer.allocate(rgbaBitmap.byteCount)
                 rgbaBitmap.copyPixelsToBuffer(buf)
-                replaceTextureRgba(
-                    item.texId,
-                    rgbaBitmap.width,
-                    rgbaBitmap.height,
-                    buf.array(),
-                    item.srgb
-                )
+                val uploaded = synchronized(nativeLock) {
+                    val ptr = enginePtr
+                    if (ptr == 0L || engineGeneration != capturedGen) {
+                        false
+                    } else {
+                        nativeReplaceTextureRgba(
+                            ptr,
+                            item.texId,
+                            rgbaBitmap.width,
+                            rgbaBitmap.height,
+                            buf.array(),
+                            if (item.srgb) 1 else 0
+                        )
+                        true
+                    }
+                }
+                if (!uploaded) {
+                    return -1
+                }
+                totalDecodedBytes += decodedBytes
             } finally {
                 rgbaBitmap.recycle()
             }
@@ -303,6 +341,7 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private external fun nativeRenderFrame(enginePtr: Long): Int
     private external fun nativeSetEnvironment(enginePtr: Long, preset: Int)
     private external fun nativePlayAnimation(enginePtr: Long, clipIndex: Int, blendDurationSec: Float): Int
+    private external fun nativePlaySkeletonAnimation(enginePtr: Long, skinSlot: Int, clipIndex: Int, blendDurationSec: Float): Int
     private external fun nativePickScreenPoint(enginePtr: Long, normX: Float, normY: Float): Long
     private external fun nativeLoadGltf(enginePtr: Long, data: ByteArray): Int
     private external fun nativeLoadHdrEnvironment(enginePtr: Long, data: ByteArray): Int
@@ -335,6 +374,9 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private external fun nativeDestroy(enginePtr: Long)
 
     companion object {
+        private const val MAX_DECODED_TEXTURE_PIXELS: Long = 4096L * 4096L
+        private const val MAX_DECODED_TEXTURE_BYTES: Long = 128L * 1024L * 1024L
+
         init {
             System.loadLibrary("ogre_mobile")
         }

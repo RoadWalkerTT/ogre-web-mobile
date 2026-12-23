@@ -397,6 +397,18 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
     return clipIndex >= 0 && clipIndex < 2;
   }
 
+  skeleton_count(): number {
+    return 1;
+  }
+
+  play_skeleton_animation(
+    skinSlot: number,
+    clipIndex: number,
+    _blendDurationSec: number
+  ): boolean {
+    return skinSlot >= 1 && clipIndex >= 0 && clipIndex < 2;
+  }
+
   step_animation(_dtSec: number): number {
     return 3;
   }
