@@ -1,8 +1,8 @@
 use ogre_assets::{
     load_gltf_from_slice, parse_ogre_binary_mesh, parse_ogre_compositor_script,
     parse_ogre_dotscene, parse_ogre_material_script, parse_ogre_mesh_xml,
-    parse_ogre_particle_script, parse_ogre_skeleton_xml, AnimationClip, AnimationPlayer, MeshData,
-    ParticleSystem, PbrMaterial, Skeleton, TextureData, TextureFormat,
+    parse_ogre_particle_script, parse_ogre_skeleton_xml, AnimationPlayer, MeshData, ParticleSystem,
+    PbrMaterial, Skeleton, SkinAnimationTable, TextureData, TextureFormat,
 };
 use ogre_core::{
     Aabb, EntityHandle, EulerRot, Light, LightType, MaterialId, MeshId, NodeHandle, PhysicsWorld,
@@ -15,6 +15,9 @@ use ogre_render::{
 use wasm_bindgen::prelude::*;
 use web_sys::{HtmlCanvasElement, OffscreenCanvas};
 
+/// Default engine-wide cumulative resident asset byte budget (256 MiB across repeated/parallel imports).
+const DEFAULT_RESIDENT_ASSET_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
 /// WebAssembly engine facade exposed to `@ogre-wm/sdk`.
 #[wasm_bindgen]
 pub struct WasmOgreEngine {
@@ -23,7 +26,11 @@ pub struct WasmOgreEngine {
     materials: Vec<PbrMaterial>,
     textures: Vec<TextureData>,
     pending_embedded_images: Vec<(u32, String, bool, Vec<u8>)>,
-    skeletons: Vec<(Skeleton, Vec<AnimationClip>, AnimationPlayer)>,
+    last_gltf_spawned_roots: Vec<NodeHandle>,
+    gltf_import_footprints: Vec<(Vec<u64>, usize)>,
+    resident_asset_bytes: usize,
+    max_resident_asset_bytes: usize,
+    skeletons: Vec<(Skeleton, SkinAnimationTable, AnimationPlayer)>,
     particles: Vec<(ParticleSystem, u32)>,
     physics: SimplePhysicsWorld,
     render_queue: RenderQueue,
@@ -180,6 +187,10 @@ impl WasmOgreEngine {
             materials,
             textures,
             pending_embedded_images: Vec::new(),
+            last_gltf_spawned_roots: Vec::new(),
+            gltf_import_footprints: Vec::new(),
+            resident_asset_bytes: 0,
+            max_resident_asset_bytes: DEFAULT_RESIDENT_ASSET_BUDGET_BYTES,
             skeletons: Vec::new(),
             particles: Vec::new(),
             physics: SimplePhysicsWorld::default(),
@@ -381,10 +392,45 @@ impl WasmOgreEngine {
         Ok(())
     }
 
+    fn check_and_add_resident_bytes(&mut self, bytes: usize, label: &str) -> Result<(), JsValue> {
+        let next = self
+            .resident_asset_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| JsValue::from_str("engine resident asset budget overflow"))?;
+        if next > self.max_resident_asset_bytes {
+            return Err(JsValue::from_str(&format!(
+                "engine resident asset budget exceeded while loading {label} ({next} > {} bytes)",
+                self.max_resident_asset_bytes
+            )));
+        }
+        self.resident_asset_bytes = next;
+        Ok(())
+    }
+
+    /// Configures the engine-wide cumulative resident asset budget (in bytes) enforced across repeated imports.
+    pub fn set_resident_asset_budget_bytes(&mut self, max_bytes: u32) {
+        self.max_resident_asset_bytes = max_bytes as usize;
+    }
+
+    /// Returns the currently accounted cumulative resident asset bytes in this engine instance.
+    pub fn resident_asset_bytes(&self) -> u32 {
+        self.resident_asset_bytes.min(u32::MAX as usize) as u32
+    }
+
     /// Parses classic OGRE binary `.mesh` bytes and appends submeshes, returning count added.
     pub fn load_ogre_binary_mesh(&mut self, bytes: &[u8]) -> Result<u32, JsValue> {
         let parsed =
             parse_ogre_binary_mesh(bytes).map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let footprint: usize = parsed
+            .iter()
+            .map(|m| {
+                m.vertices
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ogre_assets::Vertex>())
+                    .saturating_add(m.indices.len().saturating_mul(std::mem::size_of::<u32>()))
+            })
+            .sum();
+        self.check_and_add_resident_bytes(footprint, "OGRE binary mesh")?;
         let count = parsed.len() as u32;
         self.meshes.extend(parsed);
         Ok(count)
@@ -438,6 +484,16 @@ impl WasmOgreEngine {
     /// Parses classic OGRE `.mesh.xml` and appends submeshes, returning count added.
     pub fn load_ogre_mesh_xml(&mut self, xml: &str) -> Result<u32, JsValue> {
         let parsed = parse_ogre_mesh_xml(xml).map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let footprint: usize = parsed
+            .iter()
+            .map(|m| {
+                m.vertices
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ogre_assets::Vertex>())
+                    .saturating_add(m.indices.len().saturating_mul(std::mem::size_of::<u32>()))
+            })
+            .sum();
+        self.check_and_add_resident_bytes(footprint, "OGRE mesh XML")?;
         let count = parsed.len() as u32;
         self.meshes.extend(parsed);
         Ok(count)
@@ -517,6 +573,8 @@ impl WasmOgreEngine {
                 }
             }
         }
+        // Enforce engine-wide cumulative residency budget BEFORE mutating pools or scene nodes.
+        self.check_and_add_resident_bytes(asset.estimated_decoded_bytes, "glTF asset")?;
 
         let mesh_base = self.meshes.len() as u32;
         let mat_base = self.materials.len() as u32;
@@ -579,6 +637,7 @@ impl WasmOgreEngine {
         }
 
         let mut node_handles: Vec<NodeHandle> = Vec::with_capacity(asset.nodes.len());
+        self.last_gltf_spawned_roots.clear();
         for node_def in &asset.nodes {
             let parent = match node_def.parent {
                 Some(p) => *node_handles.get(p).ok_or_else(|| {
@@ -590,6 +649,9 @@ impl WasmOgreEngine {
                 .scene
                 .create_scene_node(parent, node_def.name.clone())
                 .map_err(|err| JsValue::from_str(&err.to_string()))?;
+            if node_def.parent.is_none() {
+                self.last_gltf_spawned_roots.push(h);
+            }
             let _ = self
                 .scene
                 .nodes_mut()
@@ -625,6 +687,16 @@ impl WasmOgreEngine {
             node_handles.push(h);
         }
 
+        if !self.last_gltf_spawned_roots.is_empty() {
+            let root_ids: Vec<u64> = self
+                .last_gltf_spawned_roots
+                .iter()
+                .map(|h| h.to_u64())
+                .collect();
+            self.gltf_import_footprints
+                .push((root_ids, asset.estimated_decoded_bytes));
+        }
+
         Ok(mesh_count)
     }
 
@@ -651,6 +723,37 @@ impl WasmOgreEngine {
         self.pending_embedded_images.clear();
     }
 
+    /// Synchronously drains the top-level node handles spawned by the most recent `instantiate_gltf_bytes`
+    /// call so callers can perform isolated subtree rollback on strict texture decode failures.
+    pub fn take_last_gltf_spawned_root_nodes(&mut self) -> Vec<u64> {
+        self.last_gltf_spawned_roots
+            .drain(..)
+            .map(NodeHandle::to_u64)
+            .collect()
+    }
+
+    /// Destroys a scene node and its entire descendant subtree (including attached entities).
+    pub fn destroy_node_subtree(&mut self, node_raw: u64) -> u32 {
+        let handle = NodeHandle::from_u64(node_raw);
+        let removed = self.scene.destroy_node_subtree(handle).unwrap_or(0) as u32;
+        if removed > 0 {
+            let mut reclaimed = 0usize;
+            self.gltf_import_footprints.retain_mut(|(roots, bytes)| {
+                if let Some(pos) = roots.iter().position(|&r| r == node_raw) {
+                    roots.swap_remove(pos);
+                    if roots.is_empty() {
+                        reclaimed = reclaimed.saturating_add(*bytes);
+                        return false;
+                    }
+                }
+                true
+            });
+            self.resident_asset_bytes = self.resident_asset_bytes.saturating_sub(reclaimed);
+            self.gc_unused_gpu_resources();
+        }
+        removed
+    }
+
     /// Replaces an existing texture slot (e.g. a glTF embedded placeholder) with decoded RGBA8 pixels.
     pub fn replace_texture_rgba(
         &mut self,
@@ -669,10 +772,20 @@ impl WasmOgreEngine {
                 "invalid RGBA texture dimensions or byte length",
             ));
         }
-        let slot = self
+        let existing_len = self
             .textures
-            .get_mut(texture_id as usize)
-            .ok_or_else(|| JsValue::from_str("invalid texture_id"))?;
+            .get(texture_id as usize)
+            .ok_or_else(|| JsValue::from_str("invalid texture_id"))?
+            .bytes
+            .len();
+        let added = expected.saturating_sub(existing_len);
+        self.check_and_add_resident_bytes(added, "decoded RGBA texture")?;
+        if existing_len > expected {
+            self.resident_asset_bytes = self
+                .resident_asset_bytes
+                .saturating_sub(existing_len - expected);
+        }
+        let slot = &mut self.textures[texture_id as usize];
         slot.width = width;
         slot.height = height;
         slot.format = if srgb {
@@ -710,6 +823,7 @@ impl WasmOgreEngine {
         self.meshes
             .push(MeshData::skinned_beam("ProceduralSkinnedBeam", 10));
         let (skel, clips) = Skeleton::procedural_wave_rig();
+        let clips = SkinAnimationTable::from_dense(clips);
         let mut player = AnimationPlayer::default();
         player.play(0, true);
         let skin_slot = (self.skeletons.len() as u32) + 1;
@@ -742,7 +856,7 @@ impl WasmOgreEngine {
         let idx = clip_index as usize;
         let mut switched = false;
         for (_, clips, player) in &mut self.skeletons {
-            if idx < clips.len() {
+            if idx < clips.slot_count() {
                 if blend_duration_sec > 0.0 {
                     player.blend_to(idx, blend_duration_sec);
                 } else {
@@ -773,7 +887,7 @@ impl WasmOgreEngine {
             return false;
         };
         let idx = clip_index as usize;
-        if idx >= clips.len() {
+        if idx >= clips.slot_count() {
             return false;
         }
         if blend_duration_sec > 0.0 {
@@ -789,8 +903,8 @@ impl WasmOgreEngine {
     pub fn step_animation(&mut self, dt_sec: f32) -> u32 {
         let mut total_joints = 0u32;
         for (i, (skel, clips, player)) in self.skeletons.iter_mut().enumerate() {
-            player.advance(dt_sec, clips);
-            let mats = player.evaluate_skin_matrices(skel, clips);
+            player.advance_sparse(dt_sec, clips);
+            let mats = player.evaluate_skin_matrices_sparse(skel, clips);
             total_joints += mats.len() as u32;
             if let Some(renderer) = &mut self.renderer {
                 renderer.update_skin_palette((i as u32) + 1, &mats);
@@ -816,6 +930,7 @@ impl WasmOgreEngine {
     pub fn load_ktx2_texture(&mut self, name: String, bytes: &[u8]) -> Result<u32, JsValue> {
         let tex = TextureData::from_ktx2_bytes(name, bytes)
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.check_and_add_resident_bytes(tex.bytes.len(), "KTX2 texture")?;
         let id = self.textures.len() as u32;
         self.textures.push(tex);
         Ok(id)
@@ -913,11 +1028,12 @@ impl WasmOgreEngine {
         let (skel, anims) =
             parse_ogre_skeleton_xml(&xml).map_err(|err| JsValue::from_str(&err.to_string()))?;
         let count = skel.joints.len() as u32;
+        let clips = SkinAnimationTable::from_dense(anims);
         let mut player = AnimationPlayer::default();
-        if !anims.is_empty() {
+        if !clips.is_empty() {
             player.play(0, true);
         }
-        self.skeletons.push((skel, anims, player));
+        self.skeletons.push((skel, clips, player));
         Ok(count)
     }
 

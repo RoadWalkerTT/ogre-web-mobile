@@ -444,6 +444,51 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
     return 0;
   }
 
+  private lastSpawnedGltfRoots: bigint[] = [];
+  private residentBytes = 0;
+  private maxResidentBytes = 256 * 1024 * 1024;
+
+  take_last_gltf_spawned_root_nodes(): bigint[] {
+    const out = this.lastSpawnedGltfRoots.slice();
+    this.lastSpawnedGltfRoots.length = 0;
+    return out;
+  }
+
+  destroy_node_subtree(nodeRaw: bigint): number {
+    if (nodeRaw === 0n || !this.nodes.has(nodeRaw)) {
+      return 0;
+    }
+    const toRemove = new Set<bigint>();
+    const stack: bigint[] = [nodeRaw];
+    while (stack.length > 0) {
+      const curr = stack.pop()!;
+      if (toRemove.has(curr)) continue;
+      toRemove.add(curr);
+      for (const [id, node] of this.nodes.entries()) {
+        if (node.parent === curr) {
+          stack.push(id);
+        }
+      }
+    }
+    for (const id of toRemove) {
+      this.nodes.delete(id);
+    }
+    for (const [eId, ent] of Array.from(this.entities.entries())) {
+      if (toRemove.has(ent.nodeRaw)) {
+        this.entities.delete(eId);
+      }
+    }
+    return toRemove.size;
+  }
+
+  set_resident_asset_budget_bytes(maxBytes: number): void {
+    this.maxResidentBytes = maxBytes;
+  }
+
+  resident_asset_bytes(): number {
+    return this.residentBytes;
+  }
+
   load_ogre_compositor_script(script: string): string {
     const m = script.match(/compositor\s+(\S+)/);
     return m?.[1] ?? "DefaultCompositor";

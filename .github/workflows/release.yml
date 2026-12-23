@@ -8,8 +8,51 @@ on:
 permissions: {}
 
 jobs:
+  verify-rust:
+    name: Verify Exact-SHA Rust Core, Docs, Clippy, GPU & WASM Budget
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install Lavapipe software Vulkan for headless GPU tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Verify zero rustdoc warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps
+      - run: cargo test --locked -p ogre-core -p ogre-assets -p ogre-mobile -p ogre-wasm --all-features
+      - name: Run ogre-render GPU tests serially on Lavapipe (required)
+        env:
+          RUST_BACKTRACE: "1"
+          OGRE_REQUIRE_GPU_TESTS: "1"
+        run: cargo test --locked -p ogre-render --all-features -- --test-threads=1 --nocapture
+      - name: Install wasm-pack v0.15.2 (SHA-256 verified)
+        run: |
+          curl -fsSL -o /tmp/wasm-pack.tar.gz \
+            https://github.com/rustwasm/wasm-pack/releases/download/v0.15.2/wasm-pack-v0.15.2-x86_64-unknown-linux-musl.tar.gz
+          echo "2de6f571dc0dcaa5e141930310b2ac63be16d93712f74897c110399a16203adf  /tmp/wasm-pack.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/wasm-pack.tar.gz -C /tmp
+          sudo mv /tmp/wasm-pack-v0.15.2-x86_64-unknown-linux-musl/wasm-pack /usr/local/bin/wasm-pack
+      - run: ./scripts/build-wasm.sh
+      - name: Enforce slim WebGPU WASM gzip budget (< 400 KB)
+        run: |
+          GZIP_BYTES=$(gzip -c packages/sdk/wasm-webgpu/ogre_wasm_bg.wasm | wc -c)
+          echo "wasm-webgpu gzip bytes: ${GZIP_BYTES}"
+          test "${GZIP_BYTES}" -lt 409600
+
   publish-web:
     name: Build & Publish @ogre-wm/sdk (npm)
+    needs: [verify-rust]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -32,7 +75,7 @@ jobs:
           registry-url: "https://registry.npmjs.org"
       - run: ./scripts/build-wasm.sh
       - run: npm ci
-      - run: npm run build:sdk && npm run test:ts
+      - run: npm run typecheck && npm run test:ts && npm run build:web
       - name: Pack @ogre-wm/sdk tarball
         run: (cd packages/sdk && npm pack)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -47,6 +90,7 @@ jobs:
 
   publish-crates:
     name: Publish Rust Crates (crates.io)
+    needs: [verify-rust]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -81,6 +125,11 @@ jobs:
         with:
           toolchain: "1.100.1"
           targets: aarch64-apple-ios, aarch64-apple-ios-sim
+      - name: Run macOS Metal GPU regression tests (required)
+        env:
+          RUST_BACKTRACE: "1"
+          OGRE_REQUIRE_GPU_TESTS: "1"
+        run: cargo test --locked -p ogre-render -- --test-threads=1 --nocapture
       - run: ./scripts/build-ios.sh
       - name: Package root-aligned SwiftPM OgreMobile.xcframework.zip
         run: ./scripts/package-ios-xcframework.sh "${GITHUB_WORKSPACE}/OgreMobile.xcframework.zip"
@@ -93,6 +142,7 @@ jobs:
 
   package-android:
     name: Package Android Multi-ABI .so, .aar & Maven Artifact
+    needs: [verify-rust]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -128,7 +178,7 @@ jobs:
 
   create-github-release:
     name: Create GitHub Release with Cross-Platform Assets
-    needs: [publish-web, package-ios, package-android]
+    needs: [verify-rust, publish-web, publish-crates, package-ios, package-android]
     runs-on: ubuntu-latest
     permissions:
       contents: write

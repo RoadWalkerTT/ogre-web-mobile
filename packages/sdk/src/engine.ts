@@ -75,25 +75,70 @@ export class OgreRoot {
     });
 
     let activeCanvas = options.canvas;
-    let webgpuCanvasTouched = false;
+    let webgpuStage: "none" | "pre_surface" | "unknown" | "post_surface" = "none";
     let lastError: unknown;
 
     for (const step of plan) {
       try {
-        if (step.backend === "webgl2" && webgpuCanvasTouched) {
-          activeCanvas = replaceTaintedCanvas(activeCanvas, options.createFallbackCanvas);
-        }
         const mod = await step.load();
         await mod.default();
+
         if (step.backend === "webgpu") {
-          webgpuCanvasTouched = true;
+          try {
+            const engine = await mod.WasmOgreEngine.create_with_canvas(
+              activeCanvas,
+              sceneName,
+              "webgpu"
+            );
+            return new OgreRoot({ ...options, canvas: activeCanvas, wasmEngine: engine });
+          } catch (err) {
+            lastError = err;
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.includes("[post_surface]")) {
+              webgpuStage = "post_surface";
+            } else if (msg.includes("[pre_surface]")) {
+              webgpuStage = "pre_surface";
+            } else {
+              webgpuStage = "unknown";
+            }
+            continue;
+          }
         }
-        const engine = await mod.WasmOgreEngine.create_with_canvas(
-          activeCanvas,
-          sceneName,
-          step.backend
-        );
-        return new OgreRoot({ ...options, canvas: activeCanvas, wasmEngine: engine });
+
+        // step.backend === "webgl2"
+        if (webgpuStage === "post_surface") {
+          activeCanvas = replaceTaintedCanvas(activeCanvas, options.createFallbackCanvas);
+          const engine = await mod.WasmOgreEngine.create_with_canvas(
+            activeCanvas,
+            sceneName,
+            "webgl2"
+          );
+          return new OgreRoot({ ...options, canvas: activeCanvas, wasmEngine: engine });
+        }
+
+        // Reuse the untouched canvas first when WebGPU failed before acquiring a surface (or with an
+        // untagged error), so detached canvases and framework-owned DOM nodes fall back without
+        // unnecessary replacement. Only swap to a fresh canvas if reusing the original fails after
+        // an unknown WebGPU failure (e.g. an injected post-context acquisition failure).
+        try {
+          const engine = await mod.WasmOgreEngine.create_with_canvas(
+            activeCanvas,
+            sceneName,
+            "webgl2"
+          );
+          return new OgreRoot({ ...options, canvas: activeCanvas, wasmEngine: engine });
+        } catch (reuseErr) {
+          if (webgpuStage === "unknown") {
+            activeCanvas = replaceTaintedCanvas(activeCanvas, options.createFallbackCanvas);
+            const engine = await mod.WasmOgreEngine.create_with_canvas(
+              activeCanvas,
+              sceneName,
+              "webgl2"
+            );
+            return new OgreRoot({ ...options, canvas: activeCanvas, wasmEngine: engine });
+          }
+          throw reuseErr;
+        }
       } catch (err) {
         lastError = err;
       }
