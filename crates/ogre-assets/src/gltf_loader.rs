@@ -22,8 +22,9 @@ pub const MAX_GLTF_JOINTS_PER_SKIN: usize = MAX_GPU_SKIN_JOINTS;
 pub const MAX_GLTF_ANIMATIONS: usize = 1_024;
 pub const MAX_GLTF_ANIMATION_CHANNELS: usize = 65_536;
 
-#[derive(Default)]
 struct GltfImportBudget {
+    max_decoded_bytes: usize,
+    max_image_bytes: usize,
     total_vertices: usize,
     total_indices: usize,
     total_decoded_bytes: usize,
@@ -33,14 +34,46 @@ struct GltfImportBudget {
 }
 
 impl GltfImportBudget {
+    fn new(max_decoded_bytes: usize) -> Self {
+        let capped_decoded = max_decoded_bytes.min(MAX_GLTF_DECODED_BYTES);
+        let capped_images = max_decoded_bytes.min(MAX_GLTF_EMBEDDED_IMAGE_BYTES);
+        Self {
+            max_decoded_bytes: capped_decoded,
+            max_image_bytes: capped_images,
+            total_vertices: 0,
+            total_indices: 0,
+            total_decoded_bytes: 0,
+            total_keyframes: 0,
+            total_animation_channels: 0,
+            total_image_bytes: 0,
+        }
+    }
+
+    fn remaining_combined_bytes(&self) -> usize {
+        self.max_decoded_bytes.saturating_sub(
+            self.total_decoded_bytes
+                .saturating_add(self.total_image_bytes),
+        )
+    }
+
+    fn remaining_image_bytes(&self) -> usize {
+        self.max_image_bytes
+            .saturating_sub(self.total_image_bytes)
+            .min(self.remaining_combined_bytes())
+    }
+
     fn account_bytes(&mut self, bytes: usize, label: &str) -> Result<(), AssetError> {
         let next = self
             .total_decoded_bytes
             .checked_add(bytes)
             .ok_or_else(|| AssetError::GltfDecode(format!("glTF {label} byte budget overflow")))?;
-        if next > MAX_GLTF_DECODED_BYTES {
+        let combined = next
+            .checked_add(self.total_image_bytes)
+            .ok_or_else(|| AssetError::GltfDecode("glTF combined byte budget overflow".into()))?;
+        if combined > self.max_decoded_bytes {
             return Err(AssetError::GltfDecode(format!(
-                "glTF decoded {label} payload ({next} bytes) exceeds import budget ({MAX_GLTF_DECODED_BYTES} bytes)"
+                "glTF decoded {label} payload ({combined} bytes) exceeds import budget ({} bytes)",
+                self.max_decoded_bytes
             )));
         }
         self.total_decoded_bytes = next;
@@ -122,9 +155,14 @@ impl GltfImportBudget {
             .total_image_bytes
             .checked_add(bytes)
             .ok_or_else(|| AssetError::GltfDecode("glTF embedded image size overflow".into()))?;
-        if next > MAX_GLTF_EMBEDDED_IMAGE_BYTES {
+        let combined = self
+            .total_decoded_bytes
+            .checked_add(next)
+            .ok_or_else(|| AssetError::GltfDecode("glTF combined byte budget overflow".into()))?;
+        if next > self.max_image_bytes || combined > self.max_decoded_bytes {
             return Err(AssetError::GltfDecode(format!(
-                "glTF embedded image payload ({next} bytes) exceeds import budget ({MAX_GLTF_EMBEDDED_IMAGE_BYTES} bytes)"
+                "glTF embedded image payload ({combined} bytes) exceeds import budget ({} bytes)",
+                self.max_decoded_bytes
             )));
         }
         self.total_image_bytes = next;
@@ -175,12 +213,23 @@ pub struct LoadedSceneAsset {
 /// Decodes a binary `.glb` or embedded `.gltf` byte slice into meshes, PBR materials,
 /// hierarchical scene nodes, skeletons, and animations without pulling in software image decoders.
 pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError> {
+    load_gltf_from_slice_with_budget(bytes, MAX_GLTF_DECODED_BYTES)
+}
+
+/// Decodes a binary `.glb` or embedded `.gltf` byte slice while enforcing an explicit combined
+/// decoded + metadata + embedded-image byte cap (`max_decoded_bytes`, clamped to
+/// [`MAX_GLTF_DECODED_BYTES`]) *during* parsing before oversized buffers or structures are retained.
+pub fn load_gltf_from_slice_with_budget(
+    bytes: &[u8],
+    max_decoded_bytes: usize,
+) -> Result<LoadedSceneAsset, AssetError> {
     let gltf =
         gltf::Gltf::from_slice(bytes).map_err(|err| AssetError::GltfDecode(err.to_string()))?;
 
-    let mut budget = GltfImportBudget::default();
+    let mut budget = GltfImportBudget::new(max_decoded_bytes);
     let mut buffer_storage: Vec<Vec<u8>> = Vec::new();
     let mut total_buffer_bytes = 0usize;
+    let max_buffer_bytes = budget.max_decoded_bytes;
     for buffer in gltf.buffers() {
         match buffer.source() {
             gltf::buffer::Source::Bin => {
@@ -190,15 +239,15 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                 total_buffer_bytes = total_buffer_bytes
                     .checked_add(blob.len())
                     .ok_or_else(|| AssetError::GltfDecode("glTF buffer size overflow".into()))?;
-                if total_buffer_bytes > MAX_GLTF_DECODED_BYTES {
+                if total_buffer_bytes > max_buffer_bytes {
                     return Err(AssetError::GltfDecode(format!(
-                        "glTF buffer size ({total_buffer_bytes} bytes) exceeds import budget ({MAX_GLTF_DECODED_BYTES} bytes)"
+                        "glTF buffer size ({total_buffer_bytes} bytes) exceeds import budget ({max_buffer_bytes} bytes)"
                     )));
                 }
                 buffer_storage.push(blob.clone());
             }
             gltf::buffer::Source::Uri(uri) => {
-                let remaining = MAX_GLTF_DECODED_BYTES.saturating_sub(total_buffer_bytes);
+                let remaining = max_buffer_bytes.saturating_sub(total_buffer_bytes);
                 if let Some(decoded) = decode_data_uri_base64_bounded(uri, remaining)? {
                     total_buffer_bytes = total_buffer_bytes.saturating_add(decoded.len());
                     buffer_storage.push(decoded);
@@ -266,8 +315,14 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             idx as u32
         });
 
+        let mat_name = mat.name().unwrap_or("UnnamedGltfMaterial").to_string();
+        budget.account_bytes(
+            std::mem::size_of::<PbrMaterial>().saturating_add(mat_name.len()),
+            "material",
+        )?;
+
         materials.push(PbrMaterial {
-            name: mat.name().unwrap_or("UnnamedGltfMaterial").to_string(),
+            name: mat_name,
             base_color: pbr.base_color_factor(),
             metallic: pbr.metallic_factor(),
             roughness: pbr.roughness_factor(),
@@ -495,20 +550,35 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                     }
                     idx
                 }
-                None => *default_material_idx.get_or_insert_with(|| {
-                    let idx = materials.len();
-                    materials.push(PbrMaterial {
-                        name: "DefaultGltfMaterial".to_string(),
-                        base_color: [1.0, 1.0, 1.0, 1.0],
-                        metallic: 1.0,
-                        roughness: 1.0,
-                        ..PbrMaterial::default()
-                    });
-                    idx
-                }),
+                None => {
+                    if let Some(idx) = default_material_idx {
+                        idx
+                    } else {
+                        let def_name = "DefaultGltfMaterial".to_string();
+                        budget.account_bytes(
+                            std::mem::size_of::<PbrMaterial>().saturating_add(def_name.len()),
+                            "default material",
+                        )?;
+                        let idx = materials.len();
+                        materials.push(PbrMaterial {
+                            name: def_name,
+                            base_color: [1.0, 1.0, 1.0, 1.0],
+                            metallic: 1.0,
+                            roughness: 1.0,
+                            ..PbrMaterial::default()
+                        });
+                        default_material_idx = Some(idx);
+                        idx
+                    }
+                }
             };
+            let prim_name = format!("{mesh_name}_{prim_idx}");
+            budget.account_bytes(
+                std::mem::size_of::<MeshData>().saturating_add(prim_name.len()),
+                "mesh metadata",
+            )?;
             meshes.push(MeshData {
-                name: format!("{mesh_name}_{prim_idx}"),
+                name: prim_name,
                 vertices,
                 indices,
                 morph_targets,
@@ -596,6 +666,7 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             &mesh_primitive_ranges,
             &mut visited_nodes,
             &mut total_entities,
+            &mut budget,
             &mut nodes,
         )?;
     }
@@ -641,11 +712,25 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                 "glTF inverse bind matrix count ({ibm_count}) exceeds GPU skin palette limit ({MAX_GLTF_JOINTS_PER_SKIN})"
             )));
         }
+        let skin_name = skin.name().unwrap_or("Skin").to_string();
+        let joint_nodes: Vec<gltf::Node<'_>> = skin.joints().collect();
+        let joint_names_bytes: usize = joint_nodes
+            .iter()
+            .enumerate()
+            .map(|(j_idx, j_node)| {
+                j_node
+                    .name()
+                    .map(str::len)
+                    .unwrap_or_else(|| 6 + j_idx.to_string().len())
+            })
+            .sum();
         budget.account_bytes(
             ibm_count
                 .saturating_mul(std::mem::size_of::<Mat4>())
                 .saturating_add(joint_count.saturating_mul(std::mem::size_of::<Joint>()))
-                .saturating_add(std::mem::size_of::<Skeleton>()),
+                .saturating_add(std::mem::size_of::<Skeleton>())
+                .saturating_add(skin_name.len())
+                .saturating_add(joint_names_bytes),
             "skin",
         )?;
 
@@ -659,7 +744,6 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             })
             .unwrap_or_default();
 
-        let joint_nodes: Vec<gltf::Node<'_>> = skin.joints().collect();
         let mut local_map: HashMap<usize, usize> = HashMap::new();
         for (j_idx, j_node) in joint_nodes.iter().enumerate() {
             local_map.insert(j_node.index(), j_idx);
@@ -688,7 +772,7 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             .collect();
 
         skeletons.push(Skeleton {
-            name: skin.name().unwrap_or("Skin").to_string(),
+            name: skin_name,
             joints,
         });
         skin_joint_maps.push(local_map);
@@ -958,8 +1042,7 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                 (mime_type.to_string(), bytes)
             }
             gltf::image::Source::Uri { uri, mime_type } => {
-                let remaining =
-                    MAX_GLTF_EMBEDDED_IMAGE_BYTES.saturating_sub(budget.total_image_bytes);
+                let remaining = budget.remaining_image_bytes();
                 let decoded = decode_data_uri_base64_bounded(uri, remaining)?.unwrap_or_default();
                 budget.account_image_bytes(decoded.len())?;
                 (
@@ -968,6 +1051,12 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                 )
             }
         };
+        budget.account_bytes(
+            std::mem::size_of::<EmbeddedImage>()
+                .saturating_add(name.len())
+                .saturating_add(mime_type.len()),
+            "image metadata",
+        )?;
         images.push(EmbeddedImage {
             name,
             mime_type,
@@ -1072,6 +1161,7 @@ fn detect_node_cycles_iterative(children_map: &[Vec<usize>]) -> Result<(), Asset
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_node_subtree_iterative(
     root_gltf_idx: usize,
     all_nodes: &[gltf::Node<'_>],
@@ -1079,6 +1169,7 @@ fn emit_node_subtree_iterative(
     mesh_primitive_ranges: &HashMap<usize, Vec<(usize, usize)>>,
     visited: &mut HashSet<usize>,
     total_entities: &mut usize,
+    budget: &mut GltfImportBudget,
     out_nodes: &mut Vec<SceneNodeDef>,
 ) -> Result<(), AssetError> {
     let mut stack: Vec<(usize, Option<usize>, usize)> = vec![(root_gltf_idx, None, 0)];
@@ -1115,12 +1206,26 @@ fn emit_node_subtree_iterative(
             )));
         }
 
+        let node_name = node
+            .name()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Node_{gltf_idx}"));
+        let entity_bytes = mesh_indices.len().saturating_mul(
+            std::mem::size_of::<usize>()
+                .saturating_mul(2)
+                .saturating_add(64)
+                .saturating_add(node_name.len()),
+        );
+        budget.account_bytes(
+            std::mem::size_of::<SceneNodeDef>()
+                .saturating_add(node_name.len())
+                .saturating_add(entity_bytes),
+            "scene node metadata",
+        )?;
+
         let out_idx = out_nodes.len();
         out_nodes.push(SceneNodeDef {
-            name: node
-                .name()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("Node_{gltf_idx}")),
+            name: node_name,
             parent: out_parent,
             translation,
             rotation,
@@ -1837,5 +1942,37 @@ mod tests {
             err_oob.to_string().contains("out of bounds for skin"),
             "unexpected OOB joint error: {err_oob}"
         );
+    }
+
+    #[test]
+    fn accounts_node_and_material_metadata_and_enforces_parse_time_budget() {
+        let long_name = "A".repeat(100);
+        let node_only_json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"name":"{long_name}"}}]}}"#
+        );
+        let node_only_glb = pack_glb(&node_only_json, &[]);
+
+        // 1-byte budget must reject a node-only glTF during parsing before allocation.
+        let err = load_gltf_from_slice_with_budget(&node_only_glb, 1).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds import budget"),
+            "unexpected node-only budget error: {err}"
+        );
+
+        // Full parse reports non-zero metadata footprint (>= size_of::<SceneNodeDef>() + 100).
+        let loaded = load_gltf_from_slice(&node_only_glb).expect("node-only glTF within default");
+        assert!(
+            loaded.estimated_decoded_bytes >= std::mem::size_of::<SceneNodeDef>() + 100,
+            "expected node metadata bytes >= {}, got {}",
+            std::mem::size_of::<SceneNodeDef>() + 100,
+            loaded.estimated_decoded_bytes
+        );
+
+        // Material-only glTF (0 nodes, 1 material) must also be accounted and reject under 1 byte.
+        let mat_only_json = r#"{"asset":{"version":"2.0"},"materials":[{"name":"LonelyMat"}]}"#;
+        let mat_only_glb = pack_glb(mat_only_json, &[]);
+        assert!(load_gltf_from_slice_with_budget(&mat_only_glb, 1).is_err());
+        let loaded_mat = load_gltf_from_slice(&mat_only_glb).unwrap();
+        assert!(loaded_mat.estimated_decoded_bytes >= std::mem::size_of::<PbrMaterial>() + 9);
     }
 }

@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*.*.*"
+      - "!v*.*.*-*"
 
 permissions: {}
 
@@ -50,8 +51,8 @@ jobs:
           echo "wasm-webgpu gzip bytes: ${GZIP_BYTES}"
           test "${GZIP_BYTES}" -lt 409600
 
-  publish-web:
-    name: Build & Publish @ogre-wm/sdk (npm)
+  package-web:
+    name: Build, Test & Pack @ogre-wm/sdk Tarball
     needs: [verify-rust]
     runs-on: ubuntu-latest
     permissions:
@@ -72,7 +73,6 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
       - run: ./scripts/build-wasm.sh
       - run: npm ci
       - run: npm run typecheck && npm run test:ts && npm run build:web
@@ -82,14 +82,9 @@ jobs:
         with:
           name: OgreWM-Web-SDK-Tarball
           path: packages/sdk/ogre-wm-sdk-*.tgz
-      - name: Publish to npm
-        if: env.NODE_AUTH_TOKEN != ''
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --workspace=@ogre-wm/sdk --access public
 
-  publish-crates:
-    name: Publish Rust Crates (crates.io)
+  verify-crates:
+    name: Verify Rust Crate Packaging (Dry-Run)
     needs: [verify-rust]
     runs-on: ubuntu-latest
     permissions:
@@ -103,19 +98,9 @@ jobs:
         run: |
           cargo publish --locked -p ogre-core --dry-run
           cargo publish --locked -p ogre-assets --dry-run
-      - name: Publish crates in dependency order
-        if: env.CARGO_REGISTRY_TOKEN != ''
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          cargo publish --locked -p ogre-core
-          sleep 25
-          cargo publish --locked -p ogre-assets
-          sleep 25
-          cargo publish --locked -p ogre-render
 
   package-ios:
-    name: Package iOS XCFramework Artifact
+    name: Verify macOS Metal GPU & Package iOS XCFramework
     runs-on: macos-15
     permissions:
       contents: read
@@ -141,12 +126,11 @@ jobs:
             OgreMobile.xcframework.zip.sha256
 
   package-android:
-    name: Package Android Multi-ABI .so, .aar & Maven Artifact
+    name: Build & Verify Android Multi-ABI .so & .aar
     needs: [verify-rust]
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
@@ -162,11 +146,6 @@ jobs:
         run: ./scripts/build-android.sh
       - name: Assemble AAR & verify Maven Local publication
         run: (cd apps/mobile-shell/android && ./gradlew :ogre-sdk:assembleRelease :ogre-sdk:publishReleasePublicationToMavenLocal --no-daemon)
-      - name: Publish Android :ogre-sdk to GitHub Packages Maven Registry
-        env:
-          GITHUB_ACTOR: ${{ github.actor }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: (cd apps/mobile-shell/android && ./gradlew :ogre-sdk:publishReleasePublicationToGitHubPackagesRepository --no-daemon)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: OgreMobile-Android-AAR
@@ -176,9 +155,75 @@ jobs:
           name: OgreMobile-Android-jniLibs
           path: apps/mobile-shell/android/jniLibs
 
+  publish-web-npm:
+    name: Publish Verified @ogre-wm/sdk Tarball to npm
+    needs: [verify-rust, package-web, verify-crates, package-ios, package-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: OgreWM-Web-SDK-Tarball
+          path: release-web
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Publish verified tarball to npm
+        if: env.NODE_AUTH_TOKEN != ''
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish release-web/*.tgz --access public
+
+  publish-crates-io:
+    name: Publish Verified Rust Crates to crates.io
+    needs: [verify-rust, package-web, verify-crates, package-ios, package-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+      - name: Publish crates in dependency order
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          cargo publish --locked -p ogre-core
+          sleep 25
+          cargo publish --locked -p ogre-assets
+          sleep 25
+          cargo publish --locked -p ogre-render
+
+  publish-android-maven:
+    name: Publish Verified Android :ogre-sdk to GitHub Packages Maven
+    needs: [verify-rust, package-web, verify-crates, package-ios, package-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: OgreMobile-Android-jniLibs
+          path: apps/mobile-shell/android/jniLibs
+      - name: Publish Android :ogre-sdk to GitHub Packages Maven Registry
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: (cd apps/mobile-shell/android && ./gradlew :ogre-sdk:publishReleasePublicationToGitHubPackagesRepository --no-daemon)
+
   create-github-release:
     name: Create GitHub Release with Cross-Platform Assets
-    needs: [verify-rust, publish-web, publish-crates, package-ios, package-android]
+    needs: [verify-rust, package-web, verify-crates, package-ios, package-android]
     runs-on: ubuntu-latest
     permissions:
       contents: write

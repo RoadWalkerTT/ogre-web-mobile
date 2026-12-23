@@ -96,6 +96,36 @@ impl SkinAnimationTable {
     pub const fn is_empty(&self) -> bool {
         self.slot_count == 0
     }
+
+    /// Returns an accurate estimate of heap + struct bytes retained by this sparse animation table.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>();
+        for clip in self.clips_by_slot.values() {
+            total = total
+                .saturating_add(std::mem::size_of::<AnimationClip>())
+                .saturating_add(clip.name.len());
+            for ch in &clip.channels {
+                total = total
+                    .saturating_add(std::mem::size_of::<AnimationChannel>())
+                    .saturating_add(
+                        ch.translations
+                            .len()
+                            .saturating_mul(std::mem::size_of::<Keyframe<Vec3>>()),
+                    )
+                    .saturating_add(
+                        ch.rotations
+                            .len()
+                            .saturating_mul(std::mem::size_of::<Keyframe<Quat>>()),
+                    )
+                    .saturating_add(
+                        ch.scales
+                            .len()
+                            .saturating_mul(std::mem::size_of::<Keyframe<Vec3>>()),
+                    );
+            }
+        }
+        total
+    }
 }
 
 /// Skeletal hierarchy supporting linear / slerp keyframe evaluation for GPU skinning.

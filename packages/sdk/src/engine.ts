@@ -14,6 +14,13 @@ import {
 } from "./wasm-bridge.js";
 
 /**
+ * Tracks `<canvas>` elements that were touched by a failed WebGPU attempt so a subsequent retry
+ * (even after transactional DOM restoration) never tries to bind a different context mode
+ * (`webgl2`) directly onto a WebGPU-tainted canvas without replacing it first.
+ */
+const webgpuTaintedCanvases = new WeakSet<HTMLCanvasElement>();
+
+/**
  * Classic OGRE Root entry point for Web applications with dual-bundle WebGPU/WebGL 2 loading.
  */
 export class OgreRoot {
@@ -96,6 +103,7 @@ export class OgreRoot {
             const msg = err instanceof Error ? err.message : String(err);
             if (msg.includes("[post_surface]")) {
               webgpuStage = "post_surface";
+              webgpuTaintedCanvases.add(activeCanvas);
             } else if (msg.includes("[pre_surface]")) {
               webgpuStage = "pre_surface";
             } else {
@@ -106,14 +114,21 @@ export class OgreRoot {
         }
 
         // step.backend === "webgl2"
-        if (webgpuStage === "post_surface") {
-          activeCanvas = replaceTaintedCanvas(activeCanvas, options.createFallbackCanvas);
-          const engine = await mod.WasmOgreEngine.create_with_canvas(
-            activeCanvas,
-            sceneName,
-            "webgl2"
-          );
-          return new OgreRoot({ ...options, canvas: activeCanvas, wasmEngine: engine });
+        const mustReplaceCanvas =
+          webgpuStage === "post_surface" || webgpuTaintedCanvases.has(activeCanvas);
+        if (mustReplaceCanvas) {
+          const swapped = replaceTaintedCanvas(activeCanvas, options.createFallbackCanvas);
+          try {
+            const engine = await mod.WasmOgreEngine.create_with_canvas(
+              swapped.canvas,
+              sceneName,
+              "webgl2"
+            );
+            return new OgreRoot({ ...options, canvas: swapped.canvas, wasmEngine: engine });
+          } catch (glErr) {
+            swapped.restore();
+            throw glErr;
+          }
         }
 
         // Reuse the untouched canvas first when WebGPU failed before acquiring a surface (or with an
@@ -129,13 +144,19 @@ export class OgreRoot {
           return new OgreRoot({ ...options, canvas: activeCanvas, wasmEngine: engine });
         } catch (reuseErr) {
           if (webgpuStage === "unknown") {
-            activeCanvas = replaceTaintedCanvas(activeCanvas, options.createFallbackCanvas);
-            const engine = await mod.WasmOgreEngine.create_with_canvas(
-              activeCanvas,
-              sceneName,
-              "webgl2"
-            );
-            return new OgreRoot({ ...options, canvas: activeCanvas, wasmEngine: engine });
+            webgpuTaintedCanvases.add(activeCanvas);
+            const swapped = replaceTaintedCanvas(activeCanvas, options.createFallbackCanvas);
+            try {
+              const engine = await mod.WasmOgreEngine.create_with_canvas(
+                swapped.canvas,
+                sceneName,
+                "webgl2"
+              );
+              return new OgreRoot({ ...options, canvas: swapped.canvas, wasmEngine: engine });
+            } catch (glErr) {
+              swapped.restore();
+              throw glErr;
+            }
           }
           throw reuseErr;
         }
@@ -259,12 +280,21 @@ export class OgreRoot {
   }
 }
 
+interface CanvasSwapTransaction {
+  readonly canvas: HTMLCanvasElement;
+  restore(): void;
+}
+
 function replaceTaintedCanvas(
   failedCanvas: HTMLCanvasElement,
   customFactory?: (failedCanvas: HTMLCanvasElement) => HTMLCanvasElement
-): HTMLCanvasElement {
+): CanvasSwapTransaction {
   if (customFactory) {
-    return customFactory(failedCanvas);
+    // Caller owns lifetime and rollback semantics of custom-factory canvases.
+    return {
+      canvas: customFactory(failedCanvas),
+      restore() {},
+    };
   }
   if (typeof document !== "undefined" && failedCanvas.parentNode) {
     const fresh = document.createElement("canvas");
@@ -274,7 +304,21 @@ function replaceTaintedCanvas(
     fresh.width = failedCanvas.width;
     fresh.height = failedCanvas.height;
     failedCanvas.parentNode.replaceChild(fresh, failedCanvas);
-    return fresh;
+    let restored = false;
+    return {
+      canvas: fresh,
+      restore() {
+        if (restored) return;
+        restored = true;
+        if (fresh.parentNode) {
+          try {
+            fresh.parentNode.replaceChild(failedCanvas, fresh);
+          } catch {
+            // Host may have already detached the parent container.
+          }
+        }
+      },
+    };
   }
   throw new Error(
     "WebGPU initialization failed after acquiring canvas context; supply createFallbackCanvas (or mount the canvas in DOM) to fall back to WebGL 2 on a fresh canvas."

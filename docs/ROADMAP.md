@@ -27,6 +27,7 @@
 | **v1.0.3** | 外部深度檢討全量硬化：HDR 零配置驗證與 64 MiB 預算、Binary Mesh 總額度與壓縮、glTF 父優先層級／多骨架隔離／獨立預設材質／拓撲轉換、並行貼圖批次隔離、Worker 降級與狀態機、390 px 響應式介面、JSON 射線拾取、Android / iOS 原生執行緒契約與鎖定可重現發佈 | 已完成（v1.0.3 正式發佈） |
 | **v1.0.4** | v1.0.3 複審硬化：glTF／場景圖／骨架全鏈路迭代化與配置前預算（含解碼前影像標頭驗證）、WebGPU 前置裝置請求與雙路徑新畫布自動降級、Worker 交易式初始化、`strictTextures` 明確語意、Android 世代防護、iOS 中止回報與多骨架穩定動畫槽位 | 已完成（v1.0.4 正式發佈） |
 | **v1.0.5** | v1.0.4 複審收斂：React / Vue 降級畫布重新綁定與卸載還原、稀疏 `SkinAnimationTable` 與 64 關節強制邊界、預表面脫離畫布復用、引擎 256 MiB 常駐預算、Fail-Closed 貼圖標頭與嚴格子樹回滾、Lavapipe 序列 GPU CI 與精確 SHA Release 門檻 | 已完成（v1.0.5 正式發佈） |
+| **v1.0.6** | v1.0.5 複審收斂：解析期聯合預算與中繼資料計費、WASM 墓碑槽位與 `import_id` 所有權真實回滾、雙重失敗交易式畫布還原與已污染畫布追蹤、原生 iOS / Android 鎖內預扣與 Web 未知影像格式 Fail-Closed、獨立 macOS CI 工作流與原子化 Release 發佈 | 已完成（v1.0.6 正式發佈） |
 | **v1.1.0（規劃中）** | 階段 B 渲染品質升級：HDRI Skybox 通道、多級 Kawase Bloom、可選 MSAA 4x、聚光燈陰影、glTF `KHR_texture_transform` / `TANGENT` 與可選 KTX2 BasisU 模組 | 規劃中 |
 | **v1.2.0（規劃中）** | 階段 C 效能剖析與生態擴充：GPU `TIMESTAMP_QUERY` 耗時分析、真實 glTF 黃金影像 CI 回歸、獨立 `ogre-physics-rapier` 物理外掛與多框架啟動樣板 | 規劃中 |
 
@@ -133,6 +134,11 @@
 1. 修復 React / Vue 轉接器於後期畫布降級後事件與尺寸脫鉤，新增 `onCanvasReplaced`、`session.canvas` 與預設 DOM 替換卸載還原；同步支援預表面未觸碰畫布（含脫離 DOM 畫布）直接復用啟動 WebGL 2。
 2. 將多骨架動畫表重構為稀疏 `SkinAnimationTable` 消除 256 × 256 平方級記憶體成長，強制 64 關節 GPU 調色盤與非零權重索引驗證，並於 WASM 與行動端導入 256 MiB 常駐資產預算、支援格式 Fail-Closed 標頭預檢與 `strictTextures` 子樹自動回滾。
 3. 強化 GPU CI 輸出實際 `wgpu::AdapterInfo`、以 `OGRE_REQUIRE_GPU_TESTS=1` 禁止靜默略過並序列執行 Lavapipe 測試，且於 `release.yml` 納入完整 Rust／Lavapipe／macOS Metal 精確 SHA 發佈門檻。
+
+### v1.0.6：所有權真實回滾、交易式畫布還原、原生鎖內預扣與原子化發佈（已完成）
+1. 新增 `load_gltf_from_slice_with_budget` 與中繼資料完整計費，並於 WASM 導入 `GltfImportRecord`、墓碑槽位與尾部回收，讓嚴格失敗回滾、0 根節點匯入與祖先刪除皆真實釋放未共用 CPU / GPU 資源、骨架與精確常駐位元組。
+2. 實作 `OgreRoot.create` 雙重失敗交易式畫布還原、`WeakSet` 已污染畫布追蹤，以及 React / Vue 轉接器 `onReady` / `onCanvasReplaced` 拋錯與中途 `dispose()` 清理及 ref 還原通知。
+3. 補齊 iOS / Android 鎖內解碼前原子預扣、Web 未知影像格式 Fail-Closed 預設策略；將 macOS CI 拆分至獨立 `macos-ios.yml` 消除與正式 Release 的 Mac Runner 爭用，並將 `release.yml` 升級為全平台驗證全數通過後才發佈之原子流程。
 
 ### v1.1.0：階段 B 渲染品質與資產標準升級（規劃中）
 1. 新增複用 Split-Sum IBL 環境貼圖之 HDRI Skybox 通道、多級 Kawase Bloom 與可選 MSAA 4x（WebGL 2 自動降級 1x + FXAA）。

@@ -1,0 +1,45 @@
+name: macOS Metal GPU & iOS XCFramework
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "apps/mobile-shell/ios/**"
+      - "Package.swift"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/build-ios.sh"
+      - "scripts/package-ios-xcframework.sh"
+      - ".github/workflows/macos-ios.yml"
+  push:
+    branches:
+      - "release/**"
+    tags:
+      - "v*.*.*-rc*"
+      - "v*.*.*-beta*"
+      - "v*.*.*-alpha*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios-xcframework:
+    name: iOS Metal XCFramework & macOS GPU Tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+      - name: Run macOS Metal GPU regression tests (required, serial + adapter log)
+        env:
+          RUST_BACKTRACE: "1"
+          OGRE_REQUIRE_GPU_TESTS: "1"
+        run: cargo test --locked -p ogre-render -- --test-threads=1 --nocapture
+      - run: ./scripts/build-ios.sh

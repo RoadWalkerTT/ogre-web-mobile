@@ -156,10 +156,13 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
      * Android `BitmapFactory`, uploading RGBA8 pixels with each texture's exact sRGB/linear format.
      *
      * Atomically drains and clears the native pending-image queue under `nativeLock` while capturing
-     * `engineGeneration`, validates decoded dimensions (max 4096 per edge, 4096x4096 pixels, and
-     * 128 MiB cumulative engine residency) before allocating full bitmaps, and aborts upload cleanly
-     * (`-1`) if the engine was released or recreated mid-decode. Set `strictTextures = true` to
-     * return `-2` if any embedded texture fails decoding or exceeds budgets.
+     * `engineGeneration`, validates decoded dimensions fail-closed (`inJustDecodeBounds`), and
+     * atomically reserves preflight bytes under `nativeLock` BEFORE calling `BitmapFactory.decodeByteArray`
+     * so concurrent decodes cannot oversubscribe the shared 128 MiB decoded texture budget.
+     *
+     * Note: native `strictTextures = true` is **non-transactional** — it returns `-2` if any embedded
+     * texture fails decoding or exceeds budgets after geometry has been committed (it does not roll
+     * back committed native scene nodes; `-1` indicates handle destruction/recreation mid-decode).
      */
     fun loadGltfWithTextures(bytes: ByteArray, strictTextures: Boolean = false): Int {
         val batch = ArrayList<PendingEmbeddedImage>()
@@ -195,70 +198,120 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         for (item in batch) {
             val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(item.encoded, 0, item.encoded.size, boundsOpts)
-            val w = boundsOpts.outWidth.toLong()
-            val h = boundsOpts.outHeight.toLong()
-            val pixels = w * h
-            val decodedBytes = pixels * 4L
-            val currentResident = synchronized(nativeLock) {
-                if (enginePtr == 0L || engineGeneration != capturedGen) -1L else residentDecodedTextureBytes
-            }
-            if (currentResident < 0L) {
-                return -1
-            }
-            if (w <= 0L || h <= 0L ||
-                w > MAX_DECODED_TEXTURE_DIMENSION || h > MAX_DECODED_TEXTURE_DIMENSION ||
-                pixels > MAX_DECODED_TEXTURE_PIXELS ||
-                currentResident + decodedBytes > MAX_DECODED_TEXTURE_BYTES
+            val preW = boundsOpts.outWidth.toLong()
+            val preH = boundsOpts.outHeight.toLong()
+            if (preW <= 0L || preH <= 0L ||
+                preW > MAX_DECODED_TEXTURE_DIMENSION || preH > MAX_DECODED_TEXTURE_DIMENSION
             ) {
                 hadDecodeFailure = true
                 continue
             }
-
-            val opts = BitmapFactory.Options().apply {
-                inPremultiplied = false
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val decoded =
-                BitmapFactory.decodeByteArray(item.encoded, 0, item.encoded.size, opts)
-            if (decoded == null) {
+            val prePixels = preW * preH
+            val preBytes = prePixels * 4L
+            if (prePixels > MAX_DECODED_TEXTURE_PIXELS || preBytes <= 0L) {
                 hadDecodeFailure = true
                 continue
             }
-            val rgbaBitmap = if (decoded.config == Bitmap.Config.ARGB_8888) {
-                decoded
-            } else {
-                decoded.copy(Bitmap.Config.ARGB_8888, false).also { decoded.recycle() }
+
+            // Atomically reserve preflight bytes under `nativeLock` BEFORE calling BitmapFactory decode
+            // so concurrent invocations cannot oversubscribe peak decoder memory.
+            val reserveStatus = synchronized(nativeLock) {
+                if (enginePtr == 0L || engineGeneration != capturedGen) {
+                    -1
+                } else if (residentDecodedTextureBytes + preBytes > MAX_DECODED_TEXTURE_BYTES) {
+                    -2
+                } else {
+                    residentDecodedTextureBytes += preBytes
+                    0
+                }
             }
+            if (reserveStatus == -1) {
+                return -1
+            }
+            if (reserveStatus != 0) {
+                hadDecodeFailure = true
+                continue
+            }
+
+            var reservedBytes = preBytes
             try {
-                val buf = ByteBuffer.allocate(rgbaBitmap.byteCount)
-                rgbaBitmap.copyPixelsToBuffer(buf)
-                val uploadStatus = synchronized(nativeLock) {
-                    val ptr = enginePtr
-                    if (ptr == 0L || engineGeneration != capturedGen) {
-                        -1
-                    } else {
-                        val rc = nativeReplaceTextureRgba(
-                            ptr,
-                            item.texId,
-                            rgbaBitmap.width,
-                            rgbaBitmap.height,
-                            buf.array(),
-                            if (item.srgb) 1 else 0
-                        )
-                        if (rc == 0) {
-                            residentDecodedTextureBytes += decodedBytes
-                        }
-                        rc
-                    }
+                val opts = BitmapFactory.Options().apply {
+                    inPremultiplied = false
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
                 }
-                if (uploadStatus == -1) {
-                    return -1
-                }
-                if (uploadStatus != 0) {
+                val decoded =
+                    BitmapFactory.decodeByteArray(item.encoded, 0, item.encoded.size, opts)
+                if (decoded == null) {
                     hadDecodeFailure = true
+                    continue
+                }
+                val rgbaBitmap = if (decoded.config == Bitmap.Config.ARGB_8888) {
+                    decoded
+                } else {
+                    decoded.copy(Bitmap.Config.ARGB_8888, false).also { decoded.recycle() }
+                }
+                try {
+                    val actualW = rgbaBitmap.width.toLong()
+                    val actualH = rgbaBitmap.height.toLong()
+                    val actualPixels = actualW * actualH
+                    val actualBytes = actualPixels * 4L
+                    if (actualW <= 0L || actualH <= 0L ||
+                        actualW > MAX_DECODED_TEXTURE_DIMENSION ||
+                        actualH > MAX_DECODED_TEXTURE_DIMENSION ||
+                        actualPixels > MAX_DECODED_TEXTURE_PIXELS ||
+                        rgbaBitmap.byteCount < actualBytes
+                    ) {
+                        hadDecodeFailure = true
+                        continue
+                    }
+
+                    val buf = ByteBuffer.allocate(rgbaBitmap.byteCount)
+                    rgbaBitmap.copyPixelsToBuffer(buf)
+                    val uploadStatus = synchronized(nativeLock) {
+                        val ptr = enginePtr
+                        if (ptr == 0L || engineGeneration != capturedGen) {
+                            -1
+                        } else {
+                            val delta = actualBytes - reservedBytes
+                            if (delta > 0L && residentDecodedTextureBytes + delta > MAX_DECODED_TEXTURE_BYTES) {
+                                -2
+                            } else {
+                                val rc = nativeReplaceTextureRgba(
+                                    ptr,
+                                    item.texId,
+                                    rgbaBitmap.width,
+                                    rgbaBitmap.height,
+                                    buf.array(),
+                                    if (item.srgb) 1 else 0
+                                )
+                                if (rc == 0) {
+                                    residentDecodedTextureBytes =
+                                        (residentDecodedTextureBytes + delta).coerceAtLeast(0L)
+                                    reservedBytes = 0L
+                                }
+                                rc
+                            }
+                        }
+                    }
+                    if (uploadStatus == -1) {
+                        return -1
+                    }
+                    if (uploadStatus != 0) {
+                        hadDecodeFailure = true
+                    }
+                } finally {
+                    rgbaBitmap.recycle()
                 }
             } finally {
-                rgbaBitmap.recycle()
+                if (reservedBytes > 0L) {
+                    synchronized(nativeLock) {
+                        if (engineGeneration == capturedGen) {
+                            residentDecodedTextureBytes =
+                                (residentDecodedTextureBytes - reservedBytes).coerceAtLeast(0L)
+                        }
+                    }
+                    reservedBytes = 0L
+                }
             }
         }
         if (strictTextures && hadDecodeFailure) {
