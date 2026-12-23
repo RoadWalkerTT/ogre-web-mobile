@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.0.6 (2026-12-24)
+
+### glTF 所有權真實回滾、雙重失敗交易式畫布還原、原生鎖內預扣與獨立 Mac CI / 原子發佈
+* **解析期聯合預算與真實資源所有權回滾（P1）**：
+  * [gltf_loader.rs](crates/ogre-assets/src/gltf_loader.rs) 新增 `load_gltf_from_slice_with_budget`，於解析期直接依引擎剩餘常駐預算控管，將材質、網格中繼資料、節點與名稱、實體紀錄、骨架關節名稱及內嵌影像中繼資料納入計費；同步於 WASM 與行動端強制引擎級存活節點（`65,536`）與骨架（`256`）上限。
+  * [lib.rs](crates/ogre-wasm/src/lib.rs)、[scene_manager.rs](crates/ogre-core/src/scene_manager.rs) 與 [scene-manager.ts](packages/sdk/src/scene-manager.ts) 建立穩定 `import_id` 對應之 `GltfImportRecord`、墓碑槽位回收與尾部空槽釋放；新增 `take_last_gltf_import_id`、`rollback_gltf_import`、`resident_decoded_texture_bytes`、`active_mesh_count`、`active_material_count` 與 `active_texture_count`，於失敗回滾、0 根節點匯入、嵌套／重掛父節點與祖先移除時真實釋放無外部參照之 CPU / GPU 資源與骨架，且僅依實際釋放量扣減常駐資產與解碼紋理預算（保留相鄰存活匯入之穩定 ID）。
+* **雙重失敗交易式畫布還原與框架轉接器清理（P2）**：
+  * [engine.ts](packages/sdk/src/engine.ts) 將預設 DOM 替換改為交易式，若 WebGPU 失敗後替換畫布且 WebGL 2 亦失敗，立即還原原始 `<canvas>` 並以 `WeakSet` 追蹤已污染畫布避免後續重試直接切換上下文模式。
+  * [react.ts](packages/sdk/src/adapters/react.ts) 防護 `onCanvasReplaced` / `onReady` 拋錯與初始化中途 `dispose()`，統一釋放資源、還原預設替換畫布並通知 ref 擁有者同步；文件明確界定自訂 `createFallbackCanvas` 歸屬呼叫端管理。
+* **原生鎖內解碼預扣、Web 未知格式 Fail-Closed 與獨立 Mac CI / 原子發佈**：
+  * [OgreMetalView.swift](apps/mobile-shell/ios/OgreMetalView.swift) 與 [OgreSurfaceView.kt](apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt) 改為在鎖內解碼前先原子預扣 `residentDecodedTextureBytes`，並於失敗／世代過期時歸還；明確標註原生端 `strictTextures` 屬非交易性回報。
+  * [scene-manager.ts](packages/sdk/src/scene-manager.ts) 預設於解碼前 Fail-Closed 拒絕非 PNG / JPEG / WebP / GIF 之未知格式（需顯式 `allowUnknownImageFormats: true` 才放行）。
+  * [ci.yml](.github/workflows/ci.yml) 移除 Mac 工作保持純 Linux 執行；新增獨立 [macos-ios.yml](.github/workflows/macos-ios.yml)（僅於 native / Rust / iOS PR 路徑、`release/**`、RC 標籤或手動觸發執行，並具同分支並行取消機制）；[release.yml](.github/workflows/release.yml) 拆分為「5 平台全數驗證與打包」完全通過後才執行任何對外發佈之原子化流程。
+
 ## v1.0.5 (2026-12-23)
 
 ### React / Vue 降級畫布生命週期、稀疏多骨架動畫表、64 關節強制檢核與 Release 嚴格門檻
