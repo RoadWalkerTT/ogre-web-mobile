@@ -134,6 +134,45 @@ impl TransformStorage {
         Ok(())
     }
 
+    /// Destroys `handle` and every descendant node iteratively without reparenting to root.
+    /// Returns all destroyed [`NodeHandle`]s so callers can detach/remove associated entities.
+    pub fn destroy_subtree(&mut self, handle: NodeHandle) -> Result<Vec<NodeHandle>, CoreError> {
+        let root_idx = self.validate(handle)?;
+        if root_idx == 0 {
+            return Err(CoreError::RootNodeImmutable);
+        }
+
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); self.alive.len()];
+        for (idx, parent) in self.parents.iter().enumerate() {
+            if self.alive[idx] {
+                if let Some(p) = *parent {
+                    let p_usize = p as usize;
+                    if p_usize < children.len() {
+                        children[p_usize].push(idx);
+                    }
+                }
+            }
+        }
+
+        let mut stack = vec![root_idx];
+        let mut destroyed = Vec::new();
+        while let Some(curr) = stack.pop() {
+            if !self.alive[curr] {
+                continue;
+            }
+            let h = NodeHandle::new(curr as u32, self.generations[curr]);
+            destroyed.push(h);
+            for &child in &children[curr] {
+                stack.push(child);
+            }
+            self.alive[curr] = false;
+            self.parents[curr] = None;
+            self.generations[curr] = self.generations[curr].wrapping_add(1);
+            self.free_list.push(curr as u32);
+        }
+        Ok(destroyed)
+    }
+
     pub fn set_parent(
         &mut self,
         child: NodeHandle,
@@ -438,5 +477,23 @@ mod tests {
         let summary = storage.format_tree_summary(16);
         assert!(summary.contains("RootSceneNode"));
         assert!(summary.contains("more nodes"));
+    }
+
+    #[test]
+    fn destroy_subtree_removes_descendants_iteratively_without_touching_siblings() {
+        let mut storage = TransformStorage::new();
+        let root = storage.root_handle();
+        let branch_a = storage.create_child(root, "BranchA").unwrap();
+        let child_a1 = storage.create_child(branch_a, "ChildA1").unwrap();
+        let grand_a2 = storage.create_child(child_a1, "GrandA2").unwrap();
+        let sibling_b = storage.create_child(root, "SiblingB").unwrap();
+
+        let removed = storage.destroy_subtree(branch_a).unwrap();
+        assert_eq!(removed.len(), 3);
+        assert!(!storage.is_valid(branch_a));
+        assert!(!storage.is_valid(child_a1));
+        assert!(!storage.is_valid(grand_a2));
+        assert!(storage.is_valid(sibling_b));
+        assert_eq!(storage.active_node_count(), 2); // Root + SiblingB
     }
 }

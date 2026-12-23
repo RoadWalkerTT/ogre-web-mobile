@@ -3,6 +3,7 @@ use crate::material::{AlphaMode, PbrMaterial};
 use crate::mesh::{MeshData, Vertex};
 use crate::skeleton::{
     AnimationChannel, AnimationClip, InterpolationMode, Joint, Keyframe, Skeleton,
+    SkinAnimationTable, MAX_GPU_SKIN_JOINTS,
 };
 use glam::{Mat4, Quat, Vec3};
 use std::collections::{HashMap, HashSet};
@@ -16,6 +17,10 @@ pub const MAX_GLTF_HIERARCHY_DEPTH: usize = 16_384;
 pub const MAX_GLTF_ENTITIES: usize = 65_536;
 pub const MAX_GLTF_MORPH_TARGETS_PER_PRIMITIVE: usize = 64;
 pub const MAX_GLTF_KEYFRAMES: usize = 1_000_000;
+pub const MAX_GLTF_SKINS: usize = 256;
+pub const MAX_GLTF_JOINTS_PER_SKIN: usize = MAX_GPU_SKIN_JOINTS;
+pub const MAX_GLTF_ANIMATIONS: usize = 1_024;
+pub const MAX_GLTF_ANIMATION_CHANNELS: usize = 65_536;
 
 #[derive(Default)]
 struct GltfImportBudget {
@@ -23,6 +28,7 @@ struct GltfImportBudget {
     total_indices: usize,
     total_decoded_bytes: usize,
     total_keyframes: usize,
+    total_animation_channels: usize,
     total_image_bytes: usize,
 }
 
@@ -94,6 +100,23 @@ impl GltfImportBudget {
         Ok(())
     }
 
+    fn account_animation_channel(&mut self) -> Result<(), AssetError> {
+        let next = self
+            .total_animation_channels
+            .checked_add(1)
+            .ok_or_else(|| {
+                AssetError::GltfDecode("glTF animation channel count overflow".into())
+            })?;
+        if next > MAX_GLTF_ANIMATION_CHANNELS {
+            return Err(AssetError::GltfDecode(format!(
+                "glTF animation channel count ({next}) exceeds import budget ({MAX_GLTF_ANIMATION_CHANNELS})"
+            )));
+        }
+        self.account_bytes(std::mem::size_of::<AnimationChannel>(), "animation channel")?;
+        self.total_animation_channels = next;
+        Ok(())
+    }
+
     fn account_image_bytes(&mut self, bytes: usize) -> Result<(), AssetError> {
         let next = self
             .total_image_bytes
@@ -139,12 +162,14 @@ pub struct LoadedSceneAsset {
     /// Scene nodes ordered strictly parent-first for the selected scene (`parent < index`).
     pub nodes: Vec<SceneNodeDef>,
     pub skeletons: Vec<Skeleton>,
-    /// Per-skeleton animation clips aligned 1-to-1 with `skeletons` so multi-skin assets
-    /// never collide on local joint indices or animate unrelated skeletons.
-    pub skin_animations: Vec<Vec<AnimationClip>>,
-    /// Flattened animation clips retained for convenience/backwards compatibility.
+    /// Sparse per-skeleton animation clip tables aligned 1-to-1 with `skeletons` while preserving
+    /// stable global clip slot indices (`0..animations.len()`) in `O(skins + targeted_channels)` space.
+    pub skin_animations: Vec<SkinAnimationTable>,
+    /// Lightweight per-clip metadata headers (`name`, `duration_sec`; channels live sparsely in `skin_animations`).
     pub animations: Vec<AnimationClip>,
     pub images: Vec<EmbeddedImage>,
+    /// Accounted decoded byte footprint (geometry + skins + animations + embedded images) for residency tracking.
+    pub estimated_decoded_bytes: usize,
 }
 
 /// Decodes a binary `.glb` or embedded `.gltf` byte slice into meshes, PBR materials,
@@ -265,6 +290,7 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
 
     let mut default_material_idx: Option<usize> = None;
     let mut meshes = Vec::new();
+    let mut mesh_max_weighted_joint: Vec<Option<u16>> = Vec::new();
     let mut mesh_primitive_ranges: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
 
     for mesh in gltf.meshes() {
@@ -354,13 +380,20 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                     v.uv = uv;
                 }
             }
+            let mut has_skin_weights = false;
             if let Some(joints) = reader.read_joints(0) {
                 for (v, j) in vertices.iter_mut().zip(joints.into_u16()) {
                     v.joints = j;
                 }
             }
             if let Some(weights) = reader.read_weights(0) {
+                has_skin_weights = true;
                 for (v, mut arr) in vertices.iter_mut().zip(weights.into_f32()) {
+                    if arr.iter().any(|w| !w.is_finite() || *w < 0.0) {
+                        return Err(AssetError::GltfDecode(format!(
+                            "glTF mesh '{mesh_name}' primitive {prim_idx} contains non-finite or negative skin weights"
+                        )));
+                    }
                     let sum = arr[0] + arr[1] + arr[2] + arr[3];
                     if sum > 1e-6 {
                         arr[0] /= sum;
@@ -369,6 +402,22 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                         arr[3] /= sum;
                     }
                     v.weights = arr;
+                }
+            }
+            let mut max_weighted_joint: Option<u16> = None;
+            if has_skin_weights {
+                for v in &vertices {
+                    for (j, w) in v.joints.into_iter().zip(v.weights) {
+                        if w > 0.0 {
+                            if (j as usize) >= MAX_GLTF_JOINTS_PER_SKIN {
+                                return Err(AssetError::GltfDecode(format!(
+                                    "glTF mesh '{mesh_name}' primitive {prim_idx} references weighted joint index {j} exceeding GPU skin palette limit ({MAX_GLTF_JOINTS_PER_SKIN})"
+                                )));
+                            }
+                            max_weighted_joint =
+                                Some(max_weighted_joint.map_or(j, |cur| cur.max(j)));
+                        }
+                    }
                 }
             }
 
@@ -464,6 +513,7 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                 indices,
                 morph_targets,
             });
+            mesh_max_weighted_joint.push(max_weighted_joint);
             prim_entries.push((flat_mesh_idx, mat_idx));
         }
         mesh_primitive_ranges.insert(mesh.index(), prim_entries);
@@ -550,12 +600,30 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
         )?;
     }
 
-    // Extract skins -> Skeletons with preflight joint/IBM budgets and isolated per-skin maps.
+    // Extract skins -> Skeletons with preflight skin/joint/IBM budgets and GPU 64-joint validation.
+    let skin_count = gltf.skins().len();
+    if skin_count > MAX_GLTF_SKINS {
+        return Err(AssetError::GltfDecode(format!(
+            "glTF skin count ({skin_count}) exceeds import budget ({MAX_GLTF_SKINS})"
+        )));
+    }
     let mut skeletons = Vec::new();
+    skeletons.try_reserve_exact(skin_count).map_err(|_| {
+        AssetError::GltfDecode("failed to allocate glTF skeletons table".to_string())
+    })?;
     let mut skin_joint_maps: Vec<HashMap<usize, usize>> = Vec::new();
+    skin_joint_maps.try_reserve_exact(skin_count).map_err(|_| {
+        AssetError::GltfDecode("failed to allocate glTF skin joint maps".to_string())
+    })?;
     let mut total_skin_joints = 0usize;
     for skin in gltf.skins() {
         let joint_count = skin.joints().len();
+        if joint_count > MAX_GLTF_JOINTS_PER_SKIN {
+            return Err(AssetError::GltfDecode(format!(
+                "glTF skin '{}' has {joint_count} joints, exceeding GPU skin palette limit ({MAX_GLTF_JOINTS_PER_SKIN})",
+                skin.name().unwrap_or("Skin")
+            )));
+        }
         total_skin_joints = total_skin_joints
             .checked_add(joint_count)
             .ok_or_else(|| AssetError::GltfDecode("glTF skin joint count overflow".into()))?;
@@ -568,15 +636,16 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             .inverse_bind_matrices()
             .map(|acc| acc.count())
             .unwrap_or(0);
-        if ibm_count > MAX_GLTF_NODES {
+        if ibm_count > MAX_GLTF_JOINTS_PER_SKIN {
             return Err(AssetError::GltfDecode(format!(
-                "glTF inverse bind matrix count ({ibm_count}) exceeds budget ({MAX_GLTF_NODES})"
+                "glTF inverse bind matrix count ({ibm_count}) exceeds GPU skin palette limit ({MAX_GLTF_JOINTS_PER_SKIN})"
             )));
         }
         budget.account_bytes(
             ibm_count
                 .saturating_mul(std::mem::size_of::<Mat4>())
-                .saturating_add(joint_count.saturating_mul(std::mem::size_of::<Joint>())),
+                .saturating_add(joint_count.saturating_mul(std::mem::size_of::<Joint>()))
+                .saturating_add(std::mem::size_of::<Skeleton>()),
             "skin",
         )?;
 
@@ -625,16 +694,67 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
         skin_joint_maps.push(local_map);
     }
 
-    // Extract animation clips isolated per skin while preserving stable 1-to-1 clip slot alignment
-    // with `gltf.animations()` (skins unaffected by clip `k` receive an empty no-op clip at slot `k`
-    // so global `play_animation(k)` never cross-triggers disjoint clips on unrelated skins).
-    let mut skin_animations: Vec<Vec<AnimationClip>> = vec![Vec::new(); skeletons.len()];
-    let mut animations = Vec::new();
-    for anim in gltf.animations() {
+    // Validate every skinned node's mesh weighted joint indices against the target skin's joint count
+    // so out-of-range joint weights fail explicitly instead of silently clamping in WGSL.
+    for node_def in &nodes {
+        if let Some(s_idx) = node_def.skin_index {
+            let Some(skel) = skeletons.get(s_idx) else {
+                return Err(AssetError::GltfDecode(format!(
+                    "glTF node '{}' references invalid skin index {s_idx}",
+                    node_def.name
+                )));
+            };
+            for &m_idx in &node_def.mesh_indices {
+                if let Some(max_j) = mesh_max_weighted_joint.get(m_idx).copied().flatten() {
+                    if (max_j as usize) >= skel.joints.len() {
+                        return Err(AssetError::GltfDecode(format!(
+                            "glTF node '{}' weighted joint index {max_j} is out of bounds for skin {s_idx} ({} joints)",
+                            node_def.name,
+                            skel.joints.len()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    // Extract animation clips sparsely per skin while preserving stable 1-to-1 clip slot indices
+    // (`0..anim_count`) in `O(skins + targeted_channels)` memory (never `O(skins * animations)`).
+    let anim_count = gltf.animations().len();
+    if anim_count > MAX_GLTF_ANIMATIONS {
+        return Err(AssetError::GltfDecode(format!(
+            "glTF animation count ({anim_count}) exceeds import budget ({MAX_GLTF_ANIMATIONS})"
+        )));
+    }
+    budget.account_bytes(
+        skeletons
+            .len()
+            .saturating_mul(std::mem::size_of::<SkinAnimationTable>())
+            .saturating_add(anim_count.saturating_mul(std::mem::size_of::<AnimationClip>())),
+        "animation table",
+    )?;
+
+    let mut skin_animations: Vec<SkinAnimationTable> = Vec::new();
+    skin_animations
+        .try_reserve_exact(skeletons.len())
+        .map_err(|_| {
+            AssetError::GltfDecode("failed to allocate glTF skin animation tables".to_string())
+        })?;
+    for _ in 0..skeletons.len() {
+        skin_animations.push(SkinAnimationTable::new(anim_count));
+    }
+
+    let mut animations: Vec<AnimationClip> = Vec::new();
+    animations.try_reserve_exact(anim_count).map_err(|_| {
+        AssetError::GltfDecode("failed to allocate glTF animation headers".to_string())
+    })?;
+
+    for (clip_slot, anim) in gltf.animations().enumerate() {
         let anim_name = anim.name().unwrap_or("Animation").to_string();
-        let mut per_skin_channels: Vec<HashMap<usize, AnimationChannel>> =
-            vec![HashMap::new(); skeletons.len()];
-        let mut per_skin_duration: Vec<f32> = vec![0.0; skeletons.len()];
+        budget.account_bytes(anim_name.len(), "animation metadata")?;
+        let mut per_skin_channels: HashMap<usize, HashMap<usize, AnimationChannel>> =
+            HashMap::new();
+        let mut per_skin_duration: HashMap<usize, f32> = HashMap::new();
         let mut clip_max_duration: f32 = 0.0;
 
         for channel in anim.channels() {
@@ -700,14 +820,18 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                 gltf::animation::util::ReadOutputs::Translations(iter) => {
                     let vals: Vec<[f32; 3]> = iter.take(times.len()).collect();
                     for &(skin_idx, joint_idx) in &matching_skins {
-                        per_skin_duration[skin_idx] = per_skin_duration[skin_idx].max(last_t);
-                        let entry =
-                            per_skin_channels[skin_idx]
-                                .entry(joint_idx)
-                                .or_insert_with(|| AnimationChannel {
-                                    joint_index: joint_idx,
-                                    ..AnimationChannel::default()
-                                });
+                        let dur = per_skin_duration.entry(skin_idx).or_insert(0.0);
+                        *dur = dur.max(last_t);
+                        let skin_map = per_skin_channels.entry(skin_idx).or_default();
+                        if !skin_map.contains_key(&joint_idx) {
+                            budget.account_animation_channel()?;
+                        }
+                        let entry = skin_map
+                            .entry(joint_idx)
+                            .or_insert_with(|| AnimationChannel {
+                                joint_index: joint_idx,
+                                ..AnimationChannel::default()
+                            });
                         entry.translation_interpolation = interp;
                         for (&time_sec, &v) in times.iter().zip(vals.iter()) {
                             entry.translations.push(Keyframe {
@@ -720,14 +844,18 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                 gltf::animation::util::ReadOutputs::Rotations(rot) => {
                     let vals: Vec<[f32; 4]> = rot.into_f32().take(times.len()).collect();
                     for &(skin_idx, joint_idx) in &matching_skins {
-                        per_skin_duration[skin_idx] = per_skin_duration[skin_idx].max(last_t);
-                        let entry =
-                            per_skin_channels[skin_idx]
-                                .entry(joint_idx)
-                                .or_insert_with(|| AnimationChannel {
-                                    joint_index: joint_idx,
-                                    ..AnimationChannel::default()
-                                });
+                        let dur = per_skin_duration.entry(skin_idx).or_insert(0.0);
+                        *dur = dur.max(last_t);
+                        let skin_map = per_skin_channels.entry(skin_idx).or_default();
+                        if !skin_map.contains_key(&joint_idx) {
+                            budget.account_animation_channel()?;
+                        }
+                        let entry = skin_map
+                            .entry(joint_idx)
+                            .or_insert_with(|| AnimationChannel {
+                                joint_index: joint_idx,
+                                ..AnimationChannel::default()
+                            });
                         entry.rotation_interpolation = interp;
                         for (&time_sec, &q) in times.iter().zip(vals.iter()) {
                             entry.rotations.push(Keyframe {
@@ -740,14 +868,18 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
                 gltf::animation::util::ReadOutputs::Scales(iter) => {
                     let vals: Vec<[f32; 3]> = iter.take(times.len()).collect();
                     for &(skin_idx, joint_idx) in &matching_skins {
-                        per_skin_duration[skin_idx] = per_skin_duration[skin_idx].max(last_t);
-                        let entry =
-                            per_skin_channels[skin_idx]
-                                .entry(joint_idx)
-                                .or_insert_with(|| AnimationChannel {
-                                    joint_index: joint_idx,
-                                    ..AnimationChannel::default()
-                                });
+                        let dur = per_skin_duration.entry(skin_idx).or_insert(0.0);
+                        *dur = dur.max(last_t);
+                        let skin_map = per_skin_channels.entry(skin_idx).or_default();
+                        if !skin_map.contains_key(&joint_idx) {
+                            budget.account_animation_channel()?;
+                        }
+                        let entry = skin_map
+                            .entry(joint_idx)
+                            .or_insert_with(|| AnimationChannel {
+                                joint_index: joint_idx,
+                                ..AnimationChannel::default()
+                            });
                         entry.scale_interpolation = interp;
                         for (&time_sec, &s) in times.iter().zip(vals.iter()) {
                             entry.scales.push(Keyframe {
@@ -765,29 +897,30 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
             }
         }
 
-        let mut merged_clip_channels = Vec::new();
-        for (skin_idx, ch_map) in per_skin_channels.into_iter().enumerate() {
+        for (skin_idx, ch_map) in per_skin_channels {
             let mut channels: Vec<AnimationChannel> = ch_map.into_values().collect();
             channels.sort_by_key(|c| c.joint_index);
-            if !channels.is_empty() {
-                merged_clip_channels.extend(channels.iter().cloned());
+            if channels.is_empty() {
+                continue;
             }
-            // Keep exact 1-to-1 animation slot indexing across all skins.
-            let duration_sec = if channels.is_empty() {
-                clip_max_duration
-            } else {
-                per_skin_duration[skin_idx]
-            };
-            skin_animations[skin_idx].push(AnimationClip {
-                name: anim_name.clone(),
-                duration_sec,
-                channels,
-            });
+            budget.account_bytes(
+                std::mem::size_of::<AnimationClip>().saturating_add(anim_name.len()),
+                "skin animation clip",
+            )?;
+            let duration_sec = per_skin_duration.get(&skin_idx).copied().unwrap_or(0.0);
+            skin_animations[skin_idx].insert(
+                clip_slot,
+                AnimationClip {
+                    name: anim_name.clone(),
+                    duration_sec,
+                    channels,
+                },
+            );
         }
         animations.push(AnimationClip {
             name: anim_name,
             duration_sec: clip_max_duration,
-            channels: merged_clip_channels,
+            channels: Vec::new(),
         });
     }
 
@@ -843,6 +976,9 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
         });
     }
 
+    let estimated_decoded_bytes = budget
+        .total_decoded_bytes
+        .saturating_add(budget.total_image_bytes);
     Ok(LoadedSceneAsset {
         meshes,
         materials,
@@ -851,6 +987,7 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
         skin_animations,
         animations,
         images,
+        estimated_decoded_bytes,
     })
 }
 
@@ -1459,28 +1596,33 @@ mod tests {
         let loaded = load_gltf_from_slice(&pack_glb(&json, &bin)).expect("multi-skin glTF");
         assert_eq!(loaded.skeletons.len(), 2);
         assert_eq!(loaded.skin_animations.len(), 2);
-        // Stable 1-to-1 clip slot alignment: both skins have 2 slots matching glTF animations[0..2];
-        // unaffected skins hold an empty no-op clip at the other skin's slot index.
-        assert_eq!(loaded.skin_animations[0].len(), 2);
-        assert_eq!(loaded.skin_animations[0][0].name, "AnimA_Step");
-        assert_eq!(loaded.skin_animations[0][0].channels.len(), 1);
-        assert!(loaded.skin_animations[0][1].channels.is_empty());
+        // Sparse 1-to-1 clip slot alignment: both skins expose 2 global slots while storing only
+        // the single targeted clip per skin (`active_clip_count == 1`).
+        assert_eq!(loaded.skin_animations[0].slot_count(), 2);
+        assert_eq!(loaded.skin_animations[0].active_clip_count(), 1);
+        assert_eq!(loaded.skin_animations[0].get(0).unwrap().name, "AnimA_Step");
+        assert_eq!(loaded.skin_animations[0].get(0).unwrap().channels.len(), 1);
+        assert!(loaded.skin_animations[0].get(1).is_none());
 
-        assert_eq!(loaded.skin_animations[1].len(), 2);
-        assert!(loaded.skin_animations[1][0].channels.is_empty());
-        assert_eq!(loaded.skin_animations[1][1].name, "AnimB_Linear");
-        assert_eq!(loaded.skin_animations[1][1].channels.len(), 1);
+        assert_eq!(loaded.skin_animations[1].slot_count(), 2);
+        assert_eq!(loaded.skin_animations[1].active_clip_count(), 1);
+        assert!(loaded.skin_animations[1].get(0).is_none());
+        assert_eq!(
+            loaded.skin_animations[1].get(1).unwrap().name,
+            "AnimB_Linear"
+        );
+        assert_eq!(loaded.skin_animations[1].get(1).unwrap().channels.len(), 1);
 
-        // Clip 0 at t=0.5: Skin A (STEP) stays at [0,0,0]; Skin B has no channels -> identity rest pose.
-        // Clip 1 at t=0.5: Skin A has no channels -> rest pose; Skin B (LINEAR) reaches [0,10,0].
+        // Clip 0 at t=0.5: Skin A (STEP) stays at [0,0,0]; Skin B has no entry -> rest pose.
+        // Clip 1 at t=0.5: Skin A has no entry -> rest pose; Skin B (LINEAR) reaches [0,10,0].
         let mats_a_c0 =
-            loaded.skeletons[0].evaluate_skin_matrices(Some(&loaded.skin_animations[0][0]), 0.5);
+            loaded.skeletons[0].evaluate_skin_matrices(loaded.skin_animations[0].get(0), 0.5);
         let mats_b_c0 =
-            loaded.skeletons[1].evaluate_skin_matrices(Some(&loaded.skin_animations[1][0]), 0.5);
+            loaded.skeletons[1].evaluate_skin_matrices(loaded.skin_animations[1].get(0), 0.5);
         let mats_a_c1 =
-            loaded.skeletons[0].evaluate_skin_matrices(Some(&loaded.skin_animations[0][1]), 0.5);
+            loaded.skeletons[0].evaluate_skin_matrices(loaded.skin_animations[0].get(1), 0.5);
         let mats_b_c1 =
-            loaded.skeletons[1].evaluate_skin_matrices(Some(&loaded.skin_animations[1][1]), 0.5);
+            loaded.skeletons[1].evaluate_skin_matrices(loaded.skin_animations[1].get(1), 0.5);
         assert!((mats_a_c0[0].w_axis.x - 0.0).abs() < 1e-4);
         assert!((mats_b_c0[0].w_axis.y - 0.0).abs() < 1e-4);
         assert!((mats_a_c1[0].w_axis.x - 0.0).abs() < 1e-4);
@@ -1560,6 +1702,140 @@ mod tests {
         assert!(
             err.to_string().contains("exceeds import budget"),
             "unexpected sparse accessor error: {err}"
+        );
+    }
+
+    #[test]
+    fn keeps_256x256_multi_skin_animations_sparse_and_enforces_64_joint_gpu_limit() {
+        // 1) 256 skins x 256 1-key animations (each targeting skin 0's joint) must stay sparse:
+        //    only skin 0 stores active clips; skins 1..255 hold 0 AnimationClip allocations while
+        //    exposing `slot_count() == 256` for stable global clip indexing.
+        let mut bin = Vec::new();
+        let positions: [f32; 9] = [0.0, 0.5, 0.0, -0.5, -0.5, 0.0, 0.5, -0.5, 0.0];
+        bin.extend_from_slice(bytemuck::cast_slice(&positions));
+        let times_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&[0.0f32]));
+        let trans_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&[1.0f32, 0.0, 0.0]));
+
+        let n = 256usize;
+        let nodes_json: Vec<String> = (0..n).map(|i| format!(r#"{{"name":"J{i}"}}"#)).collect();
+        let skins_json: Vec<String> = (0..n)
+            .map(|i| format!(r#"{{"name":"S{i}","joints":[{i}]}}"#))
+            .collect();
+        let anims_json: Vec<String> = (0..n)
+            .map(|i| {
+                format!(
+                    r#"{{"name":"A{i}","samplers":[{{"input":1,"output":2,"interpolation":"LINEAR"}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"translation"}}}}]}}"#
+                )
+            })
+            .collect();
+        let scene_nodes: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let sparse_256_json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "scene": 0,
+                "scenes": [{{"nodes": [{}]}}],
+                "nodes": [{}],
+                "skins": [{}],
+                "animations": [{}],
+                "buffers": [{{"byteLength": {}}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+                    {{"buffer": 0, "byteOffset": {times_off}, "byteLength": 4}},
+                    {{"buffer": 0, "byteOffset": {trans_off}, "byteLength": 12}}
+                ],
+                "accessors": [
+                    {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.5,-0.5,0], "max": [0.5,0.5,0]}},
+                    {{"bufferView": 1, "componentType": 5126, "count": 1, "type": "SCALAR", "min": [0.0], "max": [0.0]}},
+                    {{"bufferView": 2, "componentType": 5126, "count": 1, "type": "VEC3"}}
+                ]
+            }}"#,
+            scene_nodes.join(","),
+            nodes_json.join(","),
+            skins_json.join(","),
+            anims_json.join(","),
+            bin.len()
+        );
+        let loaded_256 =
+            load_gltf_from_slice(&pack_glb(&sparse_256_json, &bin)).expect("256x256 sparse glTF");
+        assert_eq!(loaded_256.skeletons.len(), 256);
+        assert_eq!(loaded_256.skin_animations[0].slot_count(), 256);
+        assert_eq!(loaded_256.skin_animations[0].active_clip_count(), 256);
+        for table in &loaded_256.skin_animations[1..] {
+            assert_eq!(table.slot_count(), 256);
+            assert_eq!(table.active_clip_count(), 0);
+        }
+
+        // 2) Skin with 64 joints + weighted joint 63 passes; 65 joints + weighted joint 64 rejects.
+        let build_skin_glb = |joint_count: usize, weighted_joint: u16, zero_weight_joint: u16| {
+            let mut b = Vec::new();
+            b.extend_from_slice(bytemuck::cast_slice(&positions));
+            let j_off = b.len();
+            let joints_attr: [[u16; 4]; 3] = [
+                [weighted_joint, zero_weight_joint, 0, 0],
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+            ];
+            b.extend_from_slice(bytemuck::cast_slice(&joints_attr));
+            let w_off = b.len();
+            let weights_attr: [[f32; 4]; 3] = [
+                [1.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+            ];
+            b.extend_from_slice(bytemuck::cast_slice(&weights_attr));
+
+            let mut j_nodes: Vec<String> = (0..joint_count)
+                .map(|i| format!(r#"{{"name":"J{i}"}}"#))
+                .collect();
+            j_nodes.push(r#"{"name":"SkinnedMesh","mesh":0,"skin":0}"#.to_string());
+            let j_indices: Vec<String> = (0..joint_count).map(|i| i.to_string()).collect();
+            let all_indices: Vec<String> = (0..=joint_count).map(|i| i.to_string()).collect();
+            let j_str = format!(
+                r#"{{
+                    "asset": {{"version": "2.0"}},
+                    "scene": 0,
+                    "scenes": [{{"nodes": [{}]}}],
+                    "nodes": [{}],
+                    "skins": [{{"name": "Rig", "joints": [{}]}}],
+                    "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}}}}]}}],
+                    "buffers": [{{"byteLength": {}}}],
+                    "bufferViews": [
+                        {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+                        {{"buffer": 0, "byteOffset": {j_off}, "byteLength": 24}},
+                        {{"buffer": 0, "byteOffset": {w_off}, "byteLength": 48}}
+                    ],
+                    "accessors": [
+                        {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.5,-0.5,0], "max": [0.5,0.5,0]}},
+                        {{"bufferView": 1, "componentType": 5123, "count": 3, "type": "VEC4"}},
+                        {{"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4"}}
+                    ]
+                }}"#,
+                all_indices.join(","),
+                j_nodes.join(","),
+                j_indices.join(","),
+                b.len()
+            );
+            pack_glb(&j_str, &b)
+        };
+
+        // 64 joints with active joint 63 and unused zero-weight joint 99 -> valid
+        let ok_64 = load_gltf_from_slice(&build_skin_glb(64, 63, 99)).expect("64-joint skin valid");
+        assert_eq!(ok_64.skeletons[0].joints.len(), 64);
+
+        // 65 joints -> rejected cleanly against GPU palette limit
+        let err_65 = load_gltf_from_slice(&build_skin_glb(65, 64, 0)).unwrap_err();
+        assert!(
+            err_65.to_string().contains("GPU skin palette limit"),
+            "unexpected 65-joint error: {err_65}"
+        );
+
+        // 2-joint skin with vertex weighted to joint 4 -> rejected cleanly as out of bounds
+        let err_oob = load_gltf_from_slice(&build_skin_glb(2, 4, 0)).unwrap_err();
+        assert!(
+            err_oob.to_string().contains("out of bounds for skin"),
+            "unexpected OOB joint error: {err_oob}"
         );
     }
 }

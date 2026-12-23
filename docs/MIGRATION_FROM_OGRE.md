@@ -53,4 +53,4 @@
 ### 4. 固定功能管線與著色器遷移
 1. OgreWM 移除所有固定功能管線（Fixed-Function Pipeline），統一採用 WGSL 單一來源並由 `wgpu` / `naga` 轉譯至各平台原生著色器語言。
 2. 既有的 Blinn-Phong `.material` 腳本可直接透過 `loadOgreMaterialScript` 轉譯為 Metallic-Roughness PBR 參數，無需手動重寫所有材質檔。
-3. 匯入第三方 glTF 2.0 資產前請對照 [API.md](API.md) 第四節之支援與拒絕矩陣：僅支援三角形拓撲（含 Strip / Fan 展開）與骨骼 `LINEAR` / `STEP` 動畫；若舊資產含 `CUBICSPLINE`、非關節節點動畫或線段拓撲，需先於離線匯出器烘焙為線性骨骼關鍵幀或三角形網格。
+3. 匯入第三方 glTF 2.0 資產前請對照 [API.md](API.md) 第四節之支援與拒絕矩陣：僅支援三角形拓撲（含 Strip / Fan 展開）、每骨架上限 64 關節（含有效權重索引檢查）與骨骼 `LINEAR` / `STEP` 動畫；若舊資產含超過 64 關節之骨架、`CUBICSPLINE`、非關節節點動畫或線段拓撲，需先於離線匯出器切分骨架或烘焙為線性骨骼關鍵影格與三角形網格。

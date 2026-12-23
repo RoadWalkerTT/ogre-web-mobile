@@ -125,6 +125,10 @@ export interface WasmEngineBridge {
   pending_embedded_image_meta(index: number): string;
   pending_embedded_image_bytes(index: number): Uint8Array;
   clear_pending_embedded_images(): void;
+  take_last_gltf_spawned_root_nodes?(): BigUint64Array | bigint[];
+  destroy_node_subtree?(nodeRaw: bigint): number;
+  set_resident_asset_budget_bytes?(maxBytes: number): void;
+  resident_asset_bytes?(): number;
   replace_texture_rgba(
     textureId: number,
     width: number,
@@ -195,10 +199,26 @@ export interface GltfTextureLoadOptions {
   onTextureError?: (textureId: number, error: unknown) => void;
   /** When true, rejects `loadGltfWithTextures` if any embedded texture fails or decoding is unavailable. */
   strictTextures?: boolean;
+  /**
+   * When true (default when `strictTextures: true`), destroys the newly spawned glTF scene node
+   * subtrees if texture decoding fails or is aborted while the engine is still alive so caller
+   * retries do not duplicate scene geometry. Set to `false` to retain partial geometry.
+   */
+  rollbackOnTextureError?: boolean;
   /** Maximum decoded pixels per texture (default: 4096 * 4096). */
   maxDecodedTexturePixels?: number;
-  /** Maximum cumulative decoded RGBA bytes per import (default: 128 MiB). */
+  /** Maximum width or height per texture in pixels (default: 4096). */
+  maxTextureDimension?: number;
+  /** Maximum cumulative decoded RGBA bytes per import / engine residency budget (default: 128 MiB). */
   maxTotalDecodedTextureBytes?: number;
+}
+
+export interface GltfTextureLoadResult {
+  readonly meshCount: number;
+  readonly uploadedTextureIds: readonly number[];
+  readonly failedTextures: readonly { readonly textureId: number; readonly error: unknown }[];
+  readonly rolledBack: boolean;
+  readonly spawnedRootNodes: readonly bigint[];
 }
 
 export interface FrameStats {

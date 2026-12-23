@@ -207,8 +207,18 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
     assert.equal(typeof pipeHit.entityHandle, "bigint");
 
     // 4) P1-3: Parallel loadGltfWithTextures must isolate pending embedded images across awaits.
+    const makeValidPngHeader = (w: number, h: number, tagByte: number): Uint8Array => {
+      const buf = new Uint8Array(25);
+      buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+      buf.set([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52], 8);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(16, w, false);
+      dv.setUint32(20, h, false);
+      buf[24] = tagByte;
+      return buf;
+    };
     const makeTexturedGlb = (tagByte: number): Uint8Array => {
-      const imgBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, tagByte, 1, 2, 3]);
+      const imgBytes = makeValidPngHeader(1, 1, tagByte);
       const combined = new Uint8Array(triBin.length + imgBytes.length);
       combined.set(triBin, 0);
       combined.set(imgBytes, triBin.length);
@@ -282,7 +292,9 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
         `parallel glTF loads collided on duplicate texture IDs: ${uploadedTexIds}`
       );
 
-      // Verify decode error reporting (strictTextures rejects cleanly).
+      // Verify decode error reporting & automatic subtree rollback on strictTextures failure
+      // so caller retries do not duplicate scene geometry while keeping prior nodes intact.
+      const nodesBeforeStrictFail = sm.getActiveNodeCount();
       (globalThis as Record<string, unknown>).createImageBitmap = async () => {
         throw new Error("corrupt PNG decode");
       };
@@ -296,6 +308,22 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
         /Failed to decode embedded glTF textures/
       );
       assert.equal(reported.length, 1);
+      assert.equal(
+        sm.getActiveNodeCount(),
+        nodesBeforeStrictFail,
+        "strictTextures failure must roll back newly spawned glTF nodes"
+      );
+
+      // Retrying with a working decoder must add exactly 1 node (zero duplicates from failed attempt).
+      (globalThis as Record<string, unknown>).createImageBitmap = async () => ({
+        width: 1,
+        height: 1,
+        close: () => {},
+      });
+      await sm.loadGltfWithTextures(makeTexturedGlb(0xcd), undefined, {
+        strictTextures: true,
+      });
+      assert.equal(sm.getActiveNodeCount(), nodesBeforeStrictFail + 1);
 
       // Verify dispose mid-decode aborts explicitly (rejects cancellation) without touching freed WASM bridge.
       let releaseBitmap!: () => void;
@@ -636,5 +664,171 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
     const stats = root.renderOneFrame();
     assert.equal(stats.activeNodes, depth + 1);
     root.dispose();
+  });
+
+  it("verifies sparse 256x256 multi-skin memory growth, 64-joint GPU limit, and engine residency cap on BOTH wasm-webgpu and wasm-webgl", async (t) => {
+    const variants = [
+      { label: "wasm-webgpu", dir: resolve(currentDir, "../wasm-webgpu") },
+      { label: "wasm-webgl", dir: resolve(currentDir, "../wasm-webgl") },
+    ];
+
+    const packGlb = (jsonObj: unknown, bin: Uint8Array): Uint8Array => {
+      const jsonBytes = new TextEncoder().encode(JSON.stringify(jsonObj));
+      const jsonPadLen = (jsonBytes.length + 3) & ~3;
+      const binPadLen = (bin.length + 3) & ~3;
+      const total = 12 + 8 + jsonPadLen + 8 + binPadLen;
+      const out = new Uint8Array(total);
+      const dv = new DataView(out.buffer);
+      out.set([0x67, 0x6c, 0x54, 0x46], 0);
+      dv.setUint32(4, 2, true);
+      dv.setUint32(8, total, true);
+      dv.setUint32(12, jsonPadLen, true);
+      dv.setUint32(16, 0x4e4f534a, true);
+      out.set(jsonBytes, 20);
+      out.fill(0x20, 20 + jsonBytes.length, 20 + jsonPadLen);
+      const binChunkOff = 20 + jsonPadLen;
+      dv.setUint32(binChunkOff, binPadLen, true);
+      dv.setUint32(binChunkOff + 4, 0x004e4942, true);
+      out.set(bin, binChunkOff + 8);
+      return out;
+    };
+
+    // 1) 256 skins x 256 1-key animations (each targeting joint 0) -> sparse O(skins + clips) growth.
+    const triPos = new Float32Array([0, 0.5, 0, -0.5, -0.5, 0, 0.5, -0.5, 0]);
+    const times = new Float32Array([0.0]);
+    const trans = new Float32Array([1, 0, 0]);
+    const sparse256Bin = new Uint8Array(36 + 4 + 12);
+    sparse256Bin.set(new Uint8Array(triPos.buffer), 0);
+    sparse256Bin.set(new Uint8Array(times.buffer), 36);
+    sparse256Bin.set(new Uint8Array(trans.buffer), 40);
+    const n = 256;
+    const sparse256Glb = packGlb(
+      {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: Array.from({ length: n }, (_, i) => i) }],
+        nodes: Array.from({ length: n }, (_, i) => ({ name: `J${i}` })),
+        skins: Array.from({ length: n }, (_, i) => ({ name: `S${i}`, joints: [i] })),
+        animations: Array.from({ length: n }, (_, i) => ({
+          name: `A${i}`,
+          samplers: [{ input: 1, output: 2, interpolation: "LINEAR" }],
+          channels: [{ sampler: 0, target: { node: 0, path: "translation" } }],
+        })),
+        buffers: [{ byteLength: sparse256Bin.length }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: 36 },
+          { buffer: 0, byteOffset: 36, byteLength: 4 },
+          { buffer: 0, byteOffset: 40, byteLength: 12 },
+        ],
+        accessors: [
+          {
+            bufferView: 0,
+            componentType: 5126,
+            count: 3,
+            type: "VEC3",
+            min: [-0.5, -0.5, 0],
+            max: [0.5, 0.5, 0],
+          },
+          { bufferView: 1, componentType: 5126, count: 1, type: "SCALAR", min: [0], max: [0] },
+          { bufferView: 2, componentType: 5126, count: 1, type: "VEC3" },
+        ],
+      },
+      sparse256Bin
+    );
+
+    // 2) Skin joint limit fixtures: 64 joints (valid) vs 65 joints (rejected) vs OOB weighted joint.
+    const makeSkinGlb = (jointCount: number, weightedJoint: number): Uint8Array => {
+      const joints = new Uint16Array([weightedJoint, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      const weights = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+      const bin = new Uint8Array(36 + 24 + 48);
+      bin.set(new Uint8Array(triPos.buffer), 0);
+      bin.set(new Uint8Array(joints.buffer), 36);
+      bin.set(new Uint8Array(weights.buffer), 60);
+      const nodes: Record<string, unknown>[] = Array.from({ length: jointCount }, (_, i) => ({
+        name: `J${i}`,
+      }));
+      nodes.push({ name: "Mesh", mesh: 0, skin: 0 });
+      return packGlb(
+        {
+          asset: { version: "2.0" },
+          scene: 0,
+          scenes: [{ nodes: Array.from({ length: jointCount + 1 }, (_, i) => i) }],
+          nodes,
+          skins: [{ name: "Rig", joints: Array.from({ length: jointCount }, (_, i) => i) }],
+          meshes: [{ primitives: [{ attributes: { POSITION: 0, JOINTS_0: 1, WEIGHTS_0: 2 } }] }],
+          buffers: [{ byteLength: bin.length }],
+          bufferViews: [
+            { buffer: 0, byteOffset: 0, byteLength: 36 },
+            { buffer: 0, byteOffset: 36, byteLength: 24 },
+            { buffer: 0, byteOffset: 60, byteLength: 48 },
+          ],
+          accessors: [
+            {
+              bufferView: 0,
+              componentType: 5126,
+              count: 3,
+              type: "VEC3",
+              min: [-0.5, -0.5, 0],
+              max: [0.5, 0.5, 0],
+            },
+            { bufferView: 1, componentType: 5123, count: 3, type: "VEC4" },
+            { bufferView: 2, componentType: 5126, count: 3, type: "VEC4" },
+          ],
+        },
+        bin
+      );
+    };
+    const glb64 = makeSkinGlb(64, 63);
+    const glb65 = makeSkinGlb(65, 64);
+    const glbOob = makeSkinGlb(2, 4);
+
+    for (const v of variants) {
+      const binPath = resolve(v.dir, "ogre_wasm_bg.wasm");
+      const jsPath = resolve(v.dir, "ogre_wasm.js");
+      if (!existsSync(binPath) || !existsSync(jsPath)) {
+        t.skip(`${v.label} artifact not built yet`);
+        return;
+      }
+      const mod = (await import(pathToFileURL(jsPath).href)) as unknown as {
+        initSync: (opts: { module: BufferSource }) => { memory?: WebAssembly.Memory };
+        WasmOgreEngine: new (sceneName: string, width: number, height: number) => WasmEngineBridge;
+      };
+      const inst = mod.initSync({ module: readFileSync(binPath) });
+
+      const engine = new mod.WasmOgreEngine(`Sparse256_${v.label}`, 640, 360);
+      const root = new OgreRoot({ wasmEngine: engine });
+      const sm = root.getSceneManager();
+
+      const memBefore = inst.memory?.buffer.byteLength ?? 0;
+      assert.equal(sm.loadGltf(sparse256Glb), 0);
+      const memAfter = inst.memory?.buffer.byteLength ?? 0;
+      const growth = memAfter - memBefore;
+      assert.ok(
+        growth <= 1_048_576,
+        `${v.label}: 256x256 sparse animations grew WASM memory by ${growth} bytes (expected <= 1 MiB, down from 3.34 MiB)`
+      );
+      assert.equal(sm.getSkeletonCount(), 256);
+      assert.equal(sm.playSkeletonAnimation(1, 255, 0), true);
+      assert.equal(sm.playSkeletonAnimation(256, 0, 0), true);
+      assert.equal(sm.stepAnimation(0.016), 256);
+      root.dispose();
+
+      // Verify 64 vs 65 joints and OOB weighted joint index
+      const skinEngine = new mod.WasmOgreEngine(`SkinCap_${v.label}`, 640, 360);
+      const skinRoot = new OgreRoot({ wasmEngine: skinEngine });
+      const skinSm = skinRoot.getSceneManager();
+      assert.equal(skinSm.loadGltf(glb64), 1);
+      assert.throws(() => skinSm.loadGltf(glb65), /GPU skin palette limit/);
+      assert.throws(() => skinSm.loadGltf(glbOob), /out of bounds for skin/);
+
+      // Verify engine-wide cumulative residency budget blocks repeated imports before scene mutation.
+      const usedNow = skinSm.getResidentAssetBytes();
+      assert.ok(usedNow > 0);
+      skinSm.setResidentAssetBudgetBytes(usedNow + 64);
+      const nodesBefore = skinSm.getActiveNodeCount();
+      assert.throws(() => skinSm.loadGltf(glb64), /resident asset budget exceeded/);
+      assert.equal(skinSm.getActiveNodeCount(), nodesBefore);
+      skinRoot.dispose();
+    }
   });
 });
