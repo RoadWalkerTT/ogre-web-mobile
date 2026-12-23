@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.0.5 (2026-12-23)
+
+### React / Vue 降級畫布生命週期、稀疏多骨架動畫表、64 關節強制檢核與 Release 嚴格門檻
+* **React / Vue 轉接器降級畫布重新綁定（P1）**：
+  * [react.ts](packages/sdk/src/adapters/react.ts) 與 [vue.ts](packages/sdk/src/adapters/vue.ts) 於 `"auto"` 後期降級替換畫布後，將尺寸同步、`OrbitCameraController`、射線拾取、`ResizeObserver` 與清除程序全數改綁至活躍畫布（`session.canvas`），新增 `onCanvasReplaced` 回呼並於預設 DOM 替換的 `dispose()` 自動還原原始畫布節點，確保框架卸載與嚴格模式重新掛載零衝突。
+  * [orbit-camera.ts](packages/sdk/src/orbit-camera.ts) 防護合成或脫離 `PointerEvent` 之 `setPointerCapture` / `releasePointerCapture` 例外。
+* **稀疏多骨架動畫儲存與 GPU 64 關節強制邊界（P1 & P2）**：
+  * [skeleton.rs](crates/ogre-assets/src/skeleton.rs) 與 [gltf_loader.rs](crates/ogre-assets/src/gltf_loader.rs) 導入稀疏 `SkinAnimationTable`（$O(\text{skins} + \text{targeted channels})$），徹底消除 256 × 256 多骨架無關動畫之平方級記憶體成長，同時維持穩定全域動畫槽位索引。
+  * 強制共用 `MAX_GPU_SKIN_JOINTS = 64`（與 [uniforms.rs](crates/ogre-render/src/uniforms.rs) `MAX_SKIN_JOINTS` 編譯期靜態斷言鎖定一致），預檢骨架關節數並驗證所有非零權重 `JOINTS_0` 索引，杜絕靜默截斷與錯誤變形。
+* **確定性 GPU CI 診斷與精確 SHA Release 門檻（發佈阻斷項）**：
+  * [headless.rs](crates/ogre-render/src/headless.rs) 與 [pipeline.rs](crates/ogre-render/src/pipeline.rs) 輸出實際 `wgpu::AdapterInfo` 並支援 `OGRE_REQUIRE_GPU_TESTS=1` 禁止靜默略過 GPU 測試；[ci.yml](.github/workflows/ci.yml) 對 Ubuntu Lavapipe 連續執行兩輪序列 GPU 測試（`--test-threads=1 --nocapture`）。
+  * [release.yml](.github/workflows/release.yml) 新增 `verify-rust` 與 `package-ios` Metal GPU 測試門檻，強制所有套件發佈與 `create-github-release` 依賴精確 `GITHUB_SHA` 全部通過。
+* **預表面未觸碰復用、常駐資產預算、Fail-Closed 貼圖預檢與嚴格子樹回滾（P2）**：
+  * [pipeline.rs](crates/ogre-render/src/pipeline.rs) 標記 `[pre_surface]` / `[post_surface]` 階段，[engine.ts](packages/sdk/src/engine.ts) 與 [ogre-worker-host.ts](packages/sdk/src/worker/ogre-worker-host.ts) 於預表面失敗時直接復用原畫布（包含脫離 DOM 畫布）。
+  * [scene_node.rs](crates/ogre-core/src/scene_node.rs)、[scene_manager.rs](crates/ogre-core/src/scene_manager.rs)、[lib.rs](crates/ogre-wasm/src/lib.rs) 與 [lib.rs](crates/ogre-mobile/src/lib.rs) 新增跨重複匯入共用之 `256 MiB` 常駐資產上限與迭代式 `destroy_node_subtree` 子樹回滾。
+  * [scene-manager.ts](packages/sdk/src/scene-manager.ts) 實作支援影像格式損毀標頭 Fail-Closed 攔截、單邊 `4096 px` 上限、跨並行匯入共用解碼預算、`loadGltfWithTexturesDetailed` 與 `strictTextures: true` 預設自動子樹回滾；iOS [OgreMetalView.swift](apps/mobile-shell/ios/OgreMetalView.swift) 與 Android [OgreSurfaceView.kt](apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt) 同步補齊單邊 4096、累計 128 MiB 與可選 `strictTextures` 參數。
+
 ## v1.0.4 (2026-12-23)
 
 ### glTF 迭代遍歷與配置前預算、後期新畫布降級、Worker 交易式初始化與原生世代防護
