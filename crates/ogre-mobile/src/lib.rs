@@ -1,3 +1,13 @@
+//! Native mobile FFI bridge for iOS (Metal via SwiftPM) and Android (Vulkan/GLES via JNI).
+//!
+//! # Threading & Ownership Contract
+//!
+//! [`MobileEngineHandle`] is **not** internally synchronized for concurrent C ABI mutation.
+//! Every host wrapper (including Android `OgreSurfaceView` via `nativeLock` and iOS
+//! `OgreMobileEngine` via `NSLock`) MUST serialize all C ABI calls for a given handle and MUST
+//! guarantee that [`ogre_mobile_destroy`] never runs concurrently with any other FFI call and that
+//! the pointer is never dereferenced after destruction.
+
 #[cfg(target_os = "android")]
 mod android_jni;
 
@@ -760,31 +770,32 @@ pub unsafe extern "C" fn ogre_mobile_load_gltf(
 
             handle.meshes.extend(asset.meshes);
             handle.materials.extend(asset.materials);
-            // Append each loaded skeleton into its own dynamic GPU skin slot (`1..N`) without
-            // clobbering previously registered characters or the built-in wave rig.
+            // Append each loaded skeleton into its own dynamic GPU skin slot (`1..N`) with its
+            // isolated animation clips, without clobbering previously registered characters.
             let skin_slot_base = (handle.skeletons.len() as u32) + 1;
             let loaded_skin_count = asset.skeletons.len();
-            for skel in asset.skeletons {
+            for (skel, clips) in asset.skeletons.into_iter().zip(asset.skin_animations) {
                 let mut player = AnimationPlayer::default();
-                if !asset.animations.is_empty() {
+                if !clips.is_empty() {
                     player.play(0, true);
                 }
-                handle
-                    .skeletons
-                    .push((skel, asset.animations.clone(), player));
+                handle.skeletons.push((skel, clips, player));
             }
 
             let root = handle.scene.root_scene_node();
             let mut node_handles: Vec<NodeHandle> = Vec::with_capacity(asset.nodes.len());
-            for node_def in &asset.nodes {
-                let parent = node_def
-                    .parent
-                    .and_then(|pi| node_handles.get(pi).copied())
-                    .unwrap_or(root);
-                let h = handle
+            for (idx, node_def) in asset.nodes.iter().enumerate() {
+                let parent = match node_def.parent {
+                    Some(pi) if pi < idx => node_handles[pi],
+                    Some(_) => return -2,
+                    None => root,
+                };
+                let Ok(h) = handle
                     .scene
                     .create_scene_node(parent, node_def.name.clone())
-                    .unwrap_or(root);
+                else {
+                    return -2;
+                };
                 let _ = handle
                     .scene
                     .nodes_mut()
@@ -1558,6 +1569,70 @@ mod tests {
             assert!(h.dpr_cap.is_finite());
             assert!(h.compositor.exposure.is_finite());
             assert!(h.compositor.bloom_intensity.is_finite());
+            ogre_mobile_destroy(engine);
+        }
+    }
+
+    #[test]
+    fn native_gltf_preserves_child_before_parent_world_transform() {
+        let positions: [f32; 9] = [0.0, 0.5, 0.0, -0.5, -0.5, 0.0, 0.5, -0.5, 0.0];
+        let mut bin = Vec::with_capacity(positions.len() * 4);
+        for p in positions {
+            bin.extend_from_slice(&p.to_le_bytes());
+        }
+        let json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "scene": 0,
+                "scenes": [{{"nodes": [1]}}],
+                "nodes": [
+                    {{"name": "ChildNode", "translation": [0.0, 3.0, 0.0], "mesh": 0}},
+                    {{"name": "ParentNode", "translation": [5.0, 0.0, 0.0], "children": [0]}}
+                ],
+                "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}}}]}}],
+                "buffers": [{{"byteLength": {}}}],
+                "bufferViews": [{{"buffer": 0, "byteOffset": 0, "byteLength": {}}}],
+                "accessors": [{{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.5,-0.5,0], "max": [0.5,0.5,0]}}]
+            }}"#,
+            bin.len(),
+            bin.len()
+        );
+        let mut jp = json.into_bytes();
+        while jp.len() % 4 != 0 {
+            jp.push(b' ');
+        }
+        let mut bp = bin.clone();
+        while bp.len() % 4 != 0 {
+            bp.push(0);
+        }
+        let total = 12 + 8 + jp.len() + 8 + bp.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(jp.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&jp);
+        glb.extend_from_slice(&(bp.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bp);
+
+        let engine = ogre_mobile_create(640, 480);
+        // SAFETY: Test owns `engine` exclusively.
+        unsafe {
+            assert_eq!(ogre_mobile_load_gltf(engine, glb.as_ptr(), glb.len()), 1);
+            let h = &mut *engine;
+            h.scene.update_scene_graph();
+            let renderables = h.scene.collect_renderables();
+            // The newly attached ChildNode entity must inherit ParentNode translation (5,0,0) + local (0,3,0) = (5,3,0).
+            let child_found = renderables.iter().any(|r| {
+                let t = r.world_matrix.w_axis;
+                (t.x - 5.0).abs() < 1e-4 && (t.y - 3.0).abs() < 1e-4 && t.z.abs() < 1e-4
+            });
+            assert!(
+                child_found,
+                "expected ChildNode world transform at (5, 3, 0) inheriting ParentNode"
+            );
             ogre_mobile_destroy(engine);
         }
     }

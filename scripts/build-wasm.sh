@@ -13,14 +13,14 @@ wasm-pack build "${ROOT_DIR}/crates/ogre-wasm" \
   --target web \
   --release \
   --out-dir "${ROOT_DIR}/packages/sdk/wasm-webgpu" \
-  -- --no-default-features
+  -- --locked --no-default-features
 
 echo "==> Building WebGL 2 fallback WASM package (packages/sdk/wasm-webgl)..."
 wasm-pack build "${ROOT_DIR}/crates/ogre-wasm" \
   --target web \
   --release \
   --out-dir "${ROOT_DIR}/packages/sdk/wasm-webgl" \
-  -- --features webgl
+  -- --locked --features webgl
 
 # Remove wasm-pack generated .gitignore so `npm pack` includes compiled WASM bundles.
 rm -f "${ROOT_DIR}/packages/sdk/wasm-webgpu/.gitignore" "${ROOT_DIR}/packages/sdk/wasm-webgl/.gitignore"

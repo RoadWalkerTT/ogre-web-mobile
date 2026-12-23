@@ -13,8 +13,53 @@ const CHUNK_GEOMETRY_VERTEX_BUFFER_DATA: u16 = 0x5210;
 const VES_POSITION: u16 = 1;
 const VES_NORMAL: u16 = 4;
 const VES_TEXTURE_COORDINATES: u16 = 7;
-const MAX_OGRE_VERTICES: usize = 4_000_000;
-const MAX_OGRE_INDICES: usize = 12_000_000;
+const MAX_OGRE_VERTICES: usize = 2_000_000;
+const MAX_OGRE_INDICES: usize = 6_000_000;
+const MAX_OGRE_SUBMESHES: usize = 256;
+const MAX_OGRE_DECODED_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Default)]
+struct ImportBudgetTracker {
+    total_vertices: usize,
+    total_indices: usize,
+    total_bytes: usize,
+}
+
+impl ImportBudgetTracker {
+    fn account(&mut self, vertices: usize, indices: usize) -> Result<(), AssetError> {
+        let next_vertices = self.total_vertices.checked_add(vertices).ok_or_else(|| {
+            AssetError::OgreBinaryMesh("cumulative vertex count overflow".to_string())
+        })?;
+        let next_indices = self.total_indices.checked_add(indices).ok_or_else(|| {
+            AssetError::OgreBinaryMesh("cumulative index count overflow".to_string())
+        })?;
+        let added_bytes = vertices
+            .checked_mul(std::mem::size_of::<Vertex>())
+            .and_then(|vb| {
+                indices
+                    .checked_mul(std::mem::size_of::<u32>())
+                    .and_then(|ib| vb.checked_add(ib))
+            })
+            .ok_or_else(|| {
+                AssetError::OgreBinaryMesh("decoded mesh byte budget overflow".to_string())
+            })?;
+        let next_bytes = self.total_bytes.checked_add(added_bytes).ok_or_else(|| {
+            AssetError::OgreBinaryMesh("cumulative decoded byte budget overflow".to_string())
+        })?;
+        if next_vertices > MAX_OGRE_VERTICES
+            || next_indices > MAX_OGRE_INDICES
+            || next_bytes > MAX_OGRE_DECODED_BYTES
+        {
+            return Err(AssetError::OgreBinaryMesh(format!(
+                "binary .mesh exceeds cumulative import budget (vertices={next_vertices}/{MAX_OGRE_VERTICES}, indices={next_indices}/{MAX_OGRE_INDICES}, bytes={next_bytes}/{MAX_OGRE_DECODED_BYTES})"
+            )));
+        }
+        self.total_vertices = next_vertices;
+        self.total_indices = next_indices;
+        self.total_bytes = next_bytes;
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct VertexElem {
@@ -120,6 +165,7 @@ pub fn parse_ogre_binary_mesh(bytes: &[u8]) -> Result<Vec<MeshData>, AssetError>
 
     let mut shared_vertices: Vec<Vertex> = Vec::new();
     let mut meshes: Vec<MeshData> = Vec::new();
+    let mut budget = ImportBudgetTracker::default();
 
     while cur.remaining() >= 6 {
         let chunk_start = cur.pos;
@@ -153,8 +199,16 @@ pub fn parse_ogre_binary_mesh(bytes: &[u8]) -> Result<Vec<MeshData>, AssetError>
                         shared_vertices = parse_geometry_chunk(&bytes[cur.pos..sub_end])?;
                     }
                     CHUNK_SUBMESH => {
-                        let submesh =
-                            parse_submesh_chunk(&bytes[cur.pos..sub_end], &shared_vertices)?;
+                        if meshes.len() >= MAX_OGRE_SUBMESHES {
+                            return Err(AssetError::OgreBinaryMesh(format!(
+                                "binary .mesh exceeds maximum submesh count ({MAX_OGRE_SUBMESHES})"
+                            )));
+                        }
+                        let submesh = parse_submesh_chunk(
+                            &bytes[cur.pos..sub_end],
+                            &shared_vertices,
+                            &mut budget,
+                        )?;
                         meshes.push(submesh);
                     }
                     _ => {}
@@ -176,6 +230,7 @@ pub fn parse_ogre_binary_mesh(bytes: &[u8]) -> Result<Vec<MeshData>, AssetError>
 fn parse_submesh_chunk(
     chunk_body: &[u8],
     shared_vertices: &[Vertex],
+    budget: &mut ImportBudgetTracker,
 ) -> Result<MeshData, AssetError> {
     let mut cur = Cursor::new(chunk_body);
     let material_name = cur.read_string_line()?;
@@ -193,7 +248,10 @@ fn parse_submesh_chunk(
         )));
     }
 
-    let mut indices = Vec::with_capacity(index_count);
+    let mut indices = Vec::new();
+    indices.try_reserve_exact(index_count).map_err(|_| {
+        AssetError::OgreBinaryMesh("failed to allocate submesh index buffer".to_string())
+    })?;
     if indexes_32bit {
         for _ in 0..index_count {
             indices.push(cur.read_u32()?);
@@ -221,10 +279,53 @@ fn parse_submesh_chunk(
         cur.pos = sub_end;
     }
 
-    let vertices = if use_shared_vertices {
-        shared_vertices.to_vec()
+    let (vertices, final_indices) = if use_shared_vertices {
+        // Validate every index against shared_vertices and compact only referenced vertices
+        // so multiple submeshes cannot amplify shared geometry into unbounded allocations.
+        let mut remap = std::collections::HashMap::<u32, u32>::new();
+        let mut compacted_vertices = Vec::<Vertex>::new();
+        let mut remapped_indices = Vec::<u32>::new();
+        remapped_indices
+            .try_reserve_exact(indices.len())
+            .map_err(|_| {
+                AssetError::OgreBinaryMesh("failed to allocate remapped index buffer".to_string())
+            })?;
+        let max_new_verts = MAX_OGRE_VERTICES.saturating_sub(budget.total_vertices);
+        for idx in indices {
+            let Some(&v) = shared_vertices.get(idx as usize) else {
+                return Err(AssetError::OgreBinaryMesh(format!(
+                    "submesh index {idx} out of bounds for shared vertex count {}",
+                    shared_vertices.len()
+                )));
+            };
+            let next_idx = if let Some(&existing) = remap.get(&idx) {
+                existing
+            } else {
+                if compacted_vertices.len() >= max_new_verts {
+                    return Err(AssetError::OgreBinaryMesh(
+                        "binary .mesh exceeds cumulative vertex budget".to_string(),
+                    ));
+                }
+                let assigned = compacted_vertices.len() as u32;
+                compacted_vertices.push(v);
+                remap.insert(idx, assigned);
+                assigned
+            };
+            remapped_indices.push(next_idx);
+        }
+        budget.account(compacted_vertices.len(), remapped_indices.len())?;
+        (compacted_vertices, remapped_indices)
     } else {
-        local_vertices
+        for &idx in &indices {
+            if idx as usize >= local_vertices.len() {
+                return Err(AssetError::OgreBinaryMesh(format!(
+                    "submesh index {idx} out of bounds for local vertex count {}",
+                    local_vertices.len()
+                )));
+            }
+        }
+        budget.account(local_vertices.len(), indices.len())?;
+        (local_vertices, indices)
     };
 
     Ok(MeshData {
@@ -234,7 +335,7 @@ fn parse_submesh_chunk(
             material_name
         },
         vertices,
-        indices,
+        indices: final_indices,
         morph_targets: Vec::new(),
     })
 }
@@ -250,8 +351,14 @@ fn parse_geometry_chunk(chunk_body: &[u8]) -> Result<Vec<Vertex>, AssetError> {
         )));
     }
     let mut elements: Vec<VertexElem> = Vec::new();
-    let mut vertices =
-        vec![Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]); vertex_count];
+    let mut vertices: Vec<Vertex> = Vec::new();
+    vertices.try_reserve_exact(vertex_count).map_err(|_| {
+        AssetError::OgreBinaryMesh("failed to allocate geometry vertex buffer".to_string())
+    })?;
+    vertices.resize(
+        vertex_count,
+        Vertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]),
+    );
 
     while cur.remaining() >= 6 {
         let sub_start = cur.pos;
@@ -464,5 +571,86 @@ mod tests {
         // Malformed geometry claiming huge vertex_count inside a 10-byte chunk.
         let geom_body = u32::MAX.to_le_bytes();
         assert!(parse_geometry_chunk(&geom_body).is_err());
+    }
+
+    #[test]
+    fn compacts_shared_vertices_per_submesh_and_rejects_oob_indices() {
+        let mut decl_body = Vec::new();
+        let mut elem = Vec::new();
+        elem.extend_from_slice(&0u16.to_le_bytes());
+        elem.extend_from_slice(&2u16.to_le_bytes());
+        elem.extend_from_slice(&VES_POSITION.to_le_bytes());
+        elem.extend_from_slice(&0u16.to_le_bytes());
+        elem.extend_from_slice(&0u16.to_le_bytes());
+        decl_body.extend_from_slice(&wrap_chunk(CHUNK_GEOMETRY_VERTEX_ELEMENT, &elem));
+        let decl_chunk = wrap_chunk(CHUNK_GEOMETRY_VERTEX_DECL, &decl_body);
+
+        // 100 shared vertices, each 12 bytes (position only).
+        let mut raw_verts = Vec::<[f32; 3]>::with_capacity(100);
+        for i in 0..100 {
+            raw_verts.push([i as f32, 0.0, 0.0]);
+        }
+        let vb_data = wrap_chunk(
+            CHUNK_GEOMETRY_VERTEX_BUFFER_DATA,
+            bytemuck::cast_slice(&raw_verts),
+        );
+        let mut vb_body = Vec::new();
+        vb_body.extend_from_slice(&0u16.to_le_bytes());
+        vb_body.extend_from_slice(&12u16.to_le_bytes());
+        vb_body.extend_from_slice(&vb_data);
+        let vb_chunk = wrap_chunk(CHUNK_GEOMETRY_VERTEX_BUFFER, &vb_body);
+
+        let mut geom_body = Vec::new();
+        geom_body.extend_from_slice(&100u32.to_le_bytes());
+        geom_body.extend_from_slice(&decl_chunk);
+        geom_body.extend_from_slice(&vb_chunk);
+        let shared_geom_chunk = wrap_chunk(CHUNK_GEOMETRY, &geom_body);
+
+        // 4 submeshes each referencing only 3 distinct vertices from the 100-vertex shared pool.
+        let mut mesh_body = vec![0u8];
+        mesh_body.extend_from_slice(&shared_geom_chunk);
+        for s in 0..4u16 {
+            let mut sub_body = Vec::new();
+            sub_body.extend_from_slice(format!("Mat_{s}\n").as_bytes());
+            sub_body.push(1); // use_shared_vertices = true
+            sub_body.extend_from_slice(&3u32.to_le_bytes());
+            sub_body.push(0); // 16-bit indices
+            for idx in [s * 3, s * 3 + 1, s * 3 + 2] {
+                sub_body.extend_from_slice(&idx.to_le_bytes());
+            }
+            mesh_body.extend_from_slice(&wrap_chunk(CHUNK_SUBMESH, &sub_body));
+        }
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&CHUNK_HEADER.to_le_bytes());
+        file.extend_from_slice(b"[MeshSerializer_v1.100]\n");
+        file.extend_from_slice(&wrap_chunk(CHUNK_MESH, &mesh_body));
+
+        let parsed = parse_ogre_binary_mesh(&file).expect("valid shared geometry mesh");
+        assert_eq!(parsed.len(), 4);
+        for (s, sub) in parsed.iter().enumerate() {
+            assert_eq!(sub.vertices.len(), 3, "shared vertices must be compacted");
+            assert_eq!(sub.indices, vec![0, 1, 2]);
+            assert_eq!(sub.vertices[0].position[0], (s * 3) as f32);
+        }
+
+        // Now craft an out-of-bounds index (999 >= 100) and confirm rejection.
+        let mut oob_mesh_body = vec![0u8];
+        oob_mesh_body.extend_from_slice(&shared_geom_chunk);
+        let mut bad_sub = Vec::new();
+        bad_sub.extend_from_slice(b"BadOob\n");
+        bad_sub.push(1);
+        bad_sub.extend_from_slice(&3u32.to_le_bytes());
+        bad_sub.push(0);
+        for idx in [0u16, 1u16, 999u16] {
+            bad_sub.extend_from_slice(&idx.to_le_bytes());
+        }
+        oob_mesh_body.extend_from_slice(&wrap_chunk(CHUNK_SUBMESH, &bad_sub));
+
+        let mut bad_file = Vec::new();
+        bad_file.extend_from_slice(&CHUNK_HEADER.to_le_bytes());
+        bad_file.extend_from_slice(b"[MeshSerializer_v1.100]\n");
+        bad_file.extend_from_slice(&wrap_chunk(CHUNK_MESH, &oob_mesh_body));
+        assert!(parse_ogre_binary_mesh(&bad_file).is_err());
     }
 }

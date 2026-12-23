@@ -10,10 +10,31 @@ const canvas = document.getElementById("ogre-canvas") as HTMLCanvasElement | nul
 const hudMetrics = document.getElementById("hud-metrics");
 const statusMsg = document.getElementById("status-msg");
 const sceneTreeEl = document.getElementById("scene-tree");
+const inspectorEl = document.getElementById("scene-inspector");
+const toggleInspectorBtn = document.getElementById("btn-toggle-inspector");
+const closeInspectorBtn = document.getElementById("btn-close-inspector");
+const errorOverlay = document.getElementById("error-overlay");
+const errorMessageEl = document.getElementById("error-message");
+const retryInitBtn = document.getElementById("btn-retry-init");
+const switchWebgl2Btn = document.getElementById("btn-switch-webgl2");
+
+const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
 
 if (!canvas) {
   throw new Error("Missing #ogre-canvas element");
 }
+
+const setInspectorOpen = (open: boolean) => {
+  inspectorEl?.classList.toggle("open", open);
+  toggleInspectorBtn?.setAttribute("aria-expanded", String(open));
+  if (toggleInspectorBtn) {
+    toggleInspectorBtn.textContent = open ? "Hide" : "Inspector";
+  }
+};
+toggleInspectorBtn?.addEventListener("click", () => {
+  setInspectorOpen(!inspectorEl?.classList.contains("open"));
+});
+closeInspectorBtn?.addEventListener("click", () => setInspectorOpen(false));
 
 const syncCanvasBackingSize = () => {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -28,23 +49,27 @@ async function bootstrap() {
   const preferredBackend: "auto" | "webgpu" | "webgl2" =
     urlBackend === "webgpu" || urlBackend === "webgl2" ? urlBackend : "auto";
 
+  const navigateWithBackend = (next: string) => {
+    const url = new URL(window.location.href);
+    if (next === "auto") {
+      url.searchParams.delete("backend");
+    } else {
+      url.searchParams.set("backend", next);
+    }
+    window.location.href = url.toString();
+  };
+
   const backendEl = document.getElementById("opt-backend") as HTMLSelectElement | null;
   if (backendEl) {
     backendEl.value = preferredBackend;
-    backendEl.addEventListener("change", () => {
-      const next = backendEl.value;
-      const url = new URL(window.location.href);
-      if (next === "auto") {
-        url.searchParams.delete("backend");
-      } else {
-        url.searchParams.set("backend", next);
-      }
-      window.location.href = url.toString();
-    });
+    backendEl.addEventListener("change", () => navigateWithBackend(backendEl.value));
   }
 
+  retryInitBtn?.addEventListener("click", () => window.location.reload());
+  switchWebgl2Btn?.addEventListener("click", () => navigateWithBackend("webgl2"));
+
   let root: OgreRoot;
-  let modeLabel = "WASM Dual-Bundle";
+  const modeLabel = "WASM Dual-Bundle";
 
   try {
     root = await OgreRoot.create({
@@ -57,12 +82,22 @@ async function bootstrap() {
         import("@ogre-wm/sdk/wasm-webgl") as unknown as Promise<WasmModuleExports>,
     });
   } catch (err) {
-    modeLabel = `Fallback (${err instanceof Error ? err.message : String(err)})`;
-    root = new OgreRoot({
-      canvas: canvas!,
-      sceneName: "OgreWMPlayground",
-      preferredBackend,
-    });
+    const detail = err instanceof Error ? err.message : String(err);
+    if (hudMetrics) {
+      hudMetrics.textContent = `Renderer:   Inactive\nRequested:  ${preferredBackend}`;
+    }
+    if (statusMsg) {
+      statusMsg.textContent = `Initialization failed: ${detail}`;
+    }
+    if (errorMessageEl) {
+      errorMessageEl.textContent = detail;
+    }
+    if (switchWebgl2Btn) {
+      (switchWebgl2Btn as HTMLButtonElement).style.display =
+        preferredBackend === "webgl2" ? "none" : "inline-block";
+    }
+    errorOverlay?.classList.add("visible");
+    return;
   }
 
   root.setClearColor(0.012, 0.02, 0.042, 1.0);
@@ -283,20 +318,34 @@ async function bootstrap() {
     }
   });
 
-  // glTF / GLB / Radiance .hdr file picker
+  // glTF / GLB / Radiance .hdr file picker (enforces 64 MiB upload budget before buffer copy)
   const glbInput = document.getElementById("file-glb") as HTMLInputElement | null;
   glbInput?.addEventListener("change", async () => {
     const file = glbInput.files?.[0];
     if (!file) return;
+    if (file.size > MAX_UPLOAD_BYTES) {
+      if (statusMsg) {
+        statusMsg.textContent = `Asset rejected: ${file.name} exceeds 64 MiB upload limit.`;
+      }
+      return;
+    }
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (file.name.toLowerCase().endsWith(".hdr")) {
         root.loadHdrEnvironment(bytes);
         if (statusMsg) statusMsg.textContent = `Uploaded custom HDRI (${file.name}).`;
       } else {
-        const meshCount = await sceneManager.loadGltfWithTextures(bytes);
+        const texWarnings: number[] = [];
+        const meshCount = await sceneManager.loadGltfWithTextures(bytes, undefined, {
+          onTextureError: (texId) => texWarnings.push(texId),
+        });
         updateInspectorTree();
-        if (statusMsg) statusMsg.textContent = `Loaded ${file.name} (${meshCount} meshes + textures).`;
+        if (statusMsg) {
+          statusMsg.textContent =
+            texWarnings.length > 0
+              ? `Loaded ${file.name} (${meshCount} meshes; failed textures: ${texWarnings.join(", ")}).`
+              : `Loaded ${file.name} (${meshCount} meshes + textures).`;
+        }
       }
     } catch (e) {
       if (statusMsg) statusMsg.textContent = `Asset load error: ${String(e)}`;
@@ -322,16 +371,19 @@ async function bootstrap() {
     if (hudMetrics) {
       const instantFps = dt > 0.0001 ? 1 / dt : 60;
       smoothedFps = smoothedFps * 0.9 + instantFps * 0.1;
-      hudMetrics.textContent = [
-        `Mode:       ${modeLabel}`,
-        `Backend:    ${stats.backend}`,
-        `FPS:        ${Math.round(smoothedFps)}`,
-        `Draw Calls: ${stats.queuedDrawCalls} (instanced)`,
-        `Instances:  ${stats.instanceCount}`,
-        `Culled:     ${stats.culledEntities}`,
-        `Nodes:      ${stats.activeNodes}`,
-        `Frame:      ${stats.frameIndex}`,
-      ].join("\n");
+      const isCompact = window.innerWidth <= 768;
+      hudMetrics.textContent = isCompact
+        ? `${stats.backend.toUpperCase()} | ${Math.round(smoothedFps)} FPS | DC ${stats.queuedDrawCalls} | Inst ${stats.instanceCount}`
+        : [
+            `Mode:       ${modeLabel}`,
+            `Backend:    ${stats.backend}`,
+            `FPS:        ${Math.round(smoothedFps)}`,
+            `Draw Calls: ${stats.queuedDrawCalls} (instanced)`,
+            `Instances:  ${stats.instanceCount}`,
+            `Culled:     ${stats.culledEntities}`,
+            `Nodes:      ${stats.activeNodes}`,
+            `Frame:      ${stats.frameIndex}`,
+          ].join("\n");
     }
   });
 }

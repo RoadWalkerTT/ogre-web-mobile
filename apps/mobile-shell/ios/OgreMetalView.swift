@@ -6,8 +6,28 @@ import OgreMobileFFI
 #endif
 
 /// Type-safe Swift wrapper around `crates/ogre-mobile` aligning with `@ogre-wm/sdk` ergonomics.
+///
+/// Threading contract:
+/// - All C ABI calls to the underlying `MobileEngineHandle` are serialized via `lock`, preventing
+///   data races or use-after-free when callers invoke asset loaders or `destroy()` from background queues.
+/// - Surface attach/detach/resize calls interacting with `UIView`/`CAMetalLayer` must still execute
+///   on the main actor/thread.
 public final class OgreMobileEngine {
+    private let lock = NSLock()
     private var handle: OpaquePointer?
+
+    private struct PendingImageItem {
+        let texId: UInt32
+        let srgb: Bool
+        let encoded: Data
+    }
+
+    private func withHandle<T>(_ defaultValue: T, _ body: (OpaquePointer) -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let h = handle else { return defaultValue }
+        return body(h)
+    }
 
     public init(width: UInt32, height: UInt32, dprCap: Float = 2.0) {
         self.handle = ogre_mobile_create(width, height)
@@ -17,67 +37,85 @@ public final class OgreMobileEngine {
     }
 
     public func attach(view: UIView, width: UInt32, height: UInt32) -> Bool {
-        guard let h = handle else { return false }
-        let viewPtr = Unmanaged.passUnretained(view).toOpaque()
-        return ogre_mobile_attach_surface(h, viewPtr, width, height) == 0
+        withHandle(false) { h in
+            let viewPtr = Unmanaged.passUnretained(view).toOpaque()
+            return ogre_mobile_attach_surface(h, viewPtr, width, height) == 0
+        }
     }
 
     public func pause() {
-        if let h = handle { ogre_mobile_pause(h) }
+        withHandle(()) { h in ogre_mobile_pause(h) }
     }
 
     public func resume() {
-        if let h = handle { ogre_mobile_resume(h) }
+        withHandle(()) { h in ogre_mobile_resume(h) }
     }
 
     public func detachSurface() {
-        if let h = handle { ogre_mobile_detach_surface(h) }
+        withHandle(()) { h in ogre_mobile_detach_surface(h) }
     }
 
     public func resize(logicalWidth: UInt32, logicalHeight: UInt32, dpr: Float) {
-        if let h = handle { ogre_mobile_resize(h, logicalWidth, logicalHeight, dpr) }
+        withHandle(()) { h in ogre_mobile_resize(h, logicalWidth, logicalHeight, dpr) }
     }
 
     public func orbitCamera(deltaYaw: Float, deltaPitch: Float, zoomDelta: Float) {
-        if let h = handle { ogre_mobile_orbit_camera(h, deltaYaw, deltaPitch, zoomDelta) }
+        withHandle(()) { h in ogre_mobile_orbit_camera(h, deltaYaw, deltaPitch, zoomDelta) }
     }
 
     public func loadOgreMaterial(script: String) -> Int32 {
-        guard let h = handle else { return -1 }
-        return script.withCString { ogre_mobile_load_ogre_material(h, $0) }
+        withHandle(-1) { h in
+            script.withCString { ogre_mobile_load_ogre_material(h, $0) }
+        }
     }
 
     public func loadGltf(data: Data) -> Int32 {
-        guard let h = handle else { return -1 }
-        return data.withUnsafeBytes { rawBuf in
-            guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return ogre_mobile_load_gltf(h, ptr, data.count)
+        withHandle(-1) { h in
+            data.withUnsafeBytes { rawBuf in
+                guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                return ogre_mobile_load_gltf(h, ptr, data.count)
+            }
         }
     }
 
     /// Loads a `.glb` asset and automatically decodes all embedded PNG/JPEG textures via CoreGraphics,
     /// preserving each texture's sRGB vs. linear color space before uploading to Metal.
+    ///
+    /// Atomically drains and clears the native pending-image queue under `lock` so concurrent calls
+    /// or `destroy()` cannot race on shared native state.
     @discardableResult
     public func loadGltfWithTextures(data: Data) -> Int32 {
-        let meshCount = loadGltf(data: data)
-        guard meshCount >= 0, let h = handle else { return meshCount }
-        let pending = ogre_mobile_pending_image_count(h)
-        defer {
+        var batch: [PendingImageItem] = []
+        let meshCount: Int32 = withHandle(-1) { h in
+            let loaded = data.withUnsafeBytes { rawBuf -> Int32 in
+                guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                return ogre_mobile_load_gltf(h, ptr, data.count)
+            }
+            guard loaded >= 0 else { return loaded }
+            let pending = ogre_mobile_pending_image_count(h)
             if pending > 0 {
-                ogre_mobile_clear_pending_images(h)
+                defer { ogre_mobile_clear_pending_images(h) }
+                for idx in 0..<pending {
+                    let texId = ogre_mobile_pending_image_tex_id(h, idx)
+                    let srgb = ogre_mobile_pending_image_is_srgb(h, idx)
+                    let byteLen = ogre_mobile_pending_image_len(h, idx)
+                    guard texId >= 0, byteLen > 0 else { continue }
+                    var encoded = Data(count: byteLen)
+                    let copied = encoded.withUnsafeMutableBytes { rawBuf -> Int in
+                        guard let dst = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                        return ogre_mobile_copy_pending_image_bytes(h, idx, dst, byteLen)
+                    }
+                    if copied == byteLen {
+                        batch.append(PendingImageItem(texId: UInt32(texId), srgb: srgb, encoded: encoded))
+                    }
+                }
             }
+            return loaded
         }
-        for idx in 0..<pending {
-            let texId = ogre_mobile_pending_image_tex_id(h, idx)
-            let srgb = ogre_mobile_pending_image_is_srgb(h, idx)
-            let byteLen = ogre_mobile_pending_image_len(h, idx)
-            guard texId >= 0, byteLen > 0 else { continue }
-            var encoded = Data(count: byteLen)
-            let copied = encoded.withUnsafeMutableBytes { rawBuf -> Int in
-                guard let dst = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return ogre_mobile_copy_pending_image_bytes(h, idx, dst, byteLen)
-            }
-            guard copied == byteLen, let cgImg = UIImage(data: encoded)?.cgImage else { continue }
+        guard meshCount >= 0 else { return meshCount }
+
+        for item in batch {
+            guard let cgImg = UIImage(data: item.encoded)?.cgImage else { continue }
             let width = cgImg.width
             let height = cgImg.height
             guard width > 0, height > 0 else { continue }
@@ -115,11 +153,11 @@ public final class OgreMobileEngine {
                     }
                 }
                 replaceTextureRgba(
-                    textureId: UInt32(texId),
+                    textureId: item.texId,
                     width: UInt32(width),
                     height: UInt32(height),
                     rgbaData: rgba,
-                    srgb: srgb
+                    srgb: item.srgb
                 )
             }
         }
@@ -133,46 +171,45 @@ public final class OgreMobileEngine {
         bloom: Float = 0.22,
         fxaa: Bool = true
     ) {
-        if let h = handle {
+        withHandle(()) { h in
             ogre_mobile_set_compositor(h, shadows, toneMapping, exposure, bloom, fxaa)
         }
     }
 
     /// Switches Split-Sum HDRI preset (`0 = Studio`, `1 = Sunset`, `2 = Night`).
     public func setEnvironmentPreset(_ preset: UInt32) {
-        if let h = handle { ogre_mobile_set_environment(h, preset) }
+        withHandle(()) { h in ogre_mobile_set_environment(h, preset) }
     }
 
     public func loadHdrEnvironment(data: Data) -> Int32 {
-        guard let h = handle else { return -1 }
-        return data.withUnsafeBytes { rawBuf in
-            guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return ogre_mobile_load_hdr_environment(h, ptr, data.count)
+        withHandle(-1) { h in
+            data.withUnsafeBytes { rawBuf in
+                guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                return ogre_mobile_load_hdr_environment(h, ptr, data.count)
+            }
         }
     }
 
     public func loadKtx2Texture(data: Data) -> Int32 {
-        guard let h = handle else { return -1 }
-        return data.withUnsafeBytes { rawBuf in
-            guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return ogre_mobile_load_ktx2_texture(h, ptr, data.count)
+        withHandle(-1) { h in
+            data.withUnsafeBytes { rawBuf in
+                guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                return ogre_mobile_load_ktx2_texture(h, ptr, data.count)
+            }
         }
     }
 
     @discardableResult
     public func playAnimation(clipIndex: UInt32, blendDurationSec: Float = 0.35) -> Int32 {
-        guard let h = handle else { return -1 }
-        return ogre_mobile_play_animation(h, clipIndex, blendDurationSec)
+        withHandle(-1) { h in ogre_mobile_play_animation(h, clipIndex, blendDurationSec) }
     }
 
     public func pickScreenPoint(normX: Float, normY: Float) -> UInt64 {
-        guard let h = handle else { return 0 }
-        return ogre_mobile_pick_screen_point(h, normX, normY)
+        withHandle(0) { h in ogre_mobile_pick_screen_point(h, normX, normY) }
     }
 
     public func pendingImageCount() -> UInt32 {
-        guard let h = handle else { return 0 }
-        return ogre_mobile_pending_image_count(h)
+        withHandle(0) { h in ogre_mobile_pending_image_count(h) }
     }
 
     @discardableResult
@@ -183,21 +220,21 @@ public final class OgreMobileEngine {
         rgbaData: Data,
         srgb: Bool = true
     ) -> Int32 {
-        guard let h = handle else { return -1 }
-        return rgbaData.withUnsafeBytes { rawBuf in
-            guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return ogre_mobile_replace_texture_rgba(h, textureId, width, height, ptr, rgbaData.count, srgb)
+        withHandle(-1) { h in
+            rgbaData.withUnsafeBytes { rawBuf in
+                guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                return ogre_mobile_replace_texture_rgba(h, textureId, width, height, ptr, rgbaData.count, srgb)
+            }
         }
     }
 
     public func setDebugDraw(wireframeAabb: Bool, lightGizmos: Bool) {
-        if let h = handle { ogre_mobile_set_debug_draw(h, wireframeAabb, lightGizmos) }
+        withHandle(()) { h in ogre_mobile_set_debug_draw(h, wireframeAabb, lightGizmos) }
     }
 
     @discardableResult
     public func loadOgreCompositor(script: String) -> Int32 {
-        guard let h = handle else { return -1 }
-        return script.withCString { ogre_mobile_load_ogre_compositor(h, $0) }
+        withHandle(-1) { h in script.withCString { ogre_mobile_load_ogre_compositor(h, $0) } }
     }
 
     @discardableResult
@@ -208,27 +245,36 @@ public final class OgreMobileEngine {
         z: Float = 0,
         materialId: UInt32 = 1
     ) -> Int32 {
-        guard let h = handle else { return -1 }
-        return script.withCString { ogre_mobile_load_ogre_particle(h, $0, x, y, z, materialId) }
+        withHandle(-1) { h in
+            script.withCString { ogre_mobile_load_ogre_particle(h, $0, x, y, z, materialId) }
+        }
     }
 
     @discardableResult
     public func gcGpuResources() -> UInt32 {
-        guard let h = handle else { return 0 }
-        return ogre_mobile_gc_gpu_resources(h)
+        withHandle(0) { h in ogre_mobile_gc_gpu_resources(h) }
     }
 
     @discardableResult
     public func renderOneFrame() -> UInt32 {
-        guard let h = handle else { return 0 }
-        return ogre_mobile_render_frame(h)
+        withHandle(0) { h in ogre_mobile_render_frame(h) }
+    }
+
+    /// Explicitly destroys the underlying native engine handle in a thread-safe manner.
+    /// Idempotent and safe to call before `deinit`.
+    public func destroy() {
+        lock.lock()
+        let h = handle
+        handle = nil
+        if let ptr = h {
+            ogre_mobile_detach_surface(ptr)
+            ogre_mobile_destroy(ptr)
+        }
+        lock.unlock()
     }
 
     deinit {
-        if let h = handle {
-            ogre_mobile_destroy(h)
-            handle = nil
-        }
+        destroy()
     }
 }
 

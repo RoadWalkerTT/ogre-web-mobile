@@ -1,5 +1,12 @@
 import { SceneNode } from "./scene-node.js";
-import type { RayPickHit, WasmEngineBridge } from "./types.js";
+import type { GltfTextureLoadOptions, RayPickHit, WasmEngineBridge } from "./types.js";
+
+interface DrainedEmbeddedImage {
+  readonly texId: number;
+  readonly mime: string;
+  readonly srgb: boolean;
+  readonly encoded: Uint8Array;
+}
 
 /**
  * Classic OGRE SceneManager facade managing scene hierarchy and asset ingestion.
@@ -8,10 +15,16 @@ export class SceneManager {
   readonly name: string;
   private readonly bridge: WasmEngineBridge;
   private readonly rootNode: SceneNode;
+  private readonly isDisposed: () => boolean;
 
-  constructor(bridge: WasmEngineBridge, name: string) {
+  constructor(
+    bridge: WasmEngineBridge,
+    name: string,
+    isDisposed: () => boolean = () => false
+  ) {
     this.bridge = bridge;
     this.name = name;
+    this.isDisposed = isDisposed;
     this.rootNode = new SceneNode(bridge, bridge.root_scene_node(), "RootSceneNode");
   }
 
@@ -113,48 +126,92 @@ export class SceneManager {
   /**
    * Loads a `.glb` asset and automatically decodes all embedded PNG/JPEG/WebP textures via
    * native browser `createImageBitmap`, uploading them directly to their reserved GPU texture slots.
+   *
+   * Safe for concurrent `Promise.all` calls: drains and clears the WASM pending-image queue
+   * synchronously before yielding to async image decoding so parallel imports never collide.
    */
   async loadGltfWithTextures(
     bytes: Uint8Array,
-    parent: SceneNode = this.rootNode
+    parent: SceneNode = this.rootNode,
+    options: GltfTextureLoadOptions = {}
   ): Promise<number> {
+    if (this.isDisposed()) {
+      throw new Error("Cannot load glTF asset into a disposed OgreRoot");
+    }
+
     const meshCount = this.bridge.instantiate_gltf_bytes(parent.handle, bytes);
     const pending = this.bridge.pending_embedded_image_count();
-    const canDecode =
-      pending > 0 &&
-      typeof createImageBitmap === "function" &&
-      (typeof document !== "undefined" || typeof OffscreenCanvas !== "undefined");
-    if (canDecode) {
+    const batch: DrainedEmbeddedImage[] = [];
+
+    if (pending > 0) {
       try {
         for (let i = 0; i < pending; i++) {
           const meta = this.bridge.pending_embedded_image_meta(i);
-          const [idStr, mime, srgbFlag] = meta.split("|");
-          const texId = Number(idStr);
-          const srgb = srgbFlag !== "0";
+          const firstSep = meta.indexOf("|");
+          const lastSep = meta.lastIndexOf("|");
+          if (firstSep < 0 || lastSep <= firstSep) continue;
+          const texId = Number(meta.slice(0, firstSep));
+          const mime = meta.slice(firstSep + 1, lastSep);
+          const srgb = meta.slice(lastSep + 1) !== "0";
           const encoded = this.bridge.pending_embedded_image_bytes(i);
           if (!Number.isFinite(texId) || encoded.byteLength === 0) continue;
-          try {
-            const safeCopy = new Uint8Array(encoded);
-            const blob = new Blob([safeCopy], { type: mime || "image/png" });
-            const bitmap = await createImageBitmap(blob);
-            try {
-              const rgba = this.readImageBitmapRgba(bitmap);
-              if (rgba) {
-                this.bridge.replace_texture_rgba(texId, bitmap.width, bitmap.height, rgba, srgb);
-              }
-            } finally {
-              bitmap.close();
-            }
-          } catch {
-            // Skip individual corrupt embedded images while keeping remaining textures intact.
-          }
+          batch.push({ texId, mime, srgb, encoded: new Uint8Array(encoded) });
         }
       } finally {
+        // Synchronously clear the shared WASM queue before any `await` so overlapping
+        // `loadGltfWithTextures` calls receive strictly isolated batches.
         this.bridge.clear_pending_embedded_images();
       }
-    } else if (pending > 0) {
-      this.bridge.clear_pending_embedded_images();
     }
+
+    const canDecode =
+      batch.length > 0 &&
+      typeof createImageBitmap === "function" &&
+      (typeof document !== "undefined" || typeof OffscreenCanvas !== "undefined");
+    if (!canDecode) {
+      return meshCount;
+    }
+
+    const decodeErrors: { texId: number; error: unknown }[] = [];
+    for (const item of batch) {
+      if (this.isDisposed()) {
+        break;
+      }
+      try {
+        const safeCopy = new Uint8Array(item.encoded);
+        const blob = new Blob([safeCopy], { type: item.mime || "image/png" });
+        const bitmap = await createImageBitmap(blob);
+        try {
+          if (this.isDisposed()) {
+            break;
+          }
+          const rgba = this.readImageBitmapRgba(bitmap);
+          if (!rgba) {
+            throw new Error(`Failed to extract RGBA pixels for texture #${item.texId}`);
+          }
+          this.bridge.replace_texture_rgba(
+            item.texId,
+            bitmap.width,
+            bitmap.height,
+            rgba,
+            item.srgb
+          );
+        } finally {
+          bitmap.close();
+        }
+      } catch (err) {
+        decodeErrors.push({ texId: item.texId, error: err });
+        options.onTextureError?.(item.texId, err);
+      }
+    }
+
+    if (decodeErrors.length > 0 && options.strictTextures) {
+      const summary = decodeErrors
+        .map((d) => `#${d.texId} (${d.error instanceof Error ? d.error.message : String(d.error)})`)
+        .join(", ");
+      throw new Error(`Failed to decode embedded glTF textures: ${summary}`);
+    }
+
     return meshCount;
   }
 
@@ -197,13 +254,31 @@ export class SceneManager {
   pickEntityAtScreen(normX: number, normY: number): RayPickHit | null {
     const raw = this.bridge.pick_entity_at_screen(normX, normY);
     if (!raw) return null;
-    const [name, handleStr, distStr] = raw.split("|");
-    if (!name || !handleStr) return null;
-    return {
-      name,
-      entityHandle: BigInt(handleStr),
-      distance: Number(distStr ?? "0"),
-    };
+    try {
+      const parsed = JSON.parse(raw) as {
+        name?: unknown;
+        entity?: unknown;
+        distance?: unknown;
+      };
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        typeof parsed.name !== "string" ||
+        typeof parsed.entity !== "string" ||
+        !/^\d+$/.test(parsed.entity) ||
+        typeof parsed.distance !== "number" ||
+        !Number.isFinite(parsed.distance)
+      ) {
+        return null;
+      }
+      return {
+        name: parsed.name,
+        entityHandle: BigInt(parsed.entity),
+        distance: parsed.distance,
+      };
+    } catch {
+      return null;
+    }
   }
 
   loadOgreCompositorScript(script: string): string {
