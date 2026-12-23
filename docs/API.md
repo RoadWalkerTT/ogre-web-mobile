@@ -53,4 +53,20 @@
 
 ### 2. Android（Kotlin / JNI `:ogre-sdk` 多 ABI `.aar`）
 透過 `org.ogrewm.mobile.OgreSurfaceView`（[OgreSurfaceView.kt](../apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt)）經由 [android_jni.rs](../crates/ogre-mobile/src/android_jni.rs) 綁定 `ANativeWindow*` 與單一後端順序探測（Vulkan 優先、OpenGL ES 3.0 降級）：
-* 完整對齊上述生命週期（`onActivityPause` / `onActivityResume` / `releaseEngine`）、觸控與拾取（`onEntityPicked` / `pickScreenPoint`）、環境與動畫（`setEnvironmentPreset` / `playAnimation`）、glTF 與貼圖替換（`loadGltf` / `pendingImageCount` / `replaceTextureRgba` / `loadHdrEnvironment` / `loadKtx2Texture`）、OGRE 腳本（`loadOgreMaterial` / `loadOgreCompositor` / `loadOgreParticle`），以及 `setDebugDraw` 與 `gcGpuResources`。
+* 完整對齊上述生命週期（`onActivityPause` / `onActivityResume` / `releaseEngine`）、觸控與拾取（`onEntityPicked` / `pickScreenPoint`）、環境與動畫（`setEnvironmentPreset` / `playAnimation` / `playSkeletonAnimation`）、glTF 與貼圖替換（`loadGltf` / `loadGltfWithTextures` / `pendingImageCount` / `replaceTextureRgba` / `loadHdrEnvironment` / `loadKtx2Texture`）、OGRE 腳本（`loadOgreMaterial` / `loadOgreCompositor` / `loadOgreParticle`），以及 `setDebugDraw` 與 `gcGpuResources`。
+
+---
+
+## 四、 資產匯入預算與 glTF 2.0 支援矩陣
+
+1. **單次匯入資源預算（配置前 Preflight 驗證）**：
+   * Radiance `.hdr`：預設解碼預算 `64 MiB`（`DEFAULT_HDR_MAX_DECODED_BYTES`），支援透過 `parse_radiance_hdr_with_budget` 自訂上限；截斷或超額檔案於零像素配置前即拒絕。
+   * glTF 2.0 / `.glb`：頂點上限 `2,000,000`、索引上限 `6,000,000`、總解碼預算 `128 MiB`、內嵌影像總編碼上限 `128 MiB`、節點數上限 `65,536`、階層深度上限 `16,384`、實例化實體上限 `65,536`、單 Primitive Morph Targets 上限 `64`、動畫關鍵幀上限 `1,000,000`。
+   * OGRE 二進位 `.mesh`：Submesh 上限 `256`、累計頂點 `2,000,000`、索引 `6,000,000`、解碼位元組 `128 MiB`，共用頂點依各 Submesh 實引用索引壓縮。
+   * 瀏覽器與行動端解碼貼圖預算：單張上限 `4096 x 4096` 像素、單次匯入累計解碼 RGBA 上限 `128 MiB`。
+2. **glTF 2.0 功能支援與明確拒絕項目**：
+   * **完整支援**：選定場景（`default_scene` 或首個場景）父優先層級、獨立預設 PBR 材質、`KHR_materials_clearcoat`、sRGB / Linear 內嵌 PNG / JPEG / WebP 紋理、`Triangles` / `TriangleStrip` / `TriangleFan` 拓撲、多骨架隔離固定槽位動畫（`LINEAR` 與 `STEP` 插值）與單骨架指定播放（`playSkeletonAnimation`）。
+   * **明確拒絕（回傳結構化錯誤而非靜默損毀）**：循環或多重父節點圖、`Points` / `Lines` / `LineLoop` / `LineStrip` 拓撲、`CUBICSPLINE` 插值、非關節節點變換動畫與 Morph 權重動畫。
+3. **WebGPU 晚失敗降級與行動端執行緒契約**：
+   * `OgreRoot.create` 支援 `createFallbackCanvas`（及 DOM 掛載畫布自動原地替換）並公開實際活躍畫布 `root.canvas`；`OgreOffscreenWorkerClient` 支援 `recreateCanvas` 自動回應 `fallback_required` 並以新 `OffscreenCanvas` 啟動 WebGL 2；嚴格 `preferredBackend: "webgpu"` 絕不降級。
+   * Android `OgreSurfaceView` 以 `nativeLock` 搭配單調遞增 `engineGeneration` 保護所有 JNI 呼叫與非同步貼圖寫回；iOS `OgreMobileEngine` 以 `NSLock` 保護全部 C ABI 呼叫並於解碼期間遭 `destroy()` 時回傳 `-1`。

@@ -220,7 +220,7 @@ impl TransformStorage {
     pub fn format_tree_summary(&self, max_lines: usize) -> String {
         let mut lines = Vec::new();
         let limit = max_lines.max(1);
-        self.append_tree_lines(0, 0, limit, &mut lines);
+        self.append_tree_lines_iterative(limit, &mut lines);
         let total = self.active_node_count();
         if total > lines.len() {
             lines.push(format!("... (+{} more nodes)", total - lines.len()));
@@ -228,23 +228,37 @@ impl TransformStorage {
         lines.join("\n")
     }
 
-    fn append_tree_lines(&self, idx: usize, depth: usize, limit: usize, out: &mut Vec<String>) {
-        if out.len() >= limit || idx >= self.alive.len() || !self.alive[idx] {
+    fn append_tree_lines_iterative(&self, limit: usize, out: &mut Vec<String>) {
+        if self.alive.is_empty() || !self.alive[0] {
             return;
         }
-        let prefix = if depth == 0 {
-            String::new()
-        } else {
-            format!("{}|- ", "  ".repeat(depth - 1))
-        };
-        out.push(format!("{}{} (#{})", prefix, self.names[idx], idx));
-        let target = Some(idx as u32);
-        for (child_idx, parent) in self.parents.iter().enumerate() {
+        // Build O(N) children adjacency list so formatting deep/large hierarchies never overflows
+        // the call stack and runs in linear time.
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); self.alive.len()];
+        for (idx, parent) in self.parents.iter().enumerate() {
+            if self.alive[idx] {
+                if let Some(p) = *parent {
+                    let p_usize = p as usize;
+                    if p_usize < children.len() {
+                        children[p_usize].push(idx);
+                    }
+                }
+            }
+        }
+
+        let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+        while let Some((idx, depth)) = stack.pop() {
             if out.len() >= limit {
                 break;
             }
-            if self.alive[child_idx] && *parent == target {
-                self.append_tree_lines(child_idx, depth + 1, limit, out);
+            let prefix = if depth == 0 {
+                String::new()
+            } else {
+                format!("{}|- ", "  ".repeat(depth - 1))
+            };
+            out.push(format!("{}{} (#{})", prefix, self.names[idx], idx));
+            for &child_idx in children[idx].iter().rev() {
+                stack.push((child_idx, depth + 1));
             }
         }
     }
@@ -284,25 +298,32 @@ impl TransformStorage {
             return 0;
         }
 
-        let mut updated = 0usize;
-        let parent_world = if let Some(parent_idx) = self.parents[idx] {
-            let p_idx = parent_idx as usize;
-            if self.dirty[p_idx] {
-                updated += self.resolve_node_world(p_idx);
+        // Collect dirty ancestor chain iteratively and evaluate top-down so arbitrarily deep
+        // hierarchies (e.g. 8,192+ chained nodes in WASM) never overflow the call stack.
+        let mut chain = Vec::new();
+        let mut cursor = Some(idx);
+        while let Some(c) = cursor {
+            if !self.dirty[c] {
+                break;
             }
-            self.world_matrices[p_idx]
-        } else {
-            Mat4::IDENTITY
-        };
+            chain.push(c);
+            cursor = self.parents[c].map(|p| p as usize);
+        }
 
-        let local = Mat4::from_scale_rotation_translation(
-            self.local_scales[idx],
-            self.local_rotations[idx],
-            self.local_positions[idx],
-        );
-        self.world_matrices[idx] = parent_world * local;
-        self.dirty[idx] = false;
-        updated + 1
+        let updated = chain.len();
+        for node_idx in chain.into_iter().rev() {
+            let parent_world = self.parents[node_idx]
+                .map(|p| self.world_matrices[p as usize])
+                .unwrap_or(Mat4::IDENTITY);
+            let local = Mat4::from_scale_rotation_translation(
+                self.local_scales[node_idx],
+                self.local_rotations[node_idx],
+                self.local_positions[node_idx],
+            );
+            self.world_matrices[node_idx] = parent_world * local;
+            self.dirty[node_idx] = false;
+        }
+        updated
     }
 }
 
@@ -394,5 +415,28 @@ mod tests {
             .unwrap()
             .transform_point3(Vec3::ZERO);
         assert!((c_pos - Vec3::new(0.0, 2.0, 3.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn resolves_and_formats_8192_deep_hierarchy_iteratively_without_stack_overflow() {
+        let mut storage = TransformStorage::new();
+        let mut parent = storage.root_handle();
+        for i in 0..8_192 {
+            let child = storage.create_child(parent, format!("N_{i}")).unwrap();
+            storage
+                .set_position(child, Vec3::new(1.0, 0.0, 0.0))
+                .unwrap();
+            parent = child;
+        }
+        let updated = storage.update_world_transforms();
+        assert_eq!(updated, 8_193);
+        let tip = storage
+            .world_matrix(parent)
+            .unwrap()
+            .transform_point3(Vec3::ZERO);
+        assert!((tip.x - 8_192.0).abs() < 1e-2);
+        let summary = storage.format_tree_summary(16);
+        assert!(summary.contains("RootSceneNode"));
+        assert!(summary.contains("more nodes"));
     }
 }

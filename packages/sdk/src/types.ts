@@ -58,6 +58,12 @@ export interface EngineOptions {
   loadWebGpuWasm?: () => Promise<WasmModuleExports>;
   /** Loader for the WebGL 2 fallback WASM bundle (`@ogre-wm/sdk/wasm-webgl`). */
   loadWebGlWasm?: () => Promise<WasmModuleExports>;
+  /**
+   * Optional factory invoked in `"auto"` mode if a WebGPU attempt fails after touching the canvas,
+   * returning a fresh untainted `<canvas>` for WebGL 2 initialization.
+   * When omitted for a DOM-attached canvas, `OgreRoot.create` automatically swaps a fresh clone in place.
+   */
+  createFallbackCanvas?: (failedCanvas: HTMLCanvasElement) => HTMLCanvasElement;
 }
 
 /**
@@ -141,6 +147,12 @@ export interface WasmEngineBridge {
     materialId: number
   ): bigint;
   play_animation(clipIndex: number, blendDurationSec: number): boolean;
+  skeleton_count(): number;
+  play_skeleton_animation(
+    skinSlot: number,
+    clipIndex: number,
+    blendDurationSec: number
+  ): boolean;
   step_animation(dtSec: number): number;
   load_hdr_environment(bytes: Uint8Array): void;
   load_ktx2_texture(name: string, bytes: Uint8Array): number;
@@ -179,10 +191,14 @@ export interface RayPickHit {
 }
 
 export interface GltfTextureLoadOptions {
-  /** Invoked when an embedded glTF image fails to decode or upload. */
+  /** Invoked when an embedded glTF image fails to decode, exceeds pixel budgets, or cannot be decoded. */
   onTextureError?: (textureId: number, error: unknown) => void;
-  /** When true, rejects `loadGltfWithTextures` if any embedded texture fails to decode. */
+  /** When true, rejects `loadGltfWithTextures` if any embedded texture fails or decoding is unavailable. */
   strictTextures?: boolean;
+  /** Maximum decoded pixels per texture (default: 4096 * 4096). */
+  maxDecodedTexturePixels?: number;
+  /** Maximum cumulative decoded RGBA bytes per import (default: 128 MiB). */
+  maxTotalDecodedTextureBytes?: number;
 }
 
 export interface FrameStats {

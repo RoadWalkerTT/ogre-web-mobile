@@ -950,6 +950,45 @@ pub unsafe extern "C" fn ogre_mobile_play_animation(
     }
 }
 
+/// Plays or cross-fades a specific skeleton (`skin_slot` is 1-based) to `clip_index`.
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_play_skeleton_animation(
+    engine: *mut MobileEngineHandle,
+    skin_slot: u32,
+    clip_index: u32,
+    blend_duration_sec: f32,
+) -> i32 {
+    if engine.is_null() {
+        return -1;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    let Some(slot_idx) = skin_slot.checked_sub(1).map(|v| v as usize) else {
+        return -2;
+    };
+    let Some((_, clips, player)) = handle.skeletons.get_mut(slot_idx) else {
+        return -2;
+    };
+    let idx = clip_index as usize;
+    if idx >= clips.len() {
+        return -2;
+    }
+    let blend = if blend_duration_sec.is_finite() {
+        blend_duration_sec.max(0.0)
+    } else {
+        0.0
+    };
+    if blend > 0.0 {
+        player.blend_to(idx, blend);
+    } else {
+        player.play(idx, true);
+    }
+    0
+}
+
 /// Casts a picking ray through normalized screen coordinates (`[0, 1]`) and returns the hit
 /// entity's 64-bit handle (`0` if no entity was hit).
 ///
