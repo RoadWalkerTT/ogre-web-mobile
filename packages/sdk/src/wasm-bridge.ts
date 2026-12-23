@@ -159,12 +159,17 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
   >();
   private nextNodeId = 1n;
   private nextEntityId = 1n;
+  private meshCount = 1;
   private materialCount = 1;
   private textureCount = 2;
+  private skeletonCount = 1;
   private lastDrawCalls = 0;
   private lastInstanceCount = 0;
   private cameraPosition: [number, number, number] = [0, 2, 6];
   private cameraTarget: [number, number, number] = [0, 0, 0];
+  private nextImportId = 1n;
+  private lastImportId = 0n;
+  private readonly gltfImports = new Map<bigint, { roots: bigint[]; bytes: number }>();
 
   constructor(_sceneName: string, _width: number, _height: number) {
     this.nodes.set(0n, {
@@ -328,8 +333,18 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
     if (bytes.byteLength < 12) {
       throw new Error("Invalid glTF/GLB buffer: payload shorter than 12-byte header");
     }
+    if (this.residentBytes + bytes.byteLength > this.maxResidentBytes) {
+      throw new Error(
+        `engine resident asset budget exceeded (${this.residentBytes + bytes.byteLength} > ${this.maxResidentBytes} bytes)`
+      );
+    }
     const node = this.create_child_scene_node(parentRaw, "GltfRoot");
     this.create_entity_and_attach("GltfMesh", 0, 0, node);
+    this.lastSpawnedGltfRoots = [node];
+    const id = this.nextImportId++;
+    this.lastImportId = id;
+    this.residentBytes += bytes.byteLength;
+    this.gltfImports.set(id, { roots: [node], bytes: bytes.byteLength });
     return 1;
   }
 
@@ -356,9 +371,11 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
     rgba: Uint8Array,
     _srgb: boolean
   ): void {
-    if (width <= 0 || height <= 0 || rgba.byteLength < width * height * 4) {
+    const expected = width * height * 4;
+    if (width <= 0 || height <= 0 || rgba.byteLength < expected) {
       throw new Error("Invalid RGBA replacement buffer");
     }
+    this.residentDecodedTexBytes += expected;
   }
 
   set_entity_cast_shadows(entityRaw: bigint, _castShadows: boolean): boolean {
@@ -398,7 +415,7 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
   }
 
   skeleton_count(): number {
-    return 1;
+    return this.skeletonCount;
   }
 
   play_skeleton_animation(
@@ -446,12 +463,31 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
 
   private lastSpawnedGltfRoots: bigint[] = [];
   private residentBytes = 0;
+  private residentDecodedTexBytes = 0;
   private maxResidentBytes = 256 * 1024 * 1024;
 
   take_last_gltf_spawned_root_nodes(): bigint[] {
     const out = this.lastSpawnedGltfRoots.slice();
     this.lastSpawnedGltfRoots.length = 0;
     return out;
+  }
+
+  take_last_gltf_import_id(): bigint {
+    const id = this.lastImportId;
+    this.lastImportId = 0n;
+    return id;
+  }
+
+  rollback_gltf_import(importId: bigint): number {
+    const rec = this.gltfImports.get(importId);
+    if (!rec) return 0;
+    this.gltfImports.delete(importId);
+    let removed = 0;
+    for (const r of rec.roots) {
+      removed += this.destroy_node_subtree(r);
+    }
+    this.residentBytes = Math.max(0, this.residentBytes - rec.bytes);
+    return removed;
   }
 
   destroy_node_subtree(nodeRaw: bigint): number {
@@ -487,6 +523,22 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
 
   resident_asset_bytes(): number {
     return this.residentBytes;
+  }
+
+  resident_decoded_texture_bytes(): number {
+    return this.residentDecodedTexBytes;
+  }
+
+  active_mesh_count(): number {
+    return this.meshCount;
+  }
+
+  active_material_count(): number {
+    return this.materialCount;
+  }
+
+  active_texture_count(): number {
+    return this.textureCount;
   }
 
   load_ogre_compositor_script(script: string): string {
@@ -571,6 +623,10 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
 
   last_culled_count(): number {
     return 0;
+  }
+
+  free(): void {
+    // No-op in headless fallback mode.
   }
 
   getCameraState(): { position: [number, number, number]; target: [number, number, number] } {

@@ -51,6 +51,7 @@ export function mountOgreForReact(
   let disposed = false;
   let activeCanvas = canvas;
   let replacedByDefaultDomSwap = false;
+  let notifiedCanvasReplacement = false;
   let root: OgreRoot | null = null;
   let orbit: OrbitCameraController | null = null;
   let resizeObserver: ResizeObserver | null = null;
@@ -87,37 +88,68 @@ export function mountOgreForReact(
   };
 
   const restoreDefaultDomReplacementIfNeeded = () => {
-    if (
-      replacedByDefaultDomSwap &&
-      activeCanvas !== canvas &&
-      activeCanvas.parentNode
-    ) {
-      try {
-        activeCanvas.parentNode.replaceChild(canvas, activeCanvas);
-      } catch {
-        // Parent may already have been detached by host teardown.
+    if (replacedByDefaultDomSwap && activeCanvas !== canvas) {
+      const previous = activeCanvas;
+      if (previous.parentNode) {
+        try {
+          previous.parentNode.replaceChild(canvas, previous);
+        } catch {
+          // Parent may already have been detached by host teardown.
+        }
       }
       activeCanvas = canvas;
       replacedByDefaultDomSwap = false;
+      if (notifiedCanvasReplacement) {
+        notifiedCanvasReplacement = false;
+        try {
+          options.onCanvasReplaced?.(canvas, previous);
+        } catch {
+          // Ignore host ref-sync callback exceptions during teardown/restoration.
+        }
+      }
     }
   };
 
+  const cleanupResources = (createdCandidate?: OgreRoot | null) => {
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    if (typeof activeCanvas.removeEventListener === "function") {
+      activeCanvas.removeEventListener("pointerdown", onPointerDown);
+      activeCanvas.removeEventListener("pointerup", onPointerUp);
+    }
+    if (activeCanvas !== canvas && typeof canvas.removeEventListener === "function") {
+      canvas.removeEventListener("pointerdown", onPointerDown);
+      canvas.removeEventListener("pointerup", onPointerUp);
+    }
+    orbit?.dispose();
+    orbit = null;
+    const targetRoot = root ?? createdCandidate ?? null;
+    root = null;
+    targetRoot?.dispose();
+    restoreDefaultDomReplacementIfNeeded();
+  };
+
   const ready = (async (): Promise<OgreRoot | null> => {
+    let created: OgreRoot | null = null;
     try {
       syncSize();
-      const created = await OgreRoot.create({ ...options, canvas });
+      created = await OgreRoot.create({ ...options, canvas });
       const resolvedCanvas = created.canvas ?? canvas;
       if (resolvedCanvas !== activeCanvas) {
         activeCanvas = resolvedCanvas;
         replacedByDefaultDomSwap = !options.createFallbackCanvas;
       }
       if (disposed) {
-        created.dispose();
-        restoreDefaultDomReplacementIfNeeded();
+        cleanupResources(created);
         return null;
       }
       if (activeCanvas !== canvas) {
+        notifiedCanvasReplacement = true;
         options.onCanvasReplaced?.(activeCanvas, canvas);
+        if (disposed) {
+          cleanupResources(created);
+          return null;
+        }
       }
       root = created;
       syncSize();
@@ -133,6 +165,10 @@ export function mountOgreForReact(
         resizeObserver.observe(activeCanvas);
       }
       options.onReady?.(created);
+      if (disposed) {
+        cleanupResources(created);
+        return null;
+      }
       created.startRenderingLoop((stats, dt) => {
         if (!disposed) {
           options.onFrame?.(stats, dt);
@@ -140,6 +176,7 @@ export function mountOgreForReact(
       });
       return created;
     } catch (err) {
+      cleanupResources(created);
       if (!disposed) {
         options.onError?.(err);
       }
@@ -154,21 +191,7 @@ export function mountOgreForReact(
     },
     dispose() {
       disposed = true;
-      resizeObserver?.disconnect();
-      resizeObserver = null;
-      if (typeof activeCanvas.removeEventListener === "function") {
-        activeCanvas.removeEventListener("pointerdown", onPointerDown);
-        activeCanvas.removeEventListener("pointerup", onPointerUp);
-      }
-      if (activeCanvas !== canvas && typeof canvas.removeEventListener === "function") {
-        canvas.removeEventListener("pointerdown", onPointerDown);
-        canvas.removeEventListener("pointerup", onPointerUp);
-      }
-      orbit?.dispose();
-      orbit = null;
-      root?.dispose();
-      root = null;
-      restoreDefaultDomReplacementIfNeeded();
+      cleanupResources();
     },
   };
 }

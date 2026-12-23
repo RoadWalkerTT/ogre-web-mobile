@@ -28,7 +28,7 @@ export function OgreViewport() {
 }
 ```
 
-> 若 WebGPU 於後期降級為 WebGL 2 並替換新畫布，轉接器會自動將軌道相機、射線拾取、`ResizeObserver` 與清除程序全數改綁至 `session.canvas`，並於 `dispose()` 還原預設 DOM 替換以避免框架卸載衝突；亦可使用 `createFallbackCanvas` 交由框架端接管畫布生命週期。
+> 若 WebGPU 於後期降級為 WebGL 2 並替換新畫布，轉接器會自動將軌道相機、射線拾取、`ResizeObserver` 與清除程序全數改綁至 `session.canvas`；預設 DOM 替換具交易性，當雙重後端皆失敗、`onReady` / `onCanvasReplaced` 拋錯或執行 `dispose()` 時皆會還原原畫布並透過 `onCanvasReplaced` 通知 ref 同步，避免孤兒節點或框架卸載衝突。若傳入自訂 `createFallbackCanvas`，其 DOM 生命週期與還原由框架端負責。
 
 ## 二、 Vue 3 整合
 

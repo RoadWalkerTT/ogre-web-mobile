@@ -962,6 +962,7 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
           };
         }
       };
+      // 4a) Unknown-format image rejects fail-closed BEFORE createImageBitmap by default.
       pendingCount = 1;
       pendingMeta = "2|image/x-custom|1";
       pendingBytes = new Uint8Array([1, 2, 3, 4]);
@@ -969,6 +970,21 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
         () =>
           sm.loadGltfWithTextures(new Uint8Array([1, 2, 3]), undefined, {
             strictTextures: true,
+            maxDecodedTexturePixels: 16,
+          }),
+        /Unsupported or unprobed image format/
+      );
+      assert.equal(decodeCalls, 0, "unknown image format must fail closed before decode by default");
+
+      // 4b) Explicit allowUnknownImageFormats: true decodes, enforces pixel budget, and closes bitmap.
+      pendingCount = 1;
+      pendingMeta = "2|image/x-custom|1";
+      pendingBytes = new Uint8Array([1, 2, 3, 4]);
+      await assert.rejects(
+        () =>
+          sm.loadGltfWithTextures(new Uint8Array([1, 2, 3]), undefined, {
+            strictTextures: true,
+            allowUnknownImageFormats: true,
             maxDecodedTexturePixels: 16,
           }),
         /exceeds decoded pixel budget/
@@ -1258,11 +1274,15 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
         roCallbacks[roCallbacks.length - 1]!();
         assert.deepEqual(lastResized, [800, 500]);
 
-        // Dispose detaches listeners from active canvas AND restores original node under default DOM swap
-        // so React / Vue framework unmount reconciliation succeeds cleanly.
+        // Dispose detaches listeners from active canvas, restores original node under default DOM swap,
+        // and notifies onCanvasReplaced so host refs stay synced with the restored original canvas.
         session.dispose();
         assert.strictEqual(parent.child, initial);
         assert.strictEqual(initial.parentNode, parent);
+        assert.strictEqual(session.canvas as unknown, initial);
+        assert.equal(replacedPairs.length, 2);
+        assert.strictEqual(replacedPairs[1]![0] as unknown, initial);
+        assert.strictEqual(replacedPairs[1]![1] as unknown, active);
         active.dispatch("pointerdown", { clientX: 320, clientY: 180, pointerId: 4 });
         active.dispatch("pointerup", { clientX: 320, clientY: 180, pointerId: 4 });
         assert.equal(picks, 1, `${kind}: disposed active canvas must not fire onPick`);
@@ -1270,6 +1290,226 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
 
       await runAdapterScenario("react");
       await runAdapterScenario("vue");
+
+      // Dual WebGPU + WebGL 2 failure, onReady throwing, mid-init dispose, StrictMode remount,
+      // and tainted restored canvas retry safety for both React and Vue mount helpers.
+      for (const kind of ["react", "vue"] as const) {
+        const mountFn = kind === "react" ? mountOgreForReact : mountOgreForVue;
+        const parent: FakeParentNode = {
+          child: null as unknown as FakeCanvasNode,
+          replaceChild(fresh, old) {
+            assert.strictEqual(parent.child, old);
+            old.parentNode = null;
+            fresh.parentNode = parent;
+            parent.child = fresh;
+            return old;
+          },
+        };
+        const initial = makeFakeCanvas(`${kind}-dualfail`, parent);
+        parent.child = initial;
+
+        // 1) Both WebGPU (post_surface) and replacement WebGL 2 fail: original canvas MUST be
+        //    restored transactionally with zero stranded replacement nodes and zero onCanvasReplaced calls.
+        const dualErrors: unknown[] = [];
+        const dualReplaced: unknown[] = [];
+        const dualSession = mountFn(initial as unknown as HTMLCanvasElement, {
+          preferredBackend: "auto",
+          onCanvasReplaced: (n, o) => dualReplaced.push([n, o]),
+          onError: (e) => dualErrors.push(e),
+          loadWebGpuWasm: async () => ({
+            default: async () => undefined,
+            WasmOgreEngine: Object.assign(
+              function () {
+                return new InMemoryEngineBridge("GpuFail", 640, 360);
+              } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+              {
+                create_with_canvas: async () => {
+                  throw new Error("[post_surface] WebGPU surface config failed");
+                },
+              }
+            ),
+          }),
+          loadWebGlWasm: async () => ({
+            default: async () => undefined,
+            WasmOgreEngine: Object.assign(
+              function () {
+                return new InMemoryEngineBridge("GlFail", 640, 360);
+              } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+              {
+                create_with_canvas: async () => {
+                  throw new Error("replacement GL init failed");
+                },
+              }
+            ),
+          }),
+        });
+
+        assert.equal(await dualSession.ready, null);
+        assert.equal(dualErrors.length, 1);
+        assert.equal(dualReplaced.length, 0);
+        assert.strictEqual(parent.child, initial, `${kind}: original canvas must be restored on dual failure`);
+        assert.strictEqual(initial.parentNode, parent);
+        assert.strictEqual(dualSession.canvas as unknown, initial);
+        dualSession.dispose();
+        assert.strictEqual(parent.child, initial);
+
+        // 2) Retrying WebGL 2 on that restored WebGPU-tainted canvas MUST replace it rather than
+        //    reusing the tainted canvas for a different context mode!
+        const webglSawCanvases: unknown[] = [];
+        const retrySession = mountFn(initial as unknown as HTMLCanvasElement, {
+          preferredBackend: "webgl2",
+          loadWebGlWasm: async () => ({
+            default: async () => undefined,
+            WasmOgreEngine: Object.assign(
+              function () {
+                return new InMemoryEngineBridge("GlRetry", 640, 360);
+              } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+              {
+                create_with_canvas: async (c: HTMLCanvasElement) => {
+                  webglSawCanvases.push(c);
+                  const b = new InMemoryEngineBridge("GlRetry", 640, 360);
+                  b.backend_name = () => "webgl2";
+                  return b;
+                },
+              }
+            ),
+          }),
+        });
+        const retryRoot = await retrySession.ready;
+        assert.ok(retryRoot !== null);
+        assert.equal(webglSawCanvases.length, 1);
+        assert.notStrictEqual(
+          webglSawCanvases[0],
+          initial,
+          `${kind}: restored WebGPU-tainted canvas must not be reused directly for WebGL 2`
+        );
+        retrySession.dispose();
+        assert.strictEqual(parent.child, initial);
+
+        // 3) onReady throwing after default DOM swap MUST dispose created root, detach listeners,
+        //    restore original canvas, and notify ref owner.
+        const freshInit = makeFakeCanvas(`${kind}-onready-throw`, parent);
+        parent.child = freshInit;
+        let freedCount = 0;
+        const onReadySwapLog: [unknown, unknown][] = [];
+        const onReadyErrors: unknown[] = [];
+        const throwSession = mountFn(freshInit as unknown as HTMLCanvasElement, {
+          preferredBackend: "auto",
+          onCanvasReplaced: (n, o) => onReadySwapLog.push([n, o]),
+          onReady: () => {
+            throw new Error("host onReady boom");
+          },
+          onError: (e) => onReadyErrors.push(e),
+          loadWebGpuWasm: async () => ({
+            default: async () => undefined,
+            WasmOgreEngine: Object.assign(
+              function () {
+                return new InMemoryEngineBridge("Gpu", 640, 360);
+              } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+              {
+                create_with_canvas: async () => {
+                  throw new Error("[post_surface] WebGPU failed");
+                },
+              }
+            ),
+          }),
+          loadWebGlWasm: async () => ({
+            default: async () => undefined,
+            WasmOgreEngine: Object.assign(
+              function () {
+                return new InMemoryEngineBridge("GlOk", 640, 360);
+              } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+              {
+                create_with_canvas: async () => {
+                  const b = new InMemoryEngineBridge("GlOk", 640, 360);
+                  b.backend_name = () => "webgl2";
+                  b.free = () => {
+                    freedCount += 1;
+                  };
+                  return b;
+                },
+              }
+            ),
+          }),
+        });
+        assert.equal(await throwSession.ready, null);
+        assert.equal(freedCount, 1, `${kind}: onReady throw must dispose created OgreRoot`);
+        assert.equal(onReadyErrors.length, 1);
+        assert.strictEqual(parent.child, freshInit, `${kind}: onReady throw must restore original canvas`);
+        assert.strictEqual(throwSession.canvas as unknown, freshInit);
+        assert.equal(onReadySwapLog.length, 2, `${kind}: ref owner must be notified on swap and restore`);
+        assert.strictEqual(onReadySwapLog[1]![0], freshInit);
+
+        // 4) StrictMode-style mount -> immediate dispose mid-init -> remount leaves zero orphans/leaks.
+        const smCanvas = makeFakeCanvas(`${kind}-strictmode`, parent);
+        parent.child = smCanvas;
+        let resolveFirstGl!: (b: InMemoryEngineBridge) => void;
+        let glAttempt = 0;
+        let smFreed = 0;
+        const makeLoaders = () => ({
+          preferredBackend: "auto" as const,
+          loadWebGpuWasm: async () => ({
+            default: async () => undefined,
+            WasmOgreEngine: Object.assign(
+              function () {
+                return new InMemoryEngineBridge("Gpu", 640, 360);
+              } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+              {
+                create_with_canvas: async () => {
+                  throw new Error("[post_surface] WebGPU failed");
+                },
+              }
+            ),
+          }),
+          loadWebGlWasm: async () => ({
+            default: async () => undefined,
+            WasmOgreEngine: Object.assign(
+              function () {
+                return new InMemoryEngineBridge("GlSm", 640, 360);
+              } as unknown as new (s: string, w: number, h: number) => InMemoryEngineBridge,
+              {
+                create_with_canvas: () => {
+                  glAttempt += 1;
+                  const b = new InMemoryEngineBridge("GlSm", 640, 360);
+                  b.backend_name = () => "webgl2";
+                  b.free = () => {
+                    smFreed += 1;
+                  };
+                  if (glAttempt === 1) {
+                    return new Promise<InMemoryEngineBridge>((r) => {
+                      resolveFirstGl = r;
+                    });
+                  }
+                  return Promise.resolve(b);
+                },
+              }
+            ),
+          }),
+        });
+
+        const s1 = mountFn(smCanvas as unknown as HTMLCanvasElement, makeLoaders());
+        await new Promise((r) => setTimeout(r, 10));
+        // Unmount before s1 resolves (StrictMode first unmount)
+        s1.dispose();
+        const b1 = new InMemoryEngineBridge("GlSm1", 640, 360);
+        b1.backend_name = () => "webgl2";
+        b1.free = () => {
+          smFreed += 1;
+        };
+        resolveFirstGl(b1);
+        assert.equal(await s1.ready, null);
+        assert.equal(smFreed, 1, `${kind}: mid-init disposed root must be freed`);
+        assert.strictEqual(parent.child, smCanvas, `${kind}: mid-init dispose must restore original canvas`);
+
+        // StrictMode second mount on restored canvas succeeds cleanly on a fresh replacement canvas.
+        const s2 = mountFn(smCanvas as unknown as HTMLCanvasElement, makeLoaders());
+        const r2 = await s2.ready;
+        assert.ok(r2 !== null);
+        assert.notStrictEqual(parent.child, smCanvas);
+        s2.dispose();
+        assert.equal(smFreed, 2);
+        assert.strictEqual(parent.child, smCanvas);
+      }
     } finally {
       if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
       else delete (globalThis as Record<string, unknown>).navigator;

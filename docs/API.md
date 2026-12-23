@@ -23,8 +23,8 @@
 * `node.setPosition(x, y, z)` / `translate(dx, dy, dz)` / `setRotationEuler(pitch, yaw, roll)` / `setScale(sx, sy, sz)`：操作區域轉換，於底層 DOD SoA 緩衝批次更新。
 * `node.attachNewEntity(name, meshId, materialId): Entity`：建立並掛載可視實體。
 * `setEntityMaterial(entityHandle, materialId)` / `setEntityCastShadows(entityHandle, castShadows)`：動態更換材質或控制實體是否參與 CSM 陰影投射。
-* `loadGltf(bytes, parent?)` / `async loadGltfWithTextures(bytes, parent?, options?)` / `async loadGltfWithTexturesDetailed(bytes, parent?, options?)`：解析 `.glb` / 內嵌 `.gltf` 階層、PBR / Clearcoat 材質、稀疏多骨架動畫；`loadGltfWithTextures` 會自動進行支援格式標頭 Fail-Closed 尺寸預檢、共用引擎級解碼預算控管與瀏覽器原生 `createImageBitmap` 解碼，於 `strictTextures: true` 失敗時預設自動回滾本次新增之場景子樹（可透過 `rollbackOnTextureError: false` 停用）。
-* `setResidentAssetBudgetBytes(maxBytes)` / `getResidentAssetBytes()` / `destroyNodeSubtree(nodeHandle)`：設定與查詢跨匯入共用之引擎常駐資產位元組上限（預設 `256 MiB`），或迭代移除指定子樹與其掛載實體。
+* `loadGltf(bytes, parent?)` / `async loadGltfWithTextures(bytes, parent?, options?)` / `async loadGltfWithTexturesDetailed(bytes, parent?, options?)`：解析 `.glb` / 內嵌 `.gltf` 階層、PBR / Clearcoat 材質、稀疏多骨架動畫；`loadGltfWithTextures` 預設採 Fail-Closed 策略僅允許 PNG / JPEG / WebP / GIF 等可標頭預檢格式（未知格式須顯式設定 `allowUnknownImageFormats: true` 方能解碼），搭配引擎級解碼預算與瀏覽器原生 `createImageBitmap` 解碼；於 `strictTextures: true` 失敗時預設透過匯入所有權紀錄（`rollback_gltf_import`）完整回滾本次匯入之場景節點、實體、未共用之網格／材質／紋理／骨架與精確常駐位元組計數（可透過 `rollbackOnTextureError: false` 停用）。
+* `setResidentAssetBudgetBytes(maxBytes)` / `getResidentAssetBytes()` / `getResidentDecodedTextureBytes()` / `getActiveMeshCount()` / `getActiveTextureCount()` / `destroyNodeSubtree(nodeHandle)`：設定與查詢跨匯入共用之引擎常駐資產位元組上限（解析期與常駐累計聯合控管，預設 `256 MiB`），查詢實際存活資源池計數，或迭代移除指定子樹並於整筆匯入節點完全失效時回收未共用資源。
 * `loadOgreMaterialScript(script)`：以統一詞法器解析單行或多行 OGRE `.material` 腳本並轉譯為 PBR 材質。
 * `loadOgreMeshXml(xml)` / `loadOgreBinaryMesh(bytes)` / `loadOgreDotSceneXml(xml, parent?)`：載入經典 OGRE 網格與 DotScene 階層。
 * `loadOgreSkeletonXml(xml)` / `loadOgreCompositorScript(script)` / `loadOgreParticleScript(script, x, y, z, materialId)`：載入經典 OGRE 骨骼、後處理與 DOD 粒子系統腳本。
@@ -38,7 +38,7 @@
 
 ### 3. 相機、框架封裝、Web Worker 與 WebXR
 * `OrbitCameraController`：滑鼠拖曳、滾輪縮放與雙指捏合軌道相機。
-* `@ogre-wm/sdk/adapters/react`（`mountOgreForReact`）與 `@ogre-wm/sdk/adapters/vue`（`mountOgreForVue` / `createOgreVueDirective`）：無額外執行期依賴之框架生命週期掛載封裝，支援 `onCanvasReplaced`、`createFallbackCanvas` 與 `session.canvas` 同步，並於 `dispose()` 自動還原預設 DOM 替換以相容 React / Vue 卸載。
+* `@ogre-wm/sdk/adapters/react`（`mountOgreForReact`）與 `@ogre-wm/sdk/adapters/vue`（`mountOgreForVue` / `createOgreVueDirective`）：無額外執行期依賴之框架生命週期掛載封裝，支援 `onCanvasReplaced`、`createFallbackCanvas` 與 `session.canvas` 同步；預設 DOM 替換具交易性，當 WebGPU 與 WebGL 2 雙重初始化失敗、`onCanvasReplaced` / `onReady` 拋錯或 `dispose()` 時皆會自動還原原 `<canvas>` 並通知 ref 擁有者，避免孤兒節點或框架卸載衝突；若使用自訂 `createFallbackCanvas`，其生命週期與回滾由呼叫端負責。
 * `@ogre-wm/sdk/worker`（`OgreOffscreenWorkerClient`、`supportsOffscreenCanvas`）與 `@ogre-wm/sdk/worker-host`（`attachOgreWorkerHost`）：將 `OffscreenCanvas` 轉交專用 Web Worker 執行 `WasmOgreEngine.create_with_offscreen_canvas` 渲染迴圈。
 * `@ogre-wm/sdk/xr`（`WebXrController`）：封裝 `immersive-vr` / `immersive-ar` WebXR 會話偵測與生命週期控制。
 
@@ -61,15 +61,15 @@
 ## 四、 資產匯入預算與 glTF 2.0 支援矩陣
 
 1. **單次匯入與引擎常駐資源預算（配置前 Preflight 驗證）**：
-   * 引擎常駐累計上限：WASM 與行動端引擎實例預設跨重複／並行匯入共用 `256 MiB` 常駐資產預算（可透過 `setResidentAssetBudgetBytes` 調整）。
+   * 引擎常駐累計上限：WASM 與行動端引擎實例預設跨重複／並行匯入共用 `256 MiB` 常駐資產預算（可透過 `setResidentAssetBudgetBytes` 調整），並透過 `load_gltf_from_slice_with_budget` 於解析階段即聯合限制剩餘預算，同步計入節點、節點名稱、實體、材質、網格中繼資料與內嵌影像標頭；引擎級活體節點上限 `65,536`、活體骨架上限 `256`。
    * Radiance `.hdr`：預設解碼預算 `64 MiB`（`DEFAULT_HDR_MAX_DECODED_BYTES`），支援透過 `parse_radiance_hdr_with_budget` 自訂上限；截斷或超額檔案於零像素配置前即拒絕。
    * glTF 2.0 / `.glb`：頂點上限 `2,000,000`、索引上限 `6,000,000`、總解碼預算 `128 MiB`、內嵌影像總編碼上限 `128 MiB`、節點數上限 `65,536`、階層深度上限 `16,384`、實例化實體上限 `65,536`、單 Primitive Morph Targets 上限 `64`、骨架上限 `256`、單骨架關節上限 `64`（與 GPU `MAX_SKIN_JOINTS` 一致）、動畫上限 `1,024`、動畫頻道上限 `65,536`、關鍵影格上限 `1,000,000`；多骨架動畫採稀疏 `SkinAnimationTable` 儲存（$O(\text{skins} + \text{targeted channels})$），避免平方級記憶體成長。
    * OGRE 二進位 `.mesh`：Submesh 上限 `256`、累計頂點 `2,000,000`、索引 `6,000,000`、解碼位元組 `128 MiB`，共用頂點依各 Submesh 實引用索引壓縮。
-   * 瀏覽器與行動端解碼貼圖預算：單邊上限 `4096 px`、單張上限 `4096 x 4096` 像素、引擎累計解碼 RGBA 上限 `128 MiB`；PNG / JPEG / WebP / GIF 標頭損毀或截斷時於呼叫解碼器前即 Fail-Closed 拒絕。
+   * 瀏覽器與行動端解碼貼圖預算：單邊上限 `4096 px`、單張上限 `4096 x 4096` 像素、引擎累計解碼 RGBA 上限 `128 MiB`；Web 端預設僅接受可標頭預檢之 PNG / JPEG / WebP / GIF 格式（未知格式須顯式開啟 `allowUnknownImageFormats: true`），標頭損毀或截斷時於呼叫解碼器前即 Fail-Closed 拒絕；行動端 iOS / Android 於鎖內解碼前即原子預扣預算，避免併行解碼超配峰值記憶體。
 2. **glTF 2.0 功能支援與明確拒絕項目**：
    * **完整支援**：選定場景（`default_scene` 或首個場景）父優先層級、獨立預設 PBR 材質、`KHR_materials_clearcoat`、sRGB / Linear 內嵌 PNG / JPEG / WebP 紋理、`Triangles` / `TriangleStrip` / `TriangleFan` 拓撲、多骨架稀疏隔離固定槽位動畫（`LINEAR` 與 `STEP` 插值）與單骨架指定播放（`playSkeletonAnimation`）。
    * **明確拒絕（回傳結構化錯誤而非靜默損毀或錯誤變形）**：循環或多重父節點圖、超過 64 關節之骨架或具非零權重之越界關節索引、`Points` / `Lines` / `LineLoop` / `LineStrip` 拓撲、`CUBICSPLINE` 插值、非關節節點變換動畫與 Morph 權重動畫。
 3. **WebGPU 降級、部分匯入語意與行動端執行緒契約**：
-   * `OgreRoot.create` 與 `attachOgreWorkerHost` 區分 `[pre_surface]` 與 `[post_surface]` 失敗：未觸碰畫布之預表面失敗可直接於原畫布（包含脫離 DOM 畫布）復用啟動 WebGL 2；僅於畫布遭 WebGPU 鎖定時透過 `createFallbackCanvas` / 原地 DOM 替換或 `fallback_required` 切換新畫布；嚴格 `preferredBackend: "webgpu"` 絕不降級。
-   * `loadGltfWithTextures` 預設在 `strictTextures: true` 失敗時自動回滾本次新增之場景子樹（`rollbackOnTextureError: true`），避免呼叫端重試造成幾何重複；亦可改用 `loadGltfWithTexturesDetailed` 檢視完整成功／失敗貼圖清單。
-   * Android `OgreSurfaceView`（`nativeLock` + `engineGeneration`）與 iOS `OgreMobileEngine`（`NSLock`）均支援可選 `strictTextures` 參數（失敗回傳 `-2`、引擎銷毀中止回傳 `-1`），並強制單邊 4096 px 與累計 128 MiB 解碼預算。
+   * `OgreRoot.create` 與 `attachOgreWorkerHost` 區分 `[pre_surface]` 與 `[post_surface]` 失敗：未觸碰畫布之預表面失敗可直接於原畫布（包含脫離 DOM 畫布）復用啟動 WebGL 2；僅於畫布遭 WebGPU 鎖定時透過 `createFallbackCanvas` / 交易式原地 DOM 替換或 `fallback_required` 切換新畫布。若預設 DOM 替換後 WebGL 2 亦失敗，`OgreRoot.create` 會立即還原原 `<canvas>` 並將該畫布標記為 WebGPU 已污染，確保後續重試不會直接於已污染畫布切換不同上下文模式；嚴格 `preferredBackend: "webgpu"` 絕不降級。
+   * Web 端 `loadGltfWithTextures` 預設在 `strictTextures: true` 失敗時透過穩定 `import_id` 執行所有權回滾（`rollback_gltf_import`），真實釋放該次匯入且未被其他活體實體共用之節點、實體、CPU / GPU 網格、材質、紋理與骨架（保留其他已匯入物件之穩定 ID，且僅在資源確實釋放後才扣減常駐資產與解碼紋理預算）；亦可改用 `loadGltfWithTexturesDetailed` 檢視完整成功／失敗貼圖清單。
+   * Android `OgreSurfaceView`（`nativeLock` + `engineGeneration`）與 iOS `OgreMobileEngine`（`NSLock`）均支援可選 `strictTextures` 參數（失敗回傳 `-2`、引擎銷毀中止回傳 `-1`），強制單邊 `4096 px` 與鎖內預扣之累計 `128 MiB` 解碼預算；行動端 `strictTextures` 屬**非交易性**回報（幾何提交後僅回報錯誤碼，不自動回滾已提交之原生場景節點）。

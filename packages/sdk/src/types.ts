@@ -61,7 +61,12 @@ export interface EngineOptions {
   /**
    * Optional factory invoked in `"auto"` mode if a WebGPU attempt fails after touching the canvas,
    * returning a fresh untainted `<canvas>` for WebGL 2 initialization.
-   * When omitted for a DOM-attached canvas, `OgreRoot.create` automatically swaps a fresh clone in place.
+   *
+   * Ownership contract:
+   * - When provided, the caller owns DOM insertion, lifetime, and any failure/unmount cleanup of
+   *   the returned canvas (`OgreRoot.create` and framework adapters never mutate or restore it).
+   * - When omitted for a DOM-attached canvas, `OgreRoot.create` swaps a fresh clone transactionally
+   *   and automatically restores the original canvas if fallback initialization also fails.
    */
   createFallbackCanvas?: (failedCanvas: HTMLCanvasElement) => HTMLCanvasElement;
 }
@@ -126,9 +131,15 @@ export interface WasmEngineBridge {
   pending_embedded_image_bytes(index: number): Uint8Array;
   clear_pending_embedded_images(): void;
   take_last_gltf_spawned_root_nodes?(): BigUint64Array | bigint[];
+  take_last_gltf_import_id?(): bigint;
+  rollback_gltf_import?(importId: bigint): number;
   destroy_node_subtree?(nodeRaw: bigint): number;
   set_resident_asset_budget_bytes?(maxBytes: number): void;
   resident_asset_bytes?(): number;
+  resident_decoded_texture_bytes?(): number;
+  active_mesh_count?(): number;
+  active_material_count?(): number;
+  active_texture_count?(): number;
   replace_texture_rgba(
     textureId: number,
     width: number,
@@ -211,6 +222,12 @@ export interface GltfTextureLoadOptions {
   maxTextureDimension?: number;
   /** Maximum cumulative decoded RGBA bytes per import / engine residency budget (default: 128 MiB). */
   maxTotalDecodedTextureBytes?: number;
+  /**
+   * When false (default), rejects embedded images whose format cannot be dimension-probed
+   * fail-closed (PNG, JPEG, WebP, GIF) before invoking `createImageBitmap`.
+   * Set to `true` only when explicitly opting into trusted assets using other browser formats.
+   */
+  allowUnknownImageFormats?: boolean;
 }
 
 export interface GltfTextureLoadResult {
