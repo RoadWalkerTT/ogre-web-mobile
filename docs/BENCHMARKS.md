@@ -1,5 +1,7 @@
 # OgreWM 實測效能與產物體積基準報告（v1.0.0）
 
+**繁體中文** · [English](en/BENCHMARKS.md) · [技術文件](README.md)
+
 本報告記錄於本機環境（macOS Apple Silicon `aarch64-apple-darwin`、Rust 1.100.1、`wasm-pack` 0.15.2、Vite 6.4.6、Android NDK 27.1）於 `--release` 模式實際量測之壓力基準與三端建置產物體積。
 
 ---

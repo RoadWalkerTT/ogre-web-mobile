@@ -1,5 +1,7 @@
 # Security Policy
 
+[繁體中文](SECURITY.zh-TW.md) · **English**
+
 ## Supported Versions
 
 | Version | Supported |
@@ -15,3 +17,5 @@ Include:
 1. Affected version, platform, and graphics backend (WebGPU / WebGL 2 / Metal / Vulkan).
 2. Minimal reproduction steps or malformed input fixture.
 3. Expected versus observed behavior.
+
+If a report involves credentials, personal information or local paths, do not paste the sensitive values into public issues, pull requests or logs. Describe the scope with redacted evidence and coordinate remediation through the private channel.

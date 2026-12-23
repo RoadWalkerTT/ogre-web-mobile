@@ -1,6 +1,8 @@
 # 教學 02：載入 glTF 2.0 模型與自動解碼內嵌 PBR 貼圖
 
-OgreWM 刻意不在 WASM 內打包軟體 PNG / JPEG 解碼器以維持輕量（純 WebGPU 核心 252 KB gzip），改由平台原生介面（Web `createImageBitmap`、iOS `CGContext`、Android `BitmapFactory`）自動解碼內嵌紋理並依材質用途自動套用 sRGB（Albedo / Emissive）與 Linear（Normal / ORM）色彩空間。
+**繁體中文** · [English](../en/tutorials/02-gltf-pbr-textures.md) · [技術文件](../README.md)
+
+OgreWM 刻意不在 WASM 內打包軟體 PNG / JPEG 解碼器以維持輕量（v1.0.0 純 WebGPU 核心歷史量測為 252 KB gzip），改由平台原生介面（Web `createImageBitmap`、iOS `CGContext`、Android `BitmapFactory`）自動解碼內嵌紋理並依材質用途自動套用 sRGB（Albedo / Emissive）與 Linear（Normal / ORM）色彩空間。
 
 ## 1. 一鍵載入 `.glb` 模型與所有內嵌貼圖（含 `KHR_materials_clearcoat`）
 

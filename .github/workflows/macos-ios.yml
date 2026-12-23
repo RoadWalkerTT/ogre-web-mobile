@@ -10,6 +10,8 @@ on:
       - "Cargo.lock"
       - "scripts/build-ios.sh"
       - "scripts/package-ios-xcframework.sh"
+      - "scripts/privacy-rustflags.sh"
+      - "scripts/privacy-scan.py"
       - ".github/workflows/macos-ios.yml"
   push:
     branches:
@@ -43,3 +45,13 @@ jobs:
           OGRE_REQUIRE_GPU_TESTS: "1"
         run: cargo test --locked -p ogre-render -- --test-threads=1 --nocapture
       - run: ./scripts/build-ios.sh
+      - name: Produce privacy-checked SwiftPM candidate ZIP
+        if: github.event_name != 'pull_request'
+        run: ./scripts/package-ios-xcframework.sh "${GITHUB_WORKSPACE}/OgreMobile.xcframework.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name != 'pull_request'
+        with:
+          name: OgreMobile-iOS-Candidate
+          path: |
+            OgreMobile.xcframework.zip
+            OgreMobile.xcframework.zip.sha256

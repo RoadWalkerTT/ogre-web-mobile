@@ -140,6 +140,15 @@ export interface WasmEngineBridge {
   active_mesh_count?(): number;
   active_material_count?(): number;
   active_texture_count?(): number;
+  /** Atomically verifies a glTF import still owns its texture slot before replacing pixels. */
+  replace_gltf_import_texture_rgba?(
+    importId: bigint,
+    textureId: number,
+    width: number,
+    height: number,
+    rgba: Uint8Array,
+    srgb: boolean
+  ): void;
   replace_texture_rgba(
     textureId: number,
     width: number,
@@ -206,7 +215,10 @@ export interface RayPickHit {
 }
 
 export interface GltfTextureLoadOptions {
-  /** Invoked when an embedded glTF image fails to decode, exceeds pixel budgets, or cannot be decoded. */
+  /**
+   * Invoked for embedded image failures after the batch and any requested rollback have completed.
+   * An exception in this callback rejects the load but cannot skip a requested rollback.
+   */
   onTextureError?: (textureId: number, error: unknown) => void;
   /** When true, rejects `loadGltfWithTextures` if any embedded texture fails or decoding is unavailable. */
   strictTextures?: boolean;

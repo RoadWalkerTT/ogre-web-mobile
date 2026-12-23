@@ -9,6 +9,26 @@ permissions:
   contents: read
 
 jobs:
+  privacy-source:
+    name: Privacy Guard & Regression Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: python3 -m unittest discover -s scripts -p 'test_privacy*.py'
+      - run: python3 scripts/privacy-scan.py --source HEAD
+      - name: Verify new Git identities (enable after coordinated history cleanup)
+        if: vars.STRICT_GIT_PRIVACY == 'true'
+        env:
+          PREVIOUS: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "${PREVIOUS}" =~ ^[0-9a-f]{40}$ && "${PREVIOUS}" != "0000000000000000000000000000000000000000" ]]; then
+            python3 scripts/privacy-scan.py --commits "${PREVIOUS}..HEAD"
+          else
+            python3 scripts/privacy-scan.py --commits 'HEAD^!'
+          fi
+
   rust-core:
     name: Rust Core, Docs, Clippy & Dual WASM Budget
     runs-on: ubuntu-latest

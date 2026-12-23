@@ -1,5 +1,7 @@
 # 教學 01：建立第一個 OgreWM 3D 場景（Hello Cube）
 
+**繁體中文** · [English](../en/tutorials/01-hello-cube.md) · [技術文件](../README.md)
+
 ## 1. 建立 Canvas 與初始化引擎
 
 ```ts

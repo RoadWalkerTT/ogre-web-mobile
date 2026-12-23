@@ -2,13 +2,15 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${ROOT_DIR}/scripts/privacy-rustflags.sh"
 INCLUDE_DIR="${ROOT_DIR}/apps/mobile-shell/ios/include"
 OUT_DIR="${ROOT_DIR}/apps/mobile-shell/ios/build"
 
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
-cargo build --locked --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release --target aarch64-apple-ios
-cargo build --locked --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release --target aarch64-apple-ios-sim
+for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+  (ogre_privacy_rustflags "${target}"; cargo build --locked --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release --target "${target}")
+done
 
 cp "${ROOT_DIR}/apps/mobile-shell/ios/OgreMobile.h" "${INCLUDE_DIR}/OgreMobile.h"
 

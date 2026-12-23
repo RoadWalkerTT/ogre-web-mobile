@@ -1,5 +1,7 @@
 # 教學 03：遷移既有 OGRE 資產（`.material`、`.mesh` 與 DotScene `.scene`）
 
+**繁體中文** · [English](../en/tutorials/03-migrating-ogre-assets.md) · [技術文件](../README.md)
+
 OgreWM 內建 3 種經典 OGRE 資產解析器，可直接將既有專案資產轉換為現代 DOD PBR 場景。
 
 ## 1. 解析 OGRE `.material` 腳本

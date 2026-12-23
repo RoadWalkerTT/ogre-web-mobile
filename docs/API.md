@@ -1,4 +1,6 @@
-# OgreWM API 參考手冊（v1.0.0）
+# OgreWM API 參考手冊（v1.0.x）
+
+**繁體中文** · [English](en/API.md) · [技術文件](README.md)
 
 本文件彙整 Web TypeScript SDK（`@ogre-wm/sdk`）、框架封裝 / Web Worker / WebXR 模組，以及行動端原生 FFI（iOS Swift / Android Kotlin）的公開介面。
 
@@ -24,6 +26,7 @@
 * `node.attachNewEntity(name, meshId, materialId): Entity`：建立並掛載可視實體。
 * `setEntityMaterial(entityHandle, materialId)` / `setEntityCastShadows(entityHandle, castShadows)`：動態更換材質或控制實體是否參與 CSM 陰影投射。
 * `loadGltf(bytes, parent?)` / `async loadGltfWithTextures(bytes, parent?, options?)` / `async loadGltfWithTexturesDetailed(bytes, parent?, options?)`：解析 `.glb` / 內嵌 `.gltf` 階層、PBR / Clearcoat 材質、稀疏多骨架動畫；`loadGltfWithTextures` 預設採 Fail-Closed 策略僅允許 PNG / JPEG / WebP / GIF 等可標頭預檢格式（未知格式須顯式設定 `allowUnknownImageFormats: true` 方能解碼），搭配引擎級解碼預算與瀏覽器原生 `createImageBitmap` 解碼；於 `strictTextures: true` 失敗時預設透過匯入所有權紀錄（`rollback_gltf_import`）完整回滾本次匯入之場景節點、實體、未共用之網格／材質／紋理／骨架與精確常駐位元組計數（可透過 `rollbackOnTextureError: false` 停用）。
+* 同步 `loadGltf` 只返回幾何匯入結果，並會清除未解碼的內嵌影像佇列；需完整材質時使用非同步 `loadGltfWithTextures`。解碼回來時核心會以 `import_id` 驗證貼圖槽位所有權；匯入已刪除時不會覆寫其他匯入的資源。 `onTextureError` 在本次批次及已要求的回滾完成後才呼叫；回呼拋出例外不能略過回滾。
 * `setResidentAssetBudgetBytes(maxBytes)` / `getResidentAssetBytes()` / `getResidentDecodedTextureBytes()` / `getActiveMeshCount()` / `getActiveTextureCount()` / `destroyNodeSubtree(nodeHandle)`：設定與查詢跨匯入共用之引擎常駐資產位元組上限（解析期與常駐累計聯合控管，預設 `256 MiB`），查詢實際存活資源池計數，或迭代移除指定子樹並於整筆匯入節點完全失效時回收未共用資源。
 * `loadOgreMaterialScript(script)`：以統一詞法器解析單行或多行 OGRE `.material` 腳本並轉譯為 PBR 材質。
 * `loadOgreMeshXml(xml)` / `loadOgreBinaryMesh(bytes)` / `loadOgreDotSceneXml(xml, parent?)`：載入經典 OGRE 網格與 DotScene 階層。

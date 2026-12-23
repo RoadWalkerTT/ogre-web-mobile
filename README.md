@@ -1,5 +1,7 @@
 # OgreWM（OGRE for Web & Mobile）
 
+**繁體中文** · [English](README.en.md)
+
 [![CI](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/ci.yml/badge.svg)](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/ci.yml)
 [![Deploy Playground](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/pages.yml/badge.svg)](https://roadwalkertt.github.io/ogre-web-mobile/)
 [![Release](https://img.shields.io/github/v/release/RoadWalkerTT/ogre-web-mobile)](https://github.com/RoadWalkerTT/ogre-web-mobile/releases)
@@ -38,7 +40,8 @@ ogre-web-mobile/
 │   ├── BENCHMARKS.md            # Release 壓力基準與跨平台產物體積報告
 │   ├── MIGRATION_FROM_OGRE.md   # Classic OGRE / Ogre-Next 遷移指南
 │   ├── ROADMAP.md               # 里程碑交付與驗證紀錄
-│   └── adr/                     # 架構決策紀錄（ADR）
+│   ├── adr/                     # 架構決策紀錄（ADR）
+│   └── en/                      # 英文技術文件與教學
 └── scripts/              # WASM、iOS、Android、Web E2E 與版本同步腳本
 ```
 
@@ -47,7 +50,7 @@ ogre-web-mobile/
 ## 系統需求
 
 1. **Web / TypeScript 開發**：Node.js 20 以上（npm workspaces）。
-2. **Rust 核心與 WASM 編譯**：Rust 1.82 以上、`wasm32-unknown-unknown` target 與 `wasm-pack`。
+2. **Rust 核心與 WASM 編譯**：使用 CI 釘選的 Rust 版本（目前為 1.100.1）、`wasm32-unknown-unknown` target 與 `wasm-pack`。
 3. **行動端建置（選用）**：
    * iOS：macOS + Xcode + `aarch64-apple-ios` / `aarch64-apple-ios-sim` target。
    * Android：JDK 17 + Android NDK 27 + `cargo-ndk` + `aarch64-linux-android` / `armv7-linux-androideabi` target。
@@ -85,7 +88,7 @@ dependencies: [
 ]
 ```
 
-> `Package.swift` 透過遠端 `.binaryTarget(url:checksum:)` 自動下載已驗證之 `OgreMobile.xcframework.zip`，無須於本機建置 Rust 工具鏈。
+> `Package.swift` 透過遠端 `.binaryTarget(url:checksum:)` 自動下載 SHA-256 校驗碼釘選之 `OgreMobile.xcframework.zip`，無須於本機建置 Rust 工具鏈。
 
 ### 4. Android（Gradle Maven / 多 ABI `.aar`，支援 Vulkan 與 GLES 降級）
 
@@ -122,7 +125,7 @@ cargo run --release -p ogre-render --example bench_v08_stress
 
 ```bash
 ./scripts/build-wasm.sh
-npm install
+npm ci
 npm run typecheck
 npm run test:ts
 npm run dev:web
@@ -137,9 +140,13 @@ npm run dev:web
 ./scripts/sync-version.sh 1.0.6
 ```
 
+本機建置供開發與測試使用。正式發佈前須遵守 Release 工作流及私隱檢查；不得直接上傳未驗證的本機 XCFramework 或覆蓋已釘選校驗碼的公開資產。
+
 ---
 
 ## 架構文件索引
+
+* [繁體中文技術文件索引](docs/README.md) · [English documentation index](docs/en/README.md)
 
 * [系統架構設計書](docs/ARCHITECTURE.md)
 * [API 參考手冊](docs/API.md)
@@ -147,11 +154,11 @@ npm run dev:web
 * [效能與產物體積基準報告](docs/BENCHMARKS.md)
 * [專案 Roadmap 與執行計畫](docs/ROADMAP.md)
 * 教學文件：[01 Hello Cube](docs/tutorials/01-hello-cube.md) / [02 glTF PBR 貼圖](docs/tutorials/02-gltf-pbr-textures.md) / [03 遷移 OGRE 資產](docs/tutorials/03-migrating-ogre-assets.md) / [04 React / Vue 與行動端 HUD](docs/tutorials/04-react-vue-mobile-hud.md)
-* [安全性政策（SECURITY）](SECURITY.md)
+* [安全性政策（SECURITY）](SECURITY.zh-TW.md)
 * [變更紀錄（CHANGELOG）](CHANGELOG.md)
 * [ADR-0001：採用 Rust 與 wgpu 作為單一跨平台渲染核心](docs/adr/0001-rust-wgpu-core.md)
 * [ADR-0002：對外經典 OGRE 場景圖 API 與內部 DOD PBR 管線分離](docs/adr/0002-hybrid-ogre-api.md)
-* [貢獻指南](CONTRIBUTING.md)
+* [貢獻指南](CONTRIBUTING.md) · [SDK 說明](packages/sdk/README.zh-TW.md) · [行動端掛載](apps/mobile-shell/README.md)
 
 ---
 

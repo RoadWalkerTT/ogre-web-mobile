@@ -1,5 +1,7 @@
 # ADR-0002：對外經典 OGRE 場景圖 API 與內部 DOD PBR 管線分離
 
+**繁體中文** · [English](../en/adr/0002-hybrid-ogre-api.md) · [技術文件](../README.md)
+
 ## 狀態
 已定案（Accepted）
 

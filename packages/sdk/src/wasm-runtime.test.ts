@@ -253,10 +253,11 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
     };
 
     const uploadedTexIds: number[] = [];
-    const origReplace = wasmEngine.replace_texture_rgba.bind(wasmEngine);
-    wasmEngine.replace_texture_rgba = (id, w, h, rgba, srgb) => {
+    assert.ok(wasmEngine.replace_gltf_import_texture_rgba, "compiled WASM must include import ownership guard");
+    const origReplace = wasmEngine.replace_gltf_import_texture_rgba.bind(wasmEngine);
+    wasmEngine.replace_gltf_import_texture_rgba = (importId, id, w, h, rgba, srgb) => {
       uploadedTexIds.push(id);
-      origReplace(id, w, h, rgba, srgb);
+      origReplace(importId, id, w, h, rgba, srgb);
     };
 
     const origCreateBitmap = (globalThis as Record<string, unknown>).createImageBitmap;
@@ -1048,6 +1049,24 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
       assert.equal(sm.getResidentAssetBytes(), 0, `${v.label}: resident bytes after 10 failures`);
       assert.equal(sm.getResidentDecodedTextureBytes(), 0);
 
+      // A host error callback may throw; rollback must have completed before that callback.
+      for (let i = 0; i < 10; i++) {
+        await assert.rejects(
+          () => sm.loadGltfWithTextures(jointSkinPngGlb, undefined, {
+            strictTextures: true,
+            onTextureError() {
+              assert.equal(sm.getResidentAssetBytes(), 0);
+              throw new Error("host callback failed");
+            },
+          }),
+          /host callback failed/
+        );
+      }
+      assert.equal(sm.getActiveNodeCount(), 1);
+      assert.equal(sm.getSkeletonCount(), 0);
+      assert.equal(sm.getActiveTextureCount(), 2);
+      assert.equal(sm.getResidentAssetBytes(), 0);
+
       // 2) 0-root glTF strict failure rolls back mesh/material/texture/skeleton/bytes completely!
       sm.setResidentAssetBudgetBytes(64 * 1024);
       await assert.rejects(
@@ -1160,6 +1179,100 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
           64,
           `${v.label}: Import A 64B decoded RGBA released on rollback; only Import B 64B remains`
         );
+
+
+        // A callback throwing after one successful and one failed texture must
+        // not strand the already decoded resource or the other import.
+        assert.equal(resB.status, "fulfilled");
+        const survivor = resB.value.spawnedRootNodes[0]!;
+        sm.destroyNodeSubtree(survivor);
+        assert.equal(sm.getResidentAssetBytes(), 0);
+        await assert.rejects(
+          () => sm.loadGltfWithTexturesDetailed(twoTexGlb, undefined, {
+            strictTextures: true,
+            onTextureError() {
+              assert.equal(sm.getResidentAssetBytes(), 0);
+              assert.equal(sm.getResidentDecodedTextureBytes(), 0);
+              throw new Error("host callback after decode");
+            },
+          }),
+          /host callback after decode/
+        );
+        assert.equal(sm.getActiveNodeCount(), 1);
+        assert.equal(sm.getSkeletonCount(), 0);
+        assert.equal(sm.getActiveTextureCount(), 2);
+
+        // A's delayed browser decode must not overwrite B's recycled texture ID.
+        // Check the actual compiled Rust guard, not merely the JS error path.
+        assert.ok(eng.replace_gltf_import_texture_rgba);
+        const replaceOwned = eng.replace_gltf_import_texture_rgba.bind(eng);
+        const attempts: { importId: bigint; textureId: number }[] = [];
+        eng.replace_gltf_import_texture_rgba = (importId, textureId, w, h, rgba, srgb) => {
+          attempts.push({ importId, textureId });
+          replaceOwned(importId, textureId, w, h, rgba, srgb);
+        };
+        type FakeBitmap = { width: number; height: number; close: () => void };
+        const resolvers: ((bitmap: FakeBitmap) => void)[] = [];
+        (globalThis as Record<string, unknown>).createImageBitmap = () =>
+          new Promise<FakeBitmap>((resolve) => resolvers.push(resolve));
+
+        const doomedParent = sm.getRootSceneNode().createChildSceneNode("DoomedParent");
+        const late = sm.loadGltfWithTexturesDetailed(jointSkinPngGlb, doomedParent, {
+          strictTextures: true,
+        });
+        const rejected = assert.rejects(late, /import no longer owns texture_id/);
+        assert.equal(resolvers.length, 1);
+        assert.ok(sm.destroyNodeSubtree(doomedParent.handle) >= 2);
+        const healthy = sm.loadGltfWithTexturesDetailed(jointSkinPngGlb, undefined, {
+          strictTextures: true,
+        });
+        assert.equal(resolvers.length, 2);
+        resolvers[1]!({ width: 1, height: 1, close() {} });
+        const healthyResult = await healthy;
+        assert.equal(healthyResult.uploadedTextureIds.length, 1);
+        assert.equal(sm.getResidentDecodedTextureBytes(), 4);
+        const healthyBytes = sm.getResidentAssetBytes();
+
+        let lateClosed = false;
+        resolvers[0]!({ width: 2, height: 2, close() { lateClosed = true; } });
+        await rejected;
+        assert.equal(lateClosed, true);
+        assert.equal(attempts.length, 2);
+        assert.equal(attempts[0]!.textureId, attempts[1]!.textureId, "fixture must recycle same slot");
+        assert.notEqual(attempts[0]!.importId, attempts[1]!.importId);
+        assert.equal(sm.getResidentDecodedTextureBytes(), 4, "late upload cannot resize healthy slot");
+        assert.equal(sm.getResidentAssetBytes(), healthyBytes);
+        assert.equal(sm.getActiveNodeCount(), 2);
+        assert.equal(sm.getSkeletonCount(), 1);
+        assert.equal(sm.getActiveTextureCount(), 3);
+
+        // Even an active import may not upload into a texture it does not own.
+        assert.throws(
+          () => replaceOwned(attempts[0]!.importId, 0, 1, 1, new Uint8Array(4), true),
+          /import no longer owns texture_id/
+        );
+        assert.equal(sm.getResidentDecodedTextureBytes(), 4);
+        sm.destroyNodeSubtree(healthyResult.spawnedRootNodes[0]!);
+        assert.equal(sm.getResidentAssetBytes(), 0);
+        assert.equal(sm.getResidentDecodedTextureBytes(), 0);
+
+        // A synchronous geometry-only import cannot leave a pending stale
+        // image for the next async import.
+        const rawParent = sm.getRootSceneNode().createChildSceneNode("RawParent");
+        sm.loadGltf(jointSkinPngGlb, rawParent);
+        assert.equal(eng.pending_embedded_image_count(), 0);
+        (globalThis as Record<string, unknown>).createImageBitmap = async () => ({
+          width: 1, height: 1, close() {},
+        });
+        const afterRaw = await sm.loadGltfWithTexturesDetailed(jointSkinPngGlb, undefined, {
+          strictTextures: true,
+        });
+        assert.equal(afterRaw.uploadedTextureIds.length, 1);
+        assert.equal(afterRaw.failedTextures.length, 0);
+        sm.destroyNodeSubtree(rawParent.handle);
+        sm.destroyNodeSubtree(afterRaw.spawnedRootNodes[0]!);
+        assert.equal(sm.getResidentAssetBytes(), 0);
+        assert.equal(sm.getResidentDecodedTextureBytes(), 0);
       } finally {
         if (origCreateBitmap === undefined) {
           delete (globalThis as Record<string, unknown>).createImageBitmap;

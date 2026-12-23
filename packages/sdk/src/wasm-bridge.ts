@@ -364,6 +364,18 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
     // No-op in headless fallback mode.
   }
 
+  replace_gltf_import_texture_rgba(
+    _importId: bigint,
+    _textureId: number,
+    _width: number,
+    _height: number,
+    _rgba: Uint8Array,
+    _srgb: boolean
+  ): void {
+    // The in-memory fallback does not create embedded glTF texture slots.
+    throw new Error("glTF texture loading aborted: import no longer owns texture_id");
+  }
+
   replace_texture_rgba(
     _textureId: number,
     width: number,

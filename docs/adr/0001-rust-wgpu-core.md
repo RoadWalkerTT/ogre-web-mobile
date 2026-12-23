@@ -1,5 +1,7 @@
 # ADR-0001：採用 Rust 與 wgpu 作為單一跨平台渲染核心
 
+**繁體中文** · [English](../en/adr/0001-rust-wgpu-core.md) · [技術文件](../README.md)
+
 ## 狀態
 已定案（Accepted）
 

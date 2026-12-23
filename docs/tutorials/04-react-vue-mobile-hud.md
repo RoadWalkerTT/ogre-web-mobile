@@ -1,5 +1,7 @@
 # 教學 04：React / Vue 整合與行動端互動 HUD（v0.3.0）
 
+**繁體中文** · [English](../en/tutorials/04-react-vue-mobile-hud.md) · [技術文件](../README.md)
+
 ## 一、 React 18 / 19 整合
 
 `@ogre-wm/sdk/adapters/react` 提供 StrictMode 安全的生命週期掛載器，自動處理 `ResizeObserver`、DPR 限幅、軌道相機與點擊射線拾取：

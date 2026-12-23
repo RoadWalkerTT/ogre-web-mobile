@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${ROOT_DIR}/scripts/privacy-rustflags.sh"
+ogre_privacy_rustflags wasm32-unknown-unknown
 
 if ! command -v wasm-pack >/dev/null 2>&1; then
   echo "Error: wasm-pack is required. Install via: brew install wasm-pack or cargo install wasm-pack" >&2

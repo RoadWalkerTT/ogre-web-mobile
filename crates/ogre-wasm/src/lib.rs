@@ -733,6 +733,11 @@ impl WasmOgreEngine {
         parent_raw: u64,
         bytes: &[u8],
     ) -> Result<u32, JsValue> {
+        // Never reuse an import identity, even if its resources have all been reclaimed.
+        let import_id = self.next_gltf_import_id;
+        let next_import_id = import_id
+            .checked_add(1)
+            .ok_or_else(|| JsValue::from_str("glTF import identity exhausted"))?;
         let base_parent = NodeHandle::from_u64(parent_raw);
         // Validate parent handle upfront so failed calls leave zero partial meshes/textures/nodes.
         self.scene
@@ -928,8 +933,7 @@ impl WasmOgreEngine {
             node_handles.push(h);
         }
 
-        let import_id = self.next_gltf_import_id;
-        self.next_gltf_import_id = self.next_gltf_import_id.saturating_add(1).max(1);
+        self.next_gltf_import_id = next_import_id;
         self.last_gltf_import_id = import_id;
         self.gltf_imports.insert(
             import_id,
@@ -1181,7 +1185,32 @@ impl WasmOgreEngine {
         removed
     }
 
-    /// Replaces an existing texture slot (e.g. a glTF embedded placeholder) with decoded RGBA8 pixels.
+    /// Replaces a glTF embedded placeholder only while the importing transaction still owns it.
+    /// Numeric texture slots can be reused after rollback, so delayed browser decoders must
+    /// provide their original import identity. The validation and write happen in one Rust call.
+    pub fn replace_gltf_import_texture_rgba(
+        &mut self,
+        import_id: u64,
+        texture_id: u32,
+        width: u32,
+        height: u32,
+        rgba_bytes: &[u8],
+        srgb: bool,
+    ) -> Result<(), JsValue> {
+        let owns_texture = self
+            .gltf_imports
+            .get(&import_id)
+            .is_some_and(|record| record.textures.contains(&texture_id));
+        if !owns_texture {
+            return Err(JsValue::from_str(
+                "glTF texture loading aborted: import no longer owns texture_id",
+            ));
+        }
+        self.replace_texture_rgba(texture_id, width, height, rgba_bytes, srgb)
+    }
+
+    /// Replaces an existing texture slot with decoded RGBA8 pixels.
+    /// For asynchronous glTF decoding use the import-scoped replacement instead.
     pub fn replace_texture_rgba(
         &mut self,
         texture_id: u32,

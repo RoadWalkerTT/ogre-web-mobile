@@ -8,8 +8,29 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  privacy-history:
+    name: Verify Public Source & Git History Privacy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Include publicly advertised pull request refs
+        run: git fetch --no-tags origin '+refs/pull/*/head:refs/remotes/origin/pull-head/*' '+refs/pull/*/merge:refs/remotes/origin/pull-merge/*'
+      - run: python3 -m unittest discover -s scripts -p 'test_privacy*.py'
+      - name: Reject sensitive source, identity metadata, and historical content
+        run: python3 scripts/privacy-scan.py --source HEAD --history --tag "${GITHUB_REF_NAME}"
+
   verify-rust:
+    needs: [privacy-history]
     name: Verify Exact-SHA Rust Core, Docs, Clippy, GPU & WASM Budget
     runs-on: ubuntu-latest
     permissions:
@@ -78,6 +99,8 @@ jobs:
       - run: npm run typecheck && npm run test:ts && npm run build:web
       - name: Pack @ogre-wm/sdk tarball
         run: (cd packages/sdk && npm pack)
+      - name: Scan SDK candidate
+        run: python3 scripts/privacy-scan.py packages/sdk/ogre-wm-sdk-*.tgz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: OgreWM-Web-SDK-Tarball
@@ -98,8 +121,18 @@ jobs:
         run: |
           cargo publish --locked -p ogre-core --dry-run
           cargo publish --locked -p ogre-assets --dry-run
+          # Package dependent crates together, so unpublished workspace versions resolve.
+          cargo package --locked -p ogre-core -p ogre-assets -p ogre-render --no-verify
+      - name: Scan packaged crates
+        run: python3 scripts/privacy-scan.py target/package/*.crate
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: OgreWM-Rust-Crates
+          path: target/package/*.crate
+
 
   package-ios:
+    needs: [privacy-history]
     name: Verify macOS Metal GPU & Package iOS XCFramework
     runs-on: macos-15
     permissions:
@@ -146,6 +179,23 @@ jobs:
         run: ./scripts/build-android.sh
       - name: Assemble AAR & verify Maven Local publication
         run: (cd apps/mobile-shell/android && ./gradlew :ogre-sdk:assembleRelease :ogre-sdk:publishReleasePublicationToMavenLocal --no-daemon)
+      - name: Scan Android AAR and native libraries
+        run: python3 scripts/privacy-scan.py apps/mobile-shell/android/ogre-sdk/build/outputs/aar/ogre-sdk-release.aar apps/mobile-shell/android/jniLibs
+      - name: Stage exact Maven candidates
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          source_dir="${HOME}/.m2/repository/org/ogrewm/ogre-sdk/${version}"
+          mkdir maven-candidate
+          for ext in .aar .pom -sources.jar; do
+            cp "${source_dir}/ogre-sdk-${version}${ext}" maven-candidate/
+          done
+          if [[ -f "${source_dir}/ogre-sdk-${version}.module" ]]; then cp "${source_dir}/ogre-sdk-${version}.module" maven-candidate/; fi
+          cmp "maven-candidate/ogre-sdk-${version}.aar" apps/mobile-shell/android/ogre-sdk/build/outputs/aar/ogre-sdk-release.aar
+          python3 scripts/privacy-scan.py maven-candidate
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: OgreWM-Android-Maven
+          path: maven-candidate
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: OgreMobile-Android-AAR
@@ -155,17 +205,39 @@ jobs:
           name: OgreMobile-Android-jniLibs
           path: apps/mobile-shell/android/jniLibs
 
-  publish-web-npm:
-    name: Publish Verified @ogre-wm/sdk Tarball to npm
-    needs: [verify-rust, package-web, verify-crates, package-ios, package-android]
+  release-gate:
+    name: Verify Common Release Manifest, Privacy & SwiftPM Pin
+    needs: [privacy-history, verify-rust, package-web, verify-crates, package-ios, package-android]
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: OgreWM-Web-SDK-Tarball
-          path: release-web
+          path: release-assets
+      - name: Verify exact tested payload before any publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-gate.py gate release-assets verified-release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: OgreWM-Verified-Release
+          path: verified-release
+
+  publish-web-npm:
+    name: Publish Verified @ogre-wm/sdk Tarball to npm
+    needs: [release-gate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: OgreWM-Verified-Release
+          path: verified-release
+      - run: python3 scripts/release-gate.py verify verified-release
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "24"
@@ -174,11 +246,11 @@ jobs:
         if: env.NODE_AUTH_TOKEN != ''
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish release-web/*.tgz --access public
+        run: npm publish verified-release/*.tgz --access public
 
   publish-crates-io:
     name: Publish Verified Rust Crates to crates.io
-    needs: [verify-rust, package-web, verify-crates, package-ios, package-android]
+    needs: [release-gate]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -187,6 +259,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: OgreWM-Verified-Release
+          path: ${{ runner.temp }}/verified-release
+      - name: Check exact prepared crate candidates
+        run: |
+          cargo package --locked -p ogre-core -p ogre-assets -p ogre-render --no-verify
+          python3 scripts/release-gate.py verify "${RUNNER_TEMP}/verified-release" --crates target/package
       - name: Publish crates in dependency order
         if: env.CARGO_REGISTRY_TOKEN != ''
         env:
@@ -200,7 +280,7 @@ jobs:
 
   publish-android-maven:
     name: Publish Verified Android :ogre-sdk to GitHub Packages Maven
-    needs: [verify-rust, package-web, verify-crates, package-ios, package-android]
+    needs: [release-gate]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -215,6 +295,16 @@ jobs:
         with:
           name: OgreMobile-Android-jniLibs
           path: apps/mobile-shell/android/jniLibs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: OgreWM-Verified-Release
+          path: verified-release
+      - run: python3 scripts/release-gate.py verify verified-release
+      - name: Verify exact AAR before Maven publication
+        run: |
+          (cd apps/mobile-shell/android && ./gradlew :ogre-sdk:assembleRelease :ogre-sdk:publishReleasePublicationToMavenLocal --no-daemon)
+          cmp verified-release/ogre-sdk-release.aar apps/mobile-shell/android/ogre-sdk/build/outputs/aar/ogre-sdk-release.aar
+          python3 scripts/release-gate.py verify verified-release --maven "${HOME}/.m2/repository/org/ogrewm/ogre-sdk/${GITHUB_REF_NAME#v}"
       - name: Publish Android :ogre-sdk to GitHub Packages Maven Registry
         env:
           GITHUB_ACTOR: ${{ github.actor }}
@@ -223,7 +313,7 @@ jobs:
 
   create-github-release:
     name: Create GitHub Release with Cross-Platform Assets
-    needs: [verify-rust, package-web, verify-crates, package-ios, package-android]
+    needs: [release-gate]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -231,41 +321,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          path: release-assets
-      - name: Verify SwiftPM XCFramework checksum (fail-closed) & Publish GitHub Release
+          name: OgreWM-Verified-Release
+          path: verified-release
+      - name: Publish only verified immutable release assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p dist-release
-          cp release-assets/OgreWM-Web-SDK-Tarball/*.tgz dist-release/
-          cp release-assets/OgreMobile-Android-AAR/ogre-sdk-release.aar dist-release/
-
-          # Fail closed if Package.swift pins a remote checksum that disagrees with the release asset.
-          PINNED_SHA=$(grep -oE 'checksum:[[:space:]]*"[0-9a-f]{64}"' Package.swift | grep -oE '[0-9a-f]{64}' || true)
-          NEW_SHA=$(sha256sum release-assets/OgreMobile-iOS-XCFramework/OgreMobile.xcframework.zip | awk '{print $1}')
-          KEEP_EXISTING_IOS=0
-
-          if [[ -n "${PINNED_SHA}" ]] && gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            EXISTING_SHA=$(gh release view "${GITHUB_REF_NAME}" --json assets --jq '.assets[] | select(.name == "OgreMobile.xcframework.zip") | .digest // ""' | sed 's/^sha256://')
-            if [[ "${EXISTING_SHA}" == "${PINNED_SHA}" ]]; then
-              echo "Preserving checksum-pinned OgreMobile.xcframework.zip (${PINNED_SHA}) matching Package.swift."
-              KEEP_EXISTING_IOS=1
-            fi
-          fi
-
-          if [[ "${KEEP_EXISTING_IOS}" -eq 0 ]]; then
-            if [[ -n "${PINNED_SHA}" && "${NEW_SHA}" != "${PINNED_SHA}" ]]; then
-              echo "ERROR: Newly packaged OgreMobile.xcframework.zip SHA-256 (${NEW_SHA}) does not match Package.swift pinned checksum (${PINNED_SHA}). Aborting fail-closed to protect SwiftPM resolution." >&2
-              exit 1
-            fi
-            cp release-assets/OgreMobile-iOS-XCFramework/OgreMobile.xcframework.zip dist-release/
-            cp release-assets/OgreMobile-iOS-XCFramework/OgreMobile.xcframework.zip.sha256 dist-release/
-          fi
-
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" dist-release/* --clobber
-          else
-            gh release create "${GITHUB_REF_NAME}" dist-release/* \
-              --title "OgreWM ${GITHUB_REF_NAME}" \
-              --generate-notes
-          fi
+        run: python3 scripts/release-gate.py publish verified-release

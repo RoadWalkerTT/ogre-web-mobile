@@ -873,6 +873,7 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
   it("enforces strictTextures for missing decoder, malformed metadata, zero textures, and decoded pixel budget", async () => {
     const baseBridge = new InMemoryEngineBridge("StrictTexTest", 640, 360);
     let pendingCount = 1;
+    let pendingReady = false;
     let pendingMeta = "2|image/png|1";
     let pendingBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
 
@@ -880,12 +881,16 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
       Object.create(Object.getPrototypeOf(baseBridge)),
       baseBridge,
       {
-        instantiate_gltf_bytes: () => 1,
-        pending_embedded_image_count: () => pendingCount,
+        instantiate_gltf_bytes: () => {
+          pendingReady = true;
+          return 1;
+        },
+        pending_embedded_image_count: () => (pendingReady ? pendingCount : 0),
         pending_embedded_image_meta: () => pendingMeta,
         pending_embedded_image_bytes: () => pendingBytes,
         clear_pending_embedded_images: () => {
-          pendingCount = 0;
+          if (pendingReady) pendingCount = 0;
+          pendingReady = false;
         },
       }
     ) as InMemoryEngineBridge;
@@ -1523,4 +1528,106 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
       else delete (globalThis as Record<string, unknown>).cancelAnimationFrame;
     }
   });
+  it("forwards import ownership and rolls back before host texture error callbacks", async () => {
+    const bridge = new InMemoryEngineBridge("OwnedTextures", 320, 180);
+    const instantiate = bridge.instantiate_gltf_bytes.bind(bridge);
+    let pending = false;
+    let meta = "2|image/png|1";
+    const header = new Uint8Array(24);
+    header.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    header.set([0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52], 8);
+    new DataView(header.buffer).setUint32(16, 1);
+    new DataView(header.buffer).setUint32(20, 1);
+    bridge.instantiate_gltf_bytes = (parent, bytes) => {
+      const count = instantiate(parent, bytes);
+      pending = true;
+      return count;
+    };
+    bridge.pending_embedded_image_count = () => (pending ? 1 : 0);
+    bridge.pending_embedded_image_meta = () => meta;
+    bridge.pending_embedded_image_bytes = () => header;
+    bridge.clear_pending_embedded_images = () => { pending = false; };
+    let unsafeCalls = 0;
+    const replace = bridge.replace_texture_rgba.bind(bridge);
+    bridge.replace_texture_rgba = () => { unsafeCalls += 1; };
+    const ownedIds: bigint[] = [];
+    bridge.replace_gltf_import_texture_rgba = (importId, id, width, height, rgba, srgb) => {
+      ownedIds.push(importId);
+      assert.equal(id, 2);
+      replace(id, width, height, rgba, srgb);
+    };
+    const root = new OgreRoot({ wasmEngine: bridge });
+    const sm = root.getSceneManager();
+    const globals = globalThis as Record<string, unknown>;
+    const originalBitmap = globals.createImageBitmap;
+    const originalCanvas = globals.OffscreenCanvas;
+    try {
+      globals.createImageBitmap = async () => ({ width: 1, height: 1, close() {} });
+      globals.OffscreenCanvas = class FakeCanvas {
+        getContext() {
+          return {
+            drawImage() {},
+            getImageData: () => ({ data: new Uint8ClampedArray(4) }),
+          };
+        }
+      };
+      const input = new Uint8Array(12);
+      const good = await sm.loadGltfWithTexturesDetailed(input, undefined, { strictTextures: true });
+      assert.equal(good.uploadedTextureIds.length, 1);
+      assert.deepEqual(ownedIds, [1n]);
+      assert.equal(unsafeCalls, 0);
+      const baselineNodes = sm.getActiveNodeCount();
+      const baselineBytes = sm.getResidentAssetBytes();
+
+      // An older reusable-slot bridge lacking the guard must not silently
+      // fall back to the unsafe replacement function.
+      delete (bridge as Partial<InMemoryEngineBridge>).replace_gltf_import_texture_rgba;
+      Object.defineProperty(bridge, "replace_gltf_import_texture_rgba", { value: undefined, configurable: true });
+      await assert.rejects(
+        () => sm.loadGltfWithTextures(input, undefined, { strictTextures: true }),
+        /ownership guard unavailable/
+      );
+      assert.equal(unsafeCalls, 0);
+      assert.equal(sm.getActiveNodeCount(), baselineNodes);
+      assert.equal(sm.getResidentAssetBytes(), baselineBytes);
+
+      // A malformed entry must be drained and rolled back before a throwing
+      // or reentrant host callback (including the missing decoder path).
+      meta = "bad metadata";
+      await assert.rejects(
+        () => sm.loadGltfWithTextures(input, undefined, {
+          strictTextures: true,
+          onTextureError() {
+            assert.equal(pending, false);
+            assert.equal(sm.getActiveNodeCount(), baselineNodes);
+            assert.equal(sm.getResidentAssetBytes(), baselineBytes);
+            throw new Error("callback rejected malformed metadata");
+          },
+        }),
+        /callback rejected malformed metadata/
+      );
+      meta = "2|image/png|1";
+      delete globals.createImageBitmap;
+      await assert.rejects(
+        () => sm.loadGltfWithTextures(input, undefined, {
+          strictTextures: true,
+          onTextureError() {
+            assert.equal(pending, false);
+            assert.equal(sm.getActiveNodeCount(), baselineNodes);
+            assert.equal(sm.getResidentAssetBytes(), baselineBytes);
+            throw new Error("callback rejected missing decoder");
+          },
+        }),
+        /callback rejected missing decoder/
+      );
+      assert.equal(unsafeCalls, 0);
+    } finally {
+      if (originalBitmap === undefined) delete globals.createImageBitmap;
+      else globals.createImageBitmap = originalBitmap;
+      if (originalCanvas === undefined) delete globals.OffscreenCanvas;
+      else globals.OffscreenCanvas = originalCanvas;
+      root.dispose();
+    }
+  });
+
 });

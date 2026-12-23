@@ -1,4 +1,6 @@
-# OgreWM 系統架構設計書（v1.0.0）
+# OgreWM 系統架構設計書（v1.0.x）
+
+**繁體中文** · [English](en/ARCHITECTURE.md) · [技術文件](README.md)
 
 ## 一、 設計目標與邊界
 
@@ -60,12 +62,12 @@
 ## 三、 核心模組與渲染管線設計
 
 ### 1. `ogre-core`：世代索引、SoA 場景圖、LOD 與射線拾取
-1. **64-bit 世代 Handle**：所有 `SceneNode`、`Entity`、`Camera`、`Light` 以 32-bit `index` + 32-bit `generation` 識別，徹底杜絕跨語言邊界之 Use-After-Free。
+1. **64-bit 世代 Handle**：所有 `SceneNode`、`Entity`、`Camera`、`Light` 以 32-bit `index` + 32-bit `generation` 識別，避免跨語言邊界使用已失效的裸指標。
 2. **SoA 轉換儲存與批次裁剪**：每幀依拓樸順序批次計算髒節點世界矩陣，再以 Gribb-Hartmann 六平面視錐裁剪與相機距離 LOD（`LodLevel`）抽出可視實例。
 3. **3D 射線拾取與解耦物理**：提供 `Camera::screen_point_to_ray` 與 AABB Slab 相交測試；`PhysicsWorld` Trait 允許外部替換任意物理引擎並透過 `sync_to_scene` 寫回節點轉換。
 
 ### 2. `ogre-assets`：統一資產中立表示與 OGRE 詞法器
-1. **零軟體影像解碼器設計**：`gltf_loader.rs` 提取 `KHR_materials_clearcoat`、Morph Targets、多骨架與內嵌影像原始位元組，將 PNG / JPEG / WebP 解碼委派至平台原生介面（Web `createImageBitmap`、iOS `UIImage`、Android `BitmapFactory`），避免 WASM 體積膨脹。
+1. **零軟體影像解碼器設計**：`gltf_loader.rs` 提取 `KHR_materials_clearcoat`、Morph Targets、多骨架與內嵌影像原始位元組，將 PNG / JPEG / WebP 解碼委派至平台原生介面（Web `createImageBitmap`、iOS CoreGraphics、Android `BitmapFactory`），避免 WASM 體積膨脹。
 2. **統一大括號詞法器（`ogre_lexer.rs`）**：以單一串流詞法器驅動 `.material`、`.particle` 與 `.compositor` 解析器，同時支援傳統多行與單行 `{ ... }` 語法。
 
 ### 3. `ogre-render`：多通道 PBR 與後處理管線
