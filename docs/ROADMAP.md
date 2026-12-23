@@ -26,6 +26,7 @@
 | **v1.0.2** | 階段 A 生態分發閉環：遠端 SwiftPM `Package.swift`（修正根目錄 XCFramework 壓縮格式與 SHA-256 校驗）、Android `maven-publish`（GitHub Packages）、npm 專用 README 與四端安裝文件 | 已完成（v1.0.2 正式發佈） |
 | **v1.0.3** | 外部深度檢討全量硬化：HDR 零配置驗證與 64 MiB 預算、Binary Mesh 總額度與壓縮、glTF 父優先層級／多骨架隔離／獨立預設材質／拓撲轉換、並行貼圖批次隔離、Worker 降級與狀態機、390 px 響應式介面、JSON 射線拾取、Android / iOS 原生執行緒契約與鎖定可重現發佈 | 已完成（v1.0.3 正式發佈） |
 | **v1.0.4** | v1.0.3 複審硬化：glTF／場景圖／骨架全鏈路迭代化與配置前預算（含解碼前影像標頭驗證）、WebGPU 前置裝置請求與雙路徑新畫布自動降級、Worker 交易式初始化、`strictTextures` 明確語意、Android 世代防護、iOS 中止回報與多骨架穩定動畫槽位 | 已完成（v1.0.4 正式發佈） |
+| **v1.0.5** | v1.0.4 複審收斂：React / Vue 降級畫布重新綁定與卸載還原、稀疏 `SkinAnimationTable` 與 64 關節強制邊界、預表面脫離畫布復用、引擎 256 MiB 常駐預算、Fail-Closed 貼圖標頭與嚴格子樹回滾、Lavapipe 序列 GPU CI 與精確 SHA Release 門檻 | 已完成（v1.0.5 正式發佈） |
 | **v1.1.0（規劃中）** | 階段 B 渲染品質升級：HDRI Skybox 通道、多級 Kawase Bloom、可選 MSAA 4x、聚光燈陰影、glTF `KHR_texture_transform` / `TANGENT` 與可選 KTX2 BasisU 模組 | 規劃中 |
 | **v1.2.0（規劃中）** | 階段 C 效能剖析與生態擴充：GPU `TIMESTAMP_QUERY` 耗時分析、真實 glTF 黃金影像 CI 回歸、獨立 `ogre-physics-rapier` 物理外掛與多框架啟動樣板 | 規劃中 |
 
@@ -127,6 +128,11 @@
 1. 將 glTF 匯入器、場景圖世界矩陣與骨架解析全面迭代化，並在配置與解碼前完成 Accessor / Sparse / 索引展開 / 影像標頭尺寸預算檢核。
 2. 調整 WebGPU 裝置初始化順序先於 Surface 建立，並於 Window 與 Worker 雙路徑補齊 `auto` 新畫布自動降級至 WebGL 2（嚴格 `webgpu` 不降級）。
 3. 落實 Worker 交易式初始化與 `strictTextures` 嚴格語意，補齊 Android `engineGeneration` 防護、iOS 中止回報與多骨架 1 對 1 動畫槽位及 `playSkeletonAnimation` 介面。
+
+### v1.0.5：轉接器降級生命週期、稀疏動畫表、常駐預算與精確 SHA 發佈門檻（已完成）
+1. 修復 React / Vue 轉接器於後期畫布降級後事件與尺寸脫鉤，新增 `onCanvasReplaced`、`session.canvas` 與預設 DOM 替換卸載還原；同步支援預表面未觸碰畫布（含脫離 DOM 畫布）直接復用啟動 WebGL 2。
+2. 將多骨架動畫表重構為稀疏 `SkinAnimationTable` 消除 256 × 256 平方級記憶體成長，強制 64 關節 GPU 調色盤與非零權重索引驗證，並於 WASM 與行動端導入 256 MiB 常駐資產預算、支援格式 Fail-Closed 標頭預檢與 `strictTextures` 子樹自動回滾。
+3. 強化 GPU CI 輸出實際 `wgpu::AdapterInfo`、以 `OGRE_REQUIRE_GPU_TESTS=1` 禁止靜默略過並序列執行 Lavapipe 測試，且於 `release.yml` 納入完整 Rust／Lavapipe／macOS Metal 精確 SHA 發佈門檻。
 
 ### v1.1.0：階段 B 渲染品質與資產標準升級（規劃中）
 1. 新增複用 Split-Sum IBL 環境貼圖之 HDRI Skybox 通道、多級 Kawase Bloom 與可選 MSAA 4x（WebGL 2 自動降級 1x + FXAA）。
