@@ -54,6 +54,9 @@ pub struct MeshData {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub morph_targets: Vec<MorphTarget>,
+    /// Optional per-vertex glTF `TANGENT` attributes (`[tx, ty, tz, handedness]`, aligned with `vertices`).
+    /// Empty when the source mesh relies on screen-space derivative TBN.
+    pub tangents: Vec<[f32; 4]>,
 }
 
 impl MeshData {
@@ -103,6 +106,7 @@ impl MeshData {
             vertices,
             indices,
             morph_targets: Vec::new(),
+            tangents: Vec::new(),
         }
     }
 
@@ -142,6 +146,7 @@ impl MeshData {
             indices: self.indices.clone(),
             name: self.name.clone(),
             morph_targets: self.morph_targets.clone(),
+            tangents: self.tangents.clone(),
         }
     }
 
@@ -309,6 +314,7 @@ impl MeshData {
             vertices,
             indices,
             morph_targets: Vec::new(),
+            tangents: Vec::new(),
         }
     }
 }

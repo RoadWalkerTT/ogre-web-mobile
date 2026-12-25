@@ -17,7 +17,7 @@ pub use gltf_loader::{
     load_gltf_from_slice, load_gltf_from_slice_with_budget, EmbeddedImage, LoadedSceneAsset,
     SceneNodeDef,
 };
-pub use material::{AlphaMode, PbrMaterial};
+pub use material::{AlphaMode, PbrMaterial, TextureTransform};
 pub use mesh::{MeshData, MorphTarget, Vertex};
 pub use ogre_binary_mesh::parse_ogre_binary_mesh;
 pub use ogre_compositor::{parse_ogre_compositor_script, OgreCompositorDef};
@@ -33,6 +33,6 @@ pub use skeleton::{
     SkinAnimationTable, MAX_GPU_SKIN_JOINTS,
 };
 pub use texture::{
-    parse_ktx2_header, parse_ktx2_levels, Ktx2Header, Ktx2Image, Ktx2Level, TextureData,
-    TextureFormat,
+    parse_ktx2_header, parse_ktx2_levels, Ktx2Header, Ktx2Image, Ktx2Level, Ktx2TranscodeTarget,
+    TextureData, TextureFormat,
 };

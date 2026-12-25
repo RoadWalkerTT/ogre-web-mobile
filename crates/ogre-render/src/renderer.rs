@@ -9,8 +9,14 @@ pub const PBR_WGSL_SOURCE: &str = include_str!("shaders/pbr.wgsl");
 /// Built-in WGSL directional shadow map depth shader.
 pub const SHADOW_WGSL_SOURCE: &str = include_str!("shaders/shadow.wgsl");
 
-/// Built-in WGSL Compositor post-process shader (Bloom + FXAA + ACES Tone Mapping).
+/// Built-in WGSL Compositor post-process shader (Kawase Bloom + FXAA + ACES Tone Mapping).
 pub const POSTPROCESS_WGSL_SOURCE: &str = include_str!("shaders/postprocess.wgsl");
+
+/// Built-in WGSL HDRI Skybox background shader (reuses Split-Sum IBL prefiltered env texture).
+pub const SKYBOX_WGSL_SOURCE: &str = include_str!("shaders/skybox.wgsl");
+
+/// Built-in WGSL multi-stage Dual Kawase Bloom pyramid shader.
+pub const BLOOM_WGSL_SOURCE: &str = include_str!("shaders/bloom.wgsl");
 
 /// Built-in WGSL world-space debug line draw shader (AABBs and light gizmos).
 pub const DEBUG_WGSL_SOURCE: &str = include_str!("shaders/debug.wgsl");

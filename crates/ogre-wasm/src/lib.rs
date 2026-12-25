@@ -525,10 +525,61 @@ impl WasmOgreEngine {
             fxaa_enabled,
             ibl_intensity: safe_clamp(ibl_intensity, 0.0, 2.0, 0.35),
             environment: EnvironmentPreset::from_u32(environment_preset),
+            ..self.compositor
         };
         if let Some(renderer) = &mut self.renderer {
             renderer.set_compositor(self.compositor);
         }
+    }
+
+    /// Configures v1.2+ compositor extensions (HDRI Skybox background & optional MSAA 4x).
+    pub fn set_compositor_v2(
+        &mut self,
+        skybox_enabled: bool,
+        skybox_roughness: f32,
+        msaa_samples: u32,
+    ) {
+        self.compositor.skybox_enabled = skybox_enabled;
+        self.compositor.skybox_roughness = if skybox_roughness.is_finite() {
+            skybox_roughness.clamp(0.0, 1.0)
+        } else {
+            0.15
+        };
+        self.compositor.msaa_samples = if msaa_samples >= 4 { 4 } else { 1 };
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_compositor(self.compositor);
+        }
+    }
+
+    /// Enables or disables non-blocking GPU `TIMESTAMP_QUERY` pass profiling when supported.
+    pub fn set_gpu_profiling_enabled(&mut self, enabled: bool) -> bool {
+        self.renderer
+            .as_mut()
+            .is_some_and(|renderer| renderer.profile(enabled))
+    }
+
+    /// Returns the most recently resolved GPU pass timing sample as
+    /// `[frame, pre_skin_ms, shadow_ms, scene_ms, post_ms]`, or an empty array when unavailable.
+    pub fn gpu_timings(&mut self) -> Vec<f64> {
+        self.renderer
+            .as_mut()
+            .and_then(|renderer| renderer.gpu_times())
+            .map_or_else(Vec::new, |t| {
+                vec![
+                    t.frame as f64,
+                    t.pre_skin_ms,
+                    t.shadow_ms,
+                    t.scene_ms,
+                    t.post_ms,
+                ]
+            })
+    }
+
+    /// Returns the active MSAA sample count (`1` or `4`) currently bound by the GPU renderer.
+    pub fn active_msaa_samples(&self) -> u32 {
+        self.renderer
+            .as_ref()
+            .map_or(1, |renderer| renderer.active_msaa_samples())
     }
 
     /// Uploads raw RGBA8 pixel bytes (e.g. from browser `createImageBitmap`) and returns its texture ID.
@@ -1084,6 +1135,7 @@ impl WasmOgreEngine {
                     vertices: Vec::new(),
                     indices: Vec::new(),
                     morph_targets: Vec::new(),
+                    tangents: Vec::new(),
                 };
                 self.mesh_alive[idx] = false;
                 if let Some(renderer) = &mut self.renderer {

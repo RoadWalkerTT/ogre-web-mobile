@@ -1,5 +1,5 @@
 use crate::error::AssetError;
-use crate::material::{AlphaMode, PbrMaterial};
+use crate::material::{AlphaMode, PbrMaterial, TextureTransform};
 use crate::mesh::{MeshData, Vertex};
 use crate::skeleton::{
     AnimationChannel, AnimationClip, InterpolationMode, Joint, Keyframe, Skeleton,
@@ -216,6 +216,49 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
     load_gltf_from_slice_with_budget(bytes, MAX_GLTF_DECODED_BYTES)
 }
 
+fn parse_khr_texture_transform(
+    ext: Option<&gltf::json::Value>,
+) -> Result<TextureTransform, AssetError> {
+    let Some(ext) = ext else {
+        return Ok(TextureTransform::default());
+    };
+    let mut out = TextureTransform::default();
+    if let Some(arr) = ext.get("offset").and_then(|v| v.as_array()) {
+        if arr.len() >= 2 {
+            let x = arr[0].as_f64().unwrap_or(0.0) as f32;
+            let y = arr[1].as_f64().unwrap_or(0.0) as f32;
+            if !x.is_finite() || !y.is_finite() {
+                return Err(AssetError::GltfDecode(
+                    "KHR_texture_transform offset contains non-finite value".to_string(),
+                ));
+            }
+            out.offset = [x, y];
+        }
+    }
+    if let Some(rot) = ext.get("rotation").and_then(|v| v.as_f64()) {
+        let r = rot as f32;
+        if !r.is_finite() {
+            return Err(AssetError::GltfDecode(
+                "KHR_texture_transform rotation is non-finite".to_string(),
+            ));
+        }
+        out.rotation = r;
+    }
+    if let Some(arr) = ext.get("scale").and_then(|v| v.as_array()) {
+        if arr.len() >= 2 {
+            let sx = arr[0].as_f64().unwrap_or(1.0) as f32;
+            let sy = arr[1].as_f64().unwrap_or(1.0) as f32;
+            if !sx.is_finite() || !sy.is_finite() {
+                return Err(AssetError::GltfDecode(
+                    "KHR_texture_transform scale contains non-finite value".to_string(),
+                ));
+            }
+            out.scale = [sx, sy];
+        }
+    }
+    Ok(out)
+}
+
 /// Decodes a binary `.glb` or embedded `.gltf` byte slice while enforcing an explicit combined
 /// decoded + metadata + embedded-image byte cap (`max_decoded_bytes`, clamped to
 /// [`MAX_GLTF_DECODED_BYTES`]) *during* parsing before oversized buffers or structures are retained.
@@ -289,31 +332,64 @@ pub fn load_gltf_from_slice_with_budget(
             })
             .unwrap_or((0.0, 0.15));
 
-        let base_color_texture = pbr.base_color_texture().map(|t| {
-            let idx = t.texture().source().index();
-            srgb_image_indices.insert(idx);
-            idx as u32
-        });
-        let normal_texture = mat.normal_texture().map(|t| {
-            let idx = t.texture().source().index();
-            linear_image_indices.insert(idx);
-            idx as u32
-        });
-        let metallic_roughness_texture = pbr.metallic_roughness_texture().map(|t| {
-            let idx = t.texture().source().index();
-            linear_image_indices.insert(idx);
-            idx as u32
-        });
-        let occlusion_texture = mat.occlusion_texture().map(|t| {
-            let idx = t.texture().source().index();
-            linear_image_indices.insert(idx);
-            idx as u32
-        });
-        let emissive_texture = mat.emissive_texture().map(|t| {
-            let idx = t.texture().source().index();
-            srgb_image_indices.insert(idx);
-            idx as u32
-        });
+        let unlit = mat.extension_value("KHR_materials_unlit").is_some();
+
+        let mut base_color_uv_transform = TextureTransform::default();
+        let base_color_texture = match pbr.base_color_texture() {
+            Some(t) => {
+                base_color_uv_transform =
+                    parse_khr_texture_transform(t.extension_value("KHR_texture_transform"))?;
+                let idx = t.texture().source().index();
+                srgb_image_indices.insert(idx);
+                Some(idx as u32)
+            }
+            None => None,
+        };
+        let mut normal_uv_transform = TextureTransform::default();
+        let normal_texture = match mat.normal_texture() {
+            Some(t) => {
+                normal_uv_transform =
+                    parse_khr_texture_transform(t.extension_value("KHR_texture_transform"))?;
+                let idx = t.texture().source().index();
+                linear_image_indices.insert(idx);
+                Some(idx as u32)
+            }
+            None => None,
+        };
+        let mut orm_uv_transform = TextureTransform::default();
+        let metallic_roughness_texture = match pbr.metallic_roughness_texture() {
+            Some(t) => {
+                orm_uv_transform =
+                    parse_khr_texture_transform(t.extension_value("KHR_texture_transform"))?;
+                let idx = t.texture().source().index();
+                linear_image_indices.insert(idx);
+                Some(idx as u32)
+            }
+            None => None,
+        };
+        let occlusion_texture = match mat.occlusion_texture() {
+            Some(t) => {
+                if metallic_roughness_texture.is_none() {
+                    orm_uv_transform =
+                        parse_khr_texture_transform(t.extension_value("KHR_texture_transform"))?;
+                }
+                let idx = t.texture().source().index();
+                linear_image_indices.insert(idx);
+                Some(idx as u32)
+            }
+            None => None,
+        };
+        let mut emissive_uv_transform = TextureTransform::default();
+        let emissive_texture = match mat.emissive_texture() {
+            Some(t) => {
+                emissive_uv_transform =
+                    parse_khr_texture_transform(t.extension_value("KHR_texture_transform"))?;
+                let idx = t.texture().source().index();
+                srgb_image_indices.insert(idx);
+                Some(idx as u32)
+            }
+            None => None,
+        };
 
         let mat_name = mat.name().unwrap_or("UnnamedGltfMaterial").to_string();
         budget.account_bytes(
@@ -330,6 +406,7 @@ pub fn load_gltf_from_slice_with_budget(
             clearcoat_roughness,
             emissive: mat.emissive_factor(),
             double_sided: mat.double_sided(),
+            unlit,
             alpha_mode,
             depth_write: !matches!(alpha_mode, AlphaMode::Blend),
             normal_scale: mat.normal_texture().map(|n| n.scale()).unwrap_or(1.0),
@@ -339,6 +416,10 @@ pub fn load_gltf_from_slice_with_budget(
             metallic_roughness_texture,
             occlusion_texture,
             emissive_texture,
+            base_color_uv_transform,
+            normal_uv_transform,
+            orm_uv_transform,
+            emissive_uv_transform,
             regions: None,
             layers: None,
             source_texture_uri: None,
@@ -436,6 +517,32 @@ pub fn load_gltf_from_slice_with_budget(
                 for (v, uv) in vertices.iter_mut().zip(uvs.into_f32()) {
                     v.uv = uv;
                 }
+            }
+            let mut tangents: Vec<[f32; 4]> = Vec::new();
+            if let Some(tan_iter) = reader.read_tangents() {
+                let tan_bytes = vert_count
+                    .checked_mul(std::mem::size_of::<[f32; 4]>())
+                    .ok_or_else(|| AssetError::GltfDecode("glTF tangent size overflow".into()))?;
+                budget.account_bytes(tan_bytes, "mesh tangents")?;
+                tangents.try_reserve_exact(vert_count).map_err(|_| {
+                    AssetError::GltfDecode("failed to allocate glTF tangent buffer".to_string())
+                })?;
+                for t in tan_iter.take(vert_count) {
+                    if t.iter().any(|c| !c.is_finite()) {
+                        return Err(AssetError::GltfDecode(format!(
+                            "glTF mesh '{mesh_name}' primitive {prim_idx} contains non-finite TANGENT"
+                        )));
+                    }
+                    let len = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+                    let dir = if len > 1e-6 {
+                        [t[0] / len, t[1] / len, t[2] / len]
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    };
+                    let w = if t[3] < 0.0 { -1.0 } else { 1.0 };
+                    tangents.push([dir[0], dir[1], dir[2], w]);
+                }
+                tangents.resize(vert_count, [1.0, 0.0, 0.0, 1.0]);
             }
             let mut has_skin_weights = false;
             if let Some(joints) = reader.read_joints(0) {
@@ -584,6 +691,7 @@ pub fn load_gltf_from_slice_with_budget(
                 vertices,
                 indices,
                 morph_targets,
+                tangents,
             });
             mesh_max_weighted_joint.push(max_weighted_joint);
             prim_entries.push((flat_mesh_idx, mat_idx));
@@ -1298,7 +1406,7 @@ mod tests {
         let positions: [f32; 9] = [0.0, 0.5, 0.0, -0.5, -0.5, 0.0, 0.5, -0.5, 0.0];
         let bin_bytes: Vec<u8> = bytemuck::cast_slice(&positions).to_vec();
         let mut bin_padded = bin_bytes.clone();
-        while bin_padded.len() % 4 != 0 {
+        while !bin_padded.len().is_multiple_of(4) {
             bin_padded.push(0);
         }
 
@@ -1535,11 +1643,11 @@ mod tests {
 
     fn pack_glb(json: &str, bin: &[u8]) -> Vec<u8> {
         let mut jp = json.as_bytes().to_vec();
-        while jp.len() % 4 != 0 {
+        while !jp.len().is_multiple_of(4) {
             jp.push(b' ');
         }
         let mut bp = bin.to_vec();
-        while bp.len() % 4 != 0 {
+        while !bp.len().is_multiple_of(4) {
             bp.push(0);
         }
         let total = 12 + 8 + jp.len() + 8 + bp.len();
@@ -1976,5 +2084,92 @@ mod tests {
         assert!(load_gltf_from_slice_with_budget(&mat_only_glb, 1).is_err());
         let loaded_mat = load_gltf_from_slice(&mat_only_glb).unwrap();
         assert!(loaded_mat.estimated_decoded_bytes >= std::mem::size_of::<PbrMaterial>() + 9);
+    }
+
+    #[test]
+    fn parses_khr_materials_unlit_texture_transform_and_explicit_tangents() {
+        let mut bin = Vec::new();
+        // 3 positions (36 bytes)
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        // 3 tangents (48 bytes): +X with w=-1
+        for t in [
+            [1.0f32, 0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, -1.0],
+        ] {
+            for f in t {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let img_offset = bin.len();
+        bin.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let img_len = bin.len() - img_offset;
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "extensionsUsed": ["KHR_materials_unlit", "KHR_texture_transform"],
+                "scene": 0,
+                "scenes": [{{"nodes": [0]}}],
+                "nodes": [{{"name": "UnlitQuad", "mesh": 0}}],
+                "buffers": [{{"byteLength": {}}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+                    {{"buffer": 0, "byteOffset": 36, "byteLength": 48}},
+                    {{"buffer": 0, "byteOffset": {img_offset}, "byteLength": {img_len}}}
+                ],
+                "accessors": [
+                    {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0]}},
+                    {{"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC4"}}
+                ],
+                "images": [{{"bufferView": 2, "mimeType": "image/png"}}],
+                "textures": [{{"source": 0}}],
+                "materials": [{{
+                    "name": "UnlitTransformed",
+                    "pbrMetallicRoughness": {{
+                        "baseColorFactor": [0.9, 0.8, 0.7, 1.0],
+                        "baseColorTexture": {{
+                            "index": 0,
+                            "extensions": {{
+                                "KHR_texture_transform": {{
+                                    "offset": [0.25, 0.5],
+                                    "rotation": 0.7853982,
+                                    "scale": [2.0, 3.0]
+                                }}
+                            }}
+                        }}
+                    }},
+                    "extensions": {{
+                        "KHR_materials_unlit": {{}}
+                    }}
+                }}],
+                "meshes": [{{
+                    "name": "Tri",
+                    "primitives": [{{
+                        "attributes": {{"POSITION": 0, "TANGENT": 1}},
+                        "material": 0
+                    }}]
+                }}]
+            }}"#,
+            bin.len()
+        );
+        let glb = pack_glb(&json, &bin);
+        let loaded = load_gltf_from_slice(&glb).expect("valid v1.2 glTF extensions");
+        assert!(loaded.materials[0].unlit);
+        let xform = loaded.materials[0].base_color_uv_transform;
+        assert_eq!(xform.offset, [0.25, 0.5]);
+        assert!((xform.rotation - std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+        assert_eq!(xform.scale, [2.0, 3.0]);
+        assert_eq!(loaded.meshes[0].tangents.len(), 3);
+        assert_eq!(loaded.meshes[0].tangents[0], [1.0, 0.0, 0.0, -1.0]);
+        assert_eq!(loaded.meshes[0].tangents[1], [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(loaded.meshes[0].tangents[2], [0.0, 0.0, 1.0, -1.0]);
     }
 }

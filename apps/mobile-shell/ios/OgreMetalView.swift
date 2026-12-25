@@ -275,6 +275,14 @@ public final class OgreMobileEngine {
         return meshCount
     }
 
+    public struct GpuTimings: Sendable {
+        public let frame: Double
+        public let preSkinMs: Double
+        public let shadowMs: Double
+        public let sceneMs: Double
+        public let postMs: Double
+    }
+
     public func configureCompositor(
         shadows: Bool = true,
         toneMapping: Bool = true,
@@ -285,6 +293,43 @@ public final class OgreMobileEngine {
         withHandle(()) { h in
             ogre_mobile_set_compositor(h, shadows, toneMapping, exposure, bloom, fxaa)
         }
+    }
+
+    public func configureSkyboxAndMsaa(
+        skyboxEnabled: Bool = true,
+        skyboxRoughness: Float = 0.15,
+        msaaSamples: UInt32 = 4
+    ) {
+        withHandle(()) { h in
+            ogre_mobile_set_compositor_v2(h, skyboxEnabled, skyboxRoughness, msaaSamples)
+        }
+    }
+
+    @discardableResult
+    public func setGpuProfilingEnabled(_ enabled: Bool) -> Bool {
+        withHandle(false) { h in ogre_mobile_set_gpu_profiling(h, enabled) }
+    }
+
+    public func gpuTimings() -> GpuTimings? {
+        withHandle(nil) { h in
+            var buf = [Double](repeating: 0.0, count: 5)
+            let ok = buf.withUnsafeMutableBufferPointer { ptr in
+                guard let base = ptr.baseAddress else { return false }
+                return ogre_mobile_get_gpu_timings(h, base)
+            }
+            guard ok else { return nil }
+            return GpuTimings(
+                frame: buf[0],
+                preSkinMs: buf[1],
+                shadowMs: buf[2],
+                sceneMs: buf[3],
+                postMs: buf[4]
+            )
+        }
+    }
+
+    public func residentAssetBytes() -> UInt64 {
+        withHandle(0) { h in ogre_mobile_resident_asset_bytes(h) }
     }
 
     /// Switches Split-Sum HDRI preset (`0 = Studio`, `1 = Sunset`, `2 = Night`).

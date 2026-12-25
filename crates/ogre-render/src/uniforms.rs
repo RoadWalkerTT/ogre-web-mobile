@@ -7,8 +7,10 @@ pub const MAX_LIGHTS: usize = 4;
 pub const MAX_SKIN_JOINTS: usize = 64;
 const _: () = assert!(MAX_SKIN_JOINTS == ogre_assets::MAX_GPU_SKIN_JOINTS);
 pub const SHADOW_CASCADE_COUNT: usize = 3;
+/// Total shadow atlas tiles: 3 directional CSM cascades + 1 primary spot light perspective tile.
+pub const SHADOW_ATLAS_TILES: usize = SHADOW_CASCADE_COUNT + 1;
 pub const SHADOW_TILE_SIZE: u32 = 512;
-pub const SHADOW_ATLAS_WIDTH: u32 = SHADOW_TILE_SIZE * (SHADOW_CASCADE_COUNT as u32);
+pub const SHADOW_ATLAS_WIDTH: u32 = SHADOW_TILE_SIZE * (SHADOW_ATLAS_TILES as u32);
 pub const SHADOW_ATLAS_HEIGHT: u32 = SHADOW_TILE_SIZE;
 
 /// 16-byte aligned GPU skeletal joint matrix palette (`64 * 64 = 4096 bytes`, WebGL 2 compliant).
@@ -55,16 +57,22 @@ impl ShadowCascadeUniform {
     }
 }
 
-/// 16-byte aligned camera + 3-cascade CSM directional shadow uniform buffer (`304 bytes`).
+/// 16-byte aligned camera + 3-cascade CSM + primary spot shadow + skybox uniform buffer (`464 bytes`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct CameraUniform {
     pub view_proj: [[f32; 4]; 4],
+    pub inv_view_proj: [[f32; 4]; 4],
     pub cascade_vp: [[[f32; 4]; 4]; SHADOW_CASCADE_COUNT],
+    pub spot_vp: [[f32; 4]; 4],
     /// x = split0, y = split1, z = split2, w = cascade count (3.0)
     pub cascade_splits: [f32; 4],
+    /// x = spot_shadow_enabled (0/1), y = spot_light_slot (0..3), z = spot_bias, w = 0
+    pub spot_shadow_info: [f32; 4],
     pub camera_pos: [f32; 4],
     pub camera_forward: [f32; 4],
+    /// x = skybox_roughness (0..1), y = skybox_enabled (0/1), z = 0, w = 0
+    pub skybox_params: [f32; 4],
 }
 
 impl CameraUniform {
@@ -73,24 +81,102 @@ impl CameraUniform {
         cascade_vps: [Mat4; SHADOW_CASCADE_COUNT],
         splits: [f32; SHADOW_CASCADE_COUNT],
     ) -> Self {
+        Self::from_camera_full(
+            camera,
+            cascade_vps,
+            splits,
+            None,
+            &CompositorConfig::default(),
+        )
+    }
+
+    pub fn from_camera_full(
+        camera: &Camera,
+        cascade_vps: [Mat4; SHADOW_CASCADE_COUNT],
+        splits: [f32; SHADOW_CASCADE_COUNT],
+        spot_shadow: Option<(usize, Mat4)>,
+        compositor: &CompositorConfig,
+    ) -> Self {
         let forward = (camera.target - camera.position).normalize_or_zero();
         let fwd = if forward.length_squared() > 1e-4 {
             forward
         } else {
             Vec3::NEG_Z
         };
+        let vp = camera.view_projection_matrix();
+        let inv_vp = vp.inverse();
+        let inv_vp = if inv_vp.is_finite() {
+            inv_vp
+        } else {
+            Mat4::IDENTITY
+        };
+        let (spot_vp, spot_shadow_info) = match spot_shadow {
+            Some((slot, mat)) => (mat.to_cols_array_2d(), [1.0, slot as f32, 0.0018, 0.0]),
+            None => (Mat4::IDENTITY.to_cols_array_2d(), [0.0, 0.0, 0.0018, 0.0]),
+        };
         Self {
-            view_proj: camera.view_projection_matrix().to_cols_array_2d(),
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: inv_vp.to_cols_array_2d(),
             cascade_vp: [
                 cascade_vps[0].to_cols_array_2d(),
                 cascade_vps[1].to_cols_array_2d(),
                 cascade_vps[2].to_cols_array_2d(),
             ],
+            spot_vp,
             cascade_splits: [splits[0], splits[1], splits[2], SHADOW_CASCADE_COUNT as f32],
+            spot_shadow_info,
             camera_pos: [camera.position.x, camera.position.y, camera.position.z, 1.0],
             camera_forward: [fwd.x, fwd.y, fwd.z, 0.0],
+            skybox_params: [
+                compositor.skybox_roughness.clamp(0.0, 1.0),
+                if compositor.skybox_enabled { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
         }
     }
+}
+
+/// Computes the perspective shadow view-projection matrix for a [`LightType::Spot`] light.
+pub fn compute_spot_light_vp(light: &Light) -> Mat4 {
+    let (range, outer_angle_rad) = match light.light_type {
+        LightType::Spot {
+            range,
+            outer_angle_rad,
+            ..
+        } => (range.max(0.5), outer_angle_rad.clamp(0.08, 1.52)),
+        _ => (20.0, 0.785),
+    };
+    let dir = light.direction.normalize_or_zero();
+    let dir = if dir.length_squared() > 1e-4 {
+        dir
+    } else {
+        Vec3::NEG_Y
+    };
+    let up = if dir.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
+    let view = Mat4::look_at_rh(light.position, light.position + dir, up);
+    let fov_y = (outer_angle_rad * 2.0).clamp(0.16, std::f32::consts::PI - 0.08);
+    let near = (range * 0.01).clamp(0.05, 0.5);
+    let proj = Mat4::perspective_rh(fov_y, 1.0, near, range);
+    proj * view
+}
+
+/// Returns the ordered GPU light slot (`0..MAX_LIGHTS`) and reference for the primary spot light,
+/// matching [`LightArrayUniform`]'s directional-first slot ordering.
+pub fn primary_spot_light_slot(lights: &[Light]) -> Option<(usize, &Light)> {
+    let primary_dir_idx = lights
+        .iter()
+        .position(|l| matches!(l.light_type, LightType::Directional));
+    let ordered_iter = primary_dir_idx
+        .into_iter()
+        .chain((0..lights.len()).filter(|&i| Some(i) != primary_dir_idx));
+    for (slot, idx) in ordered_iter.take(MAX_LIGHTS).enumerate() {
+        let light = &lights[idx];
+        if matches!(light.light_type, LightType::Spot { .. }) {
+            return Some((slot, light));
+        }
+    }
+    None
 }
 
 /// Computes a single orthographic directional shadow projection matrix centered on the origin.
@@ -154,7 +240,7 @@ impl ModelUniform {
     }
 }
 
-/// 16-byte aligned PBR material uniform (`208 bytes`, WebGL 2 compliant).
+/// 16-byte aligned PBR material uniform (`288 bytes`, WebGL 2 compliant).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct MaterialUniform {
@@ -162,10 +248,16 @@ pub struct MaterialUniform {
     pub emissive_metallic: [f32; 4],
     /// x = roughness, y = normal_scale, z = occlusion_strength, w = alpha_cutoff (< 0 disabled)
     pub pbr_params: [f32; 4],
-    /// x = clearcoat, y = clearcoat_roughness, z = double_sided (0/1), w = texture flags (bits 0..5) and region mode (bit 6)
+    /// x = clearcoat, y = clearcoat_roughness, z = double_sided (0/1),
+    /// w = texture flags (bits 0..5), region mode (bit 6), unlit flag (bit 7)
     pub clearcoat_params: [f32; 4],
     pub regions: [[f32; 4]; 4],
     pub layers: [[f32; 4]; 5],
+    /// Per-channel `KHR_texture_transform` `[offset.x, offset.y, scale.x, scale.y]`
+    /// ordered as `[albedo, normal, orm, emissive]`.
+    pub uv_transforms: [[f32; 4]; 4],
+    /// Per-channel `KHR_texture_transform` rotation in radians `[albedo, normal, orm, emissive]`.
+    pub uv_rotations: [f32; 4],
 }
 
 impl MaterialUniform {
@@ -173,6 +265,16 @@ impl MaterialUniform {
         let alpha_cutoff = match mat.alpha_mode {
             AlphaMode::Mask { cutoff } => cutoff,
             _ => -1.0,
+        };
+        let mut flags = 0u32;
+        if mat.regions.is_some() {
+            flags |= 64;
+        }
+        if mat.unlit {
+            flags |= 128;
+        }
+        let pack_uv = |t: ogre_assets::TextureTransform| -> [f32; 4] {
+            [t.offset[0], t.offset[1], t.scale[0], t.scale[1]]
         };
         Self {
             base_color: mat.base_color,
@@ -192,12 +294,32 @@ impl MaterialUniform {
                 mat.clearcoat.clamp(0.0, 1.0),
                 mat.clearcoat_roughness.clamp(0.04, 1.0),
                 if mat.double_sided { 1.0 } else { 0.0 },
-                if mat.regions.is_some() { 64.0 } else { 0.0 },
+                flags as f32,
             ],
             regions: mat.regions.unwrap_or_default(),
             layers: mat.layers.unwrap_or_default(),
+            uv_transforms: [
+                pack_uv(mat.base_color_uv_transform),
+                pack_uv(mat.normal_uv_transform),
+                pack_uv(mat.orm_uv_transform),
+                pack_uv(mat.emissive_uv_transform),
+            ],
+            uv_rotations: [
+                mat.base_color_uv_transform.rotation,
+                mat.normal_uv_transform.rotation,
+                mat.orm_uv_transform.rotation,
+                mat.emissive_uv_transform.rotation,
+            ],
         }
     }
+}
+
+/// 16-byte aligned Dual Kawase Bloom pass uniform (`16 bytes`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct BloomUniform {
+    /// x = 1/src_w, y = 1/src_h, z = threshold, w = radius_scale
+    pub params: [f32; 4],
 }
 
 /// 16-byte aligned single GPU light entry (`64 bytes`, supports Directional, Point, and Spot cone).
@@ -367,8 +489,9 @@ mod tests {
         assert_eq!(size_of::<CameraUniform>() % 16, 0);
         assert_eq!(size_of::<ShadowCascadeUniform>() % 16, 0);
         assert_eq!(size_of::<ModelUniform>() % 16, 0);
-        assert_eq!(size_of::<MaterialUniform>(), 208);
+        assert_eq!(size_of::<MaterialUniform>(), 288);
         assert_eq!(std::mem::offset_of!(MaterialUniform, regions), 64);
+        assert_eq!(size_of::<BloomUniform>(), 16);
         assert_eq!(size_of::<GpuLight>() % 16, 0);
         assert_eq!(size_of::<LightArrayUniform>() % 16, 0);
         assert_eq!(size_of::<CompositorUniform>() % 16, 0);

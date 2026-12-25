@@ -43,7 +43,7 @@ if count != 1:
 cargo_path.write_text(cargo_updated, encoding="utf-8")
 
 # 1b. Workspace internal crate path+version dependencies
-for rel in ("crates/ogre-render/Cargo.toml", "crates/ogre-wasm/Cargo.toml", "crates/ogre-mobile/Cargo.toml"):
+for rel in ("crates/ogre-render/Cargo.toml", "crates/ogre-wasm/Cargo.toml", "crates/ogre-mobile/Cargo.toml", "crates/ogre-physics-rapier/Cargo.toml"):
     p = root / rel
     text = p.read_text(encoding="utf-8")
     text = re.sub(

@@ -10,7 +10,7 @@ struct Actor {
     offsets: [u32; 4],
     paint: MaterialUniform,
 }
-const _: () = assert!(size_of::<Actor>() == 224);
+const _: () = assert!(size_of::<Actor>() == 304);
 struct Group {
     lead: usize,
     start: u32,
@@ -32,6 +32,7 @@ impl Animated {
         frame: &wgpu::BindGroupLayout,
         material: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
+        sample_count: u32,
     ) -> Self {
         let entry = |binding, visibility, size| wgpu::BindGroupLayoutEntry {
             binding,
@@ -107,7 +108,10 @@ impl Animated {
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
-                multisample: Default::default(),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    ..Default::default()
+                },
                 multiview: None,
                 cache: None,
             })
@@ -183,6 +187,8 @@ impl Animated {
                     || frame.keys[slot] != frame.keys[id]
                     || frame.uniforms[slot * stride + 16..slot * stride + 64]
                         != frame.uniforms[id * stride + 16..id * stride + 64]
+                    || frame.uniforms[slot * stride + 208..slot * stride + 288]
+                        != frame.uniforms[id * stride + 208..id * stride + 288]
                 {
                     continue;
                 }

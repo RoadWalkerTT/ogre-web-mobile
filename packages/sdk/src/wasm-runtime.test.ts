@@ -1376,4 +1376,121 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
       root.dispose();
     }
   });
+
+  it("exposes v1.2/v1.3 compositor v2, GPU profiling, resource stats, and glTF extensions in both WASM builds", async (t) => {
+    const builds = [
+      { name: "wasm-webgpu", dir: resolve(currentDir, "../wasm-webgpu") },
+      { name: "wasm-webgl", dir: resolve(currentDir, "../wasm-webgl") },
+    ];
+    for (const build of builds) {
+      const bin = resolve(build.dir, "ogre_wasm_bg.wasm");
+      const js = resolve(build.dir, "ogre_wasm.js");
+      if (!existsSync(bin) || !existsSync(js)) {
+        t.skip(`${build.name} artifact not built yet; run ./scripts/build-wasm.sh`);
+        return;
+      }
+      const mod = (await import(pathToFileURL(js).href)) as unknown as NodeWasmExports;
+      mod.initSync({ module: readFileSync(bin) });
+      const root = new OgreRoot({ wasmEngine: new mod.WasmOgreEngine(`V130_${build.name}`, 640, 480) });
+      try {
+        root.setCompositor({
+          shadowsEnabled: true,
+          toneMappingEnabled: true,
+          exposure: 1.15,
+          bloomIntensity: 0.25,
+          fxaaEnabled: true,
+          iblIntensity: 0.45,
+          environment: "sunset",
+          skyboxEnabled: true,
+          skyboxRoughness: 0.2,
+          msaaSamples: 4,
+        });
+        assert.equal(root.setGpuProfilingEnabled(true), false);
+        assert.equal(root.getGpuTimings(), null);
+        const stats = root.getResourceStats();
+        assert.equal(stats.activeMsaaSamples, 1);
+        assert.ok(stats.activeMeshes >= 1);
+        assert.ok(stats.activeMaterials >= 1);
+
+        // Verify a GLB using KHR_materials_unlit + KHR_texture_transform + explicit TANGENT imports cleanly.
+        const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+        const nrm = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+        const tan = new Float32Array([1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1]);
+        const uv = new Float32Array([0, 0, 1, 0, 0, 1]);
+        const binBytes = new Uint8Array(pos.byteLength + nrm.byteLength + tan.byteLength + uv.byteLength);
+        binBytes.set(new Uint8Array(pos.buffer), 0);
+        binBytes.set(new Uint8Array(nrm.buffer), 36);
+        binBytes.set(new Uint8Array(tan.buffer), 72);
+        binBytes.set(new Uint8Array(uv.buffer), 120);
+        const jsonStr = JSON.stringify({
+          asset: { version: "2.0" },
+          scene: 0,
+          scenes: [{ nodes: [0] }],
+          nodes: [{ name: "UnlitTanNode", mesh: 0 }],
+          meshes: [{
+            name: "UnlitTanMesh",
+            primitives: [{
+              attributes: { POSITION: 0, NORMAL: 1, TANGENT: 2, TEXCOORD_0: 3 },
+              material: 0,
+            }],
+          }],
+          materials: [{
+            name: "UnlitMat",
+            pbrMetallicRoughness: {
+              baseColorFactor: [0.9, 0.4, 0.2, 1.0],
+              baseColorTexture: {
+                index: 0,
+                extensions: {
+                  KHR_texture_transform: { offset: [0.25, 0.5], scale: [2.0, 2.0], rotation: 0.5 },
+                },
+              },
+            },
+            extensions: { KHR_materials_unlit: {} },
+          }],
+          textures: [{ source: 0 }],
+          images: [{ uri: "external_unused.png" }],
+          buffers: [{ byteLength: binBytes.byteLength }],
+          bufferViews: [
+            { buffer: 0, byteOffset: 0, byteLength: 36 },
+            { buffer: 0, byteOffset: 36, byteLength: 36 },
+            { buffer: 0, byteOffset: 72, byteLength: 48 },
+            { buffer: 0, byteOffset: 120, byteLength: 24 },
+          ],
+          accessors: [
+            { bufferView: 0, componentType: 5126, count: 3, type: "VEC3", min: [0, 0, 0], max: [1, 1, 0] },
+            { bufferView: 1, componentType: 5126, count: 3, type: "VEC3" },
+            { bufferView: 2, componentType: 5126, count: 3, type: "VEC4" },
+            { bufferView: 3, componentType: 5126, count: 3, type: "VEC2" },
+          ],
+        });
+        const enc = new TextEncoder().encode(jsonStr);
+        const jp = new Uint8Array(Math.ceil(enc.byteLength / 4) * 4);
+        jp.fill(0x20);
+        jp.set(enc);
+        const bp = new Uint8Array(Math.ceil(binBytes.byteLength / 4) * 4);
+        bp.set(binBytes);
+        const total = 12 + 8 + jp.byteLength + 8 + bp.byteLength;
+        const glb = new Uint8Array(total);
+        const dv = new DataView(glb.buffer);
+        dv.setUint32(0, 0x46546c67, true);
+        dv.setUint32(4, 2, true);
+        dv.setUint32(8, total, true);
+        dv.setUint32(12, jp.byteLength, true);
+        dv.setUint32(16, 0x4e4f534a, true);
+        glb.set(jp, 20);
+        const boff = 20 + jp.byteLength;
+        dv.setUint32(boff, bp.byteLength, true);
+        dv.setUint32(boff + 4, 0x004e4942, true);
+        glb.set(bp, boff + 8);
+
+        const sm = root.getSceneManager();
+        const spawned = sm.loadGltf(glb);
+        assert.equal(spawned, 1);
+        const frame = root.renderOneFrame();
+        assert.ok(frame.instanceCount >= 1);
+      } finally {
+        root.dispose();
+      }
+    }
+  });
 });

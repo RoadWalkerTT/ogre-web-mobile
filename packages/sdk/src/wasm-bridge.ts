@@ -300,6 +300,26 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
     // No-op in headless fallback mode.
   }
 
+  set_compositor_v2(
+    _skyboxEnabled: boolean,
+    _skyboxRoughness: number,
+    _msaaSamples: number
+  ): void {
+    // No-op in headless fallback mode.
+  }
+
+  set_gpu_profiling_enabled(_enabled: boolean): boolean {
+    return false;
+  }
+
+  gpu_timings(): Float64Array {
+    return new Float64Array(0);
+  }
+
+  active_msaa_samples(): number {
+    return 1;
+  }
+
   upload_texture_rgba(
     _name: string,
     width: number,

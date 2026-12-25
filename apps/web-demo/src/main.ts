@@ -192,10 +192,27 @@ async function bootstrap() {
   const shadowsEl = document.getElementById("opt-shadows") as HTMLInputElement | null;
   const tonemapEl = document.getElementById("opt-tonemap") as HTMLInputElement | null;
   const fxaaEl = document.getElementById("opt-fxaa") as HTMLInputElement | null;
+  const skyboxEl = document.getElementById("opt-skybox") as HTMLInputElement | null;
+  const skyboxRoughEl = document.getElementById("opt-skybox-rough") as HTMLInputElement | null;
+  const msaaEl = document.getElementById("opt-msaa") as HTMLInputElement | null;
+  const gpuProfileEl = document.getElementById("opt-gpu-profile") as HTMLInputElement | null;
   const exposureEl = document.getElementById("opt-exposure") as HTMLInputElement | null;
   const bloomEl = document.getElementById("opt-bloom") as HTMLInputElement | null;
   const envEl = document.getElementById("opt-env") as HTMLSelectElement | null;
   const debugEl = document.getElementById("opt-debug") as HTMLInputElement | null;
+
+  let gpuProfilingActive = false;
+  gpuProfileEl?.addEventListener("input", () => {
+    const requested = Boolean(gpuProfileEl.checked);
+    gpuProfilingActive = root.setGpuProfilingEnabled(requested);
+    if (statusMsg) {
+      statusMsg.textContent = requested
+        ? gpuProfilingActive
+          ? "GPU TIMESTAMP_QUERY profiler active."
+          : "GPU TIMESTAMP_QUERY unavailable on this adapter."
+        : "GPU profiler OFF.";
+    }
+  });
 
   debugEl?.addEventListener("input", () => {
     const on = Boolean(debugEl.checked);
@@ -213,10 +230,13 @@ async function bootstrap() {
       fxaaEnabled: fxaaEl?.checked ?? true,
       iblIntensity: 0.35,
       environment: env,
+      skyboxEnabled: skyboxEl?.checked ?? true,
+      skyboxRoughness: Number(skyboxRoughEl?.value ?? 0.15),
+      msaaSamples: msaaEl?.checked ? 4 : 1,
     };
     root.setCompositor(opts);
   };
-  [shadowsEl, tonemapEl, fxaaEl, exposureEl, bloomEl, envEl].forEach((el) =>
+  [shadowsEl, tonemapEl, fxaaEl, skyboxEl, skyboxRoughEl, msaaEl, exposureEl, bloomEl, envEl].forEach((el) =>
     el?.addEventListener("input", syncCompositor)
   );
   syncCompositor();
@@ -386,19 +406,28 @@ async function bootstrap() {
     if (hudMetrics) {
       const instantFps = dt > 0.0001 ? 1 / dt : 60;
       smoothedFps = smoothedFps * 0.9 + instantFps * 0.1;
+      const res = root.getResourceStats();
+      const timings = gpuProfilingActive ? root.getGpuTimings() : null;
       const isCompact = window.innerWidth <= 768;
-      hudMetrics.textContent = isCompact
-        ? `${stats.backend.toUpperCase()} | ${Math.round(smoothedFps)} FPS | DC ${stats.queuedDrawCalls} | Inst ${stats.instanceCount}`
+      const lines = isCompact
+        ? [`${stats.backend.toUpperCase()} | ${Math.round(smoothedFps)} FPS | DC ${stats.queuedDrawCalls} | MSAA ${res.activeMsaaSamples}x`]
         : [
             `Mode:       ${modeLabel}`,
-            `Backend:    ${stats.backend}`,
+            `Backend:    ${stats.backend} (MSAA ${res.activeMsaaSamples}x)`,
             `FPS:        ${Math.round(smoothedFps)}`,
             `Draw Calls: ${stats.queuedDrawCalls} (instanced)`,
             `Instances:  ${stats.instanceCount}`,
             `Culled:     ${stats.culledEntities}`,
             `Nodes:      ${stats.activeNodes}`,
+            `Assets:     ${(res.residentAssetBytes / 1024).toFixed(1)} KB`,
             `Frame:      ${stats.frameIndex}`,
-          ].join("\n");
+          ];
+      if (timings) {
+        lines.push(
+          `GPU Pass:   Shad ${timings.shadowMs.toFixed(2)} | Scene ${timings.sceneMs.toFixed(2)} | Post ${timings.postMs.toFixed(2)} ms`
+        );
+      }
+      hudMetrics.textContent = lines.join("\n");
     }
   });
 }

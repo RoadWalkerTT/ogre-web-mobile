@@ -1664,4 +1664,58 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
     }
   });
 
+  it("forwards v1.2/v1.3 skybox, MSAA, GPU profiler timings, and resource stats", () => {
+    const compositorV2Calls: [boolean, number, number][] = [];
+    let profilingEnabled = false;
+    let timingsSample = new Float64Array(0);
+
+    const bridge = Object.assign(new InMemoryEngineBridge("v130", 800, 600), {
+      set_compositor_v2(skybox: boolean, roughness: number, msaa: number) {
+        compositorV2Calls.push([skybox, roughness, msaa]);
+      },
+      set_gpu_profiling_enabled(enabled: boolean) {
+        profilingEnabled = enabled;
+        return enabled;
+      },
+      gpu_timings() {
+        return timingsSample;
+      },
+      active_msaa_samples() {
+        return 4;
+      },
+    });
+
+    const root = new OgreRoot({ wasmEngine: bridge });
+    root.setCompositor({
+      shadowsEnabled: true,
+      toneMappingEnabled: true,
+      exposure: 1.2,
+      bloomIntensity: 0.3,
+      fxaaEnabled: true,
+      iblIntensity: 0.4,
+      environment: "sunset",
+      skyboxEnabled: true,
+      skyboxRoughness: 0.25,
+      msaaSamples: 4,
+    });
+    assert.deepEqual(compositorV2Calls, [[true, 0.25, 4]]);
+    assert.equal(root.setGpuProfilingEnabled(true), true);
+    assert.equal(profilingEnabled, true);
+    assert.equal(root.getGpuTimings(), null);
+
+    timingsSample = Float64Array.from([7, 0.12, 0.45, 1.25, 0.31]);
+    assert.deepEqual(root.getGpuTimings(), {
+      frame: 7,
+      preSkinMs: 0.12,
+      shadowMs: 0.45,
+      sceneMs: 1.25,
+      postMs: 0.31,
+    });
+
+    const res = root.getResourceStats();
+    assert.equal(res.activeMsaaSamples, 4);
+    assert.equal(typeof res.residentAssetBytes, "number");
+    root.dispose();
+  });
+
 });

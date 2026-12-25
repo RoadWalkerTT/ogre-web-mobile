@@ -11,8 +11,8 @@ android {
         applicationId = "org.ogrewm.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 10006
-        versionName = "1.0.6"
+        versionCode = 10300
+        versionName = "1.3.0"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }

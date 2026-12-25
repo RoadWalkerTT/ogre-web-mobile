@@ -6,14 +6,15 @@ use crate::error::RenderError;
 use crate::gpu_timer::{GpuTimer, GpuTimings, RenderStage};
 use crate::ibl::{parse_radiance_hdr, GpuIblResources};
 use crate::renderer::{
-    FrameRenderStats, InstanceData, InstancedBatch, DEBUG_WGSL_SOURCE, PBR_WGSL_SOURCE,
-    POSTPROCESS_WGSL_SOURCE, SHADOW_WGSL_SOURCE,
+    FrameRenderStats, InstanceData, InstancedBatch, BLOOM_WGSL_SOURCE, DEBUG_WGSL_SOURCE,
+    PBR_WGSL_SOURCE, POSTPROCESS_WGSL_SOURCE, SHADOW_WGSL_SOURCE, SKYBOX_WGSL_SOURCE,
 };
 use crate::shadow_cache::{self, ShadowCache};
 use crate::uniforms::{
-    compute_csm_light_vps, CameraUniform, CompositorUniform, LightArrayUniform, MaterialUniform,
-    ShadowCascadeUniform, SkinUniform, SHADOW_ATLAS_HEIGHT, SHADOW_ATLAS_WIDTH,
-    SHADOW_CASCADE_COUNT, SHADOW_TILE_SIZE,
+    compute_csm_light_vps, compute_spot_light_vp, primary_spot_light_slot, BloomUniform,
+    CameraUniform, CompositorUniform, LightArrayUniform, MaterialUniform, ShadowCascadeUniform,
+    SkinUniform, SHADOW_ATLAS_HEIGHT, SHADOW_ATLAS_TILES, SHADOW_ATLAS_WIDTH, SHADOW_CASCADE_COUNT,
+    SHADOW_TILE_SIZE,
 };
 use ogre_assets::{AlphaMode, MeshData, PbrMaterial, TextureData, TextureFormat, Vertex};
 use ogre_core::{Camera, Mat4, SceneManager};
@@ -46,7 +47,9 @@ fn material_fallback_mask(mat: &PbrMaterial) -> f32 {
     let flat_normal = mat.normal_texture.is_none() && mat.normal_scale == 0.0;
     let white_orm = mat.metallic_roughness_texture.is_none() && mat.occlusion_texture.is_none();
     let white_emissive = mat.emissive_texture.is_none();
-    let shared_emissive = !white_albedo && mat.emissive_texture == mat.base_color_texture;
+    let shared_emissive = !white_albedo
+        && mat.emissive_texture == mat.base_color_texture
+        && mat.emissive_uv_transform == mat.base_color_uv_transform;
     let default_normal = mat.normal_texture.is_none() && !flat_normal;
     (u8::from(white_albedo)
         | (u8::from(flat_normal) << 1)
@@ -146,12 +149,41 @@ pub const fn align_up(value: u64, alignment: u64) -> u64 {
     value.div_ceil(alignment) * alignment
 }
 
+/// Packs a unit 3D tangent + handedness (`+1` or `-1`) into a single normal finite `f32`
+/// using 13-bit octahedral encoding (`< 0.02°` error). Returns `0.0` for degenerate inputs.
+pub(crate) fn pack_tangent_f32(tangent: [f32; 4]) -> f32 {
+    let mut x = tangent[0];
+    let mut y = tangent[1];
+    let mut z = tangent[2];
+    let l1 = x.abs() + y.abs() + z.abs();
+    if !l1.is_finite() || l1 < 1e-6 {
+        return 0.0;
+    }
+    x /= l1;
+    y /= l1;
+    z /= l1;
+    if z < 0.0 {
+        let ox = (1.0 - y.abs()) * if x >= 0.0 { 1.0 } else { -1.0 };
+        let oy = (1.0 - x.abs()) * if y >= 0.0 { 1.0 } else { -1.0 };
+        x = ox;
+        y = oy;
+    }
+    let qx = ((x * 0.5 + 0.5).clamp(0.0, 1.0) * 8191.0).round() as u32;
+    let qy = ((y * 0.5 + 0.5).clamp(0.0, 1.0) * 8191.0).round() as u32;
+    let sign_bit = if tangent[3] < 0.0 { 0u32 } else { 1u32 << 26 };
+    // Exponent bits sit in 0x40..=0x4F (always normal positive finite IEEE-754 float).
+    let bits = 0x2000_0000u32 | sign_bit | (qy << 13) | qx;
+    f32::from_bits(bits)
+}
+
 /// Rendering layout. The public asset Vertex remains 56 bytes for existing importers.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct StreamVertex {
     pub vertex: Vertex,
     pub color: [f32; 3],
+    /// Octahedral-packed explicit glTF tangent + handedness (`0.0` = derivative TBN).
+    pub tangent_packed: f32,
     /// Three per-vertex sparse deltas. XYZ are full precision position bits.
     /// W carries three signed 1/256 normal changes and the 1-based weight slot.
     pub displacements: [[u32; 4]; 3],
@@ -162,6 +194,7 @@ impl From<Vertex> for StreamVertex {
         Self {
             vertex,
             color: [1.; 3],
+            tangent_packed: 0.0,
             displacements: [[0; 4]; 3],
         }
     }
@@ -180,7 +213,7 @@ pub(crate) fn stream_layouts() -> (
 ) {
     const VERTEX: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
         0=>Float32x3, 1=>Float32x3, 2=>Float32x2, 3=>Uint16x4,
-        4=>Float32x4, 9=>Float32x3, 10=>Uint32x4, 11=>Uint32x4, 15=>Uint32x4
+        4=>Float32x4, 9=>Float32x4, 10=>Uint32x4, 11=>Uint32x4, 15=>Uint32x4
     ];
     const INSTANCE: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
         5=>Float32x4, 6=>Float32x4, 7=>Float32x4, 8=>Float32x4, 12=>Float32x4, 13=>Float32x4, 14=>Float32x4
@@ -211,8 +244,14 @@ impl GpuMesh {
         let vertices: Vec<_> = mesh
             .vertices
             .iter()
-            .copied()
-            .map(StreamVertex::from)
+            .enumerate()
+            .map(|(i, &v)| {
+                let mut sv = StreamVertex::from(v);
+                if let Some(&t) = mesh.tangents.get(i) {
+                    sv.tangent_packed = pack_tangent_f32(t);
+                }
+                sv
+            })
             .collect();
         Self::from_stream(device, &vertices, &mesh.indices, false)
     }
@@ -560,8 +599,12 @@ pub struct PbrRenderer {
 
     // Offscreen targets & depth buffers
     scene_color_format: wgpu::TextureFormat,
+    msaa4_supported: bool,
+    active_msaa_samples: u32,
     _scene_color_texture: wgpu::Texture,
     scene_color_view: wgpu::TextureView,
+    _scene_msaa_texture: Option<wgpu::Texture>,
+    scene_msaa_view: Option<wgpu::TextureView>,
     _depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
     _shadow_texture: wgpu::Texture,
@@ -577,7 +620,9 @@ pub struct PbrRenderer {
     pose_pipelines: Option<[wgpu::RenderPipeline; 2]>,
     pbr_double_sided_pipeline: wgpu::RenderPipeline,
     pbr_transparent_pipeline: wgpu::RenderPipeline,
+    skybox_pipeline: wgpu::RenderPipeline,
     debug_pipeline: wgpu::RenderPipeline,
+    bloom: KawaseBloom,
     post_pipeline: wgpu::RenderPipeline,
 
     // Debug line draw overlay
@@ -884,10 +929,30 @@ impl PbrRenderer {
         } else {
             wgpu::TextureFormat::Rgba8Unorm
         };
+        let msaa4_supported = supports_msaa4(&adapter, backend, scene_color_format);
+        let default_compositor = CompositorConfig::default();
+        let active_msaa_samples = if default_compositor.msaa_samples >= 4 && msaa4_supported {
+            4
+        } else {
+            1
+        };
 
         let (scene_color_texture, scene_color_view) =
             create_scene_color_texture(&device, width, height, scene_color_format);
-        let (depth_texture, depth_view) = create_depth_texture(&device, width, height);
+        let (_scene_msaa_texture, scene_msaa_view) = if active_msaa_samples > 1 {
+            let (tex, view) = create_msaa_color_texture(
+                &device,
+                width,
+                height,
+                scene_color_format,
+                active_msaa_samples,
+            );
+            (Some(tex), Some(view))
+        } else {
+            (None, None)
+        };
+        let (depth_texture, depth_view) =
+            create_depth_texture(&device, width, height, active_msaa_samples);
         let (shadow_texture, shadow_view) = create_shadow_texture(&device);
 
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -971,13 +1036,12 @@ impl PbrRenderer {
 
         let shadow_cascade_stride = align_up(size_of::<ShadowCascadeUniform>() as u64, alignment);
         let shadow_cascade_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("OgreWM CSM Cascade Uniforms"),
-            size: shadow_cascade_stride * (SHADOW_CASCADE_COUNT as u64),
+            label: Some("OgreWM CSM + Spot Shadow Uniforms"),
+            size: shadow_cascade_stride * (SHADOW_ATLAS_TILES as u64),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
-        let default_compositor = CompositorConfig::default();
         let ibl = GpuIblResources::new(&device, &queue, default_compositor.environment);
 
         // Shadow pass bind group layout (dynamic cascade uniform + dynamic per-skeleton palette)
@@ -1241,178 +1305,28 @@ impl PbrRenderer {
             None
         };
 
-        // 2. Main PBR Pipeline
-        let animated = shadow_cache.as_ref().map(|_| {
-            animated::Animated::new(
-                &device,
-                &frame_bind_group_layout,
-                &material_bind_group_layout,
-                scene_color_format,
-            )
-        });
-        let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("OgreWM PBR Shader"),
-            source: wgpu::ShaderSource::Wgsl(PBR_WGSL_SOURCE.into()),
-        });
-        let pbr_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("OgreWM PBR PipelineLayout"),
-            bind_group_layouts: &[&frame_bind_group_layout, &material_bind_group_layout],
-            push_constant_ranges: &[],
-        });
-        let pose_attributes = wgpu::vertex_attr_array![
-            0=>Float32x4, 1=>Float32x3, 2=>Float32x2, 9=>Float32x3
-        ];
-        let pose_layout = wgpu::VertexBufferLayout {
-            array_stride: shadow_cache::POSE_STRIDE,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &pose_attributes,
-        };
-        let make_pbr = |label, prepared: bool, cull_mode, transparent: bool, masked: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pbr_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &pbr_shader,
-                    entry_point: Some(if prepared {
-                        "vs_prepared_pose"
-                    } else {
-                        "vs_main"
-                    }),
-                    buffers: &[
-                        if prepared {
-                            pose_layout.clone()
-                        } else {
-                            vertex_layout.clone()
-                        },
-                        instance_layout.clone(),
-                    ],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &pbr_shader,
-                    entry_point: Some(if masked { "fs_main" } else { "fs_unmasked" }),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: scene_color_format,
-                        blend: Some(if transparent {
-                            wgpu::BlendState::ALPHA_BLENDING
-                        } else {
-                            wgpu::BlendState::REPLACE
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: !transparent,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            })
-        };
-
-        let back = Some(wgpu::Face::Back);
-        let pbr_pipeline = make_pbr("OgreWM PBR Opaque Pipeline", false, back, false, false);
-        let pbr_double_sided_pipeline = make_pbr(
-            "OgreWM PBR Double-Sided Pipeline",
-            false,
-            None,
-            false,
-            false,
+        // 2. Main PBR, Skybox & Debug Pipelines (sample-count parameterized for MSAA 1x / 4x)
+        let scene_pipelines = create_scene_pipelines(
+            &device,
+            &frame_bind_group_layout,
+            &material_bind_group_layout,
+            scene_color_format,
+            active_msaa_samples,
+            shadow_cache.is_some(),
         );
-        let pbr_transparent_pipeline =
-            make_pbr("OgreWM PBR Transparent Pipeline", false, None, true, false);
-        let pose_pipelines = shadow_cache.as_ref().map(|_| {
-            [
-                make_pbr("OgreWM PBR Reused Pose", true, back, false, false),
-                make_pbr(
-                    "OgreWM PBR Reused Double-Sided Pose",
-                    true,
-                    None,
-                    false,
-                    false,
-                ),
-            ]
-        });
-
-        let masked_pipelines = [
-            make_pbr("OgreWM PBR Mask", false, back, false, true),
-            make_pbr("OgreWM PBR Double-Sided Mask", false, None, false, true),
-        ];
-
-        // 2c. World-Space Debug Draw LineList Pipeline (AABB wireframes & light gizmos)
-        let debug_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("OgreWM Debug Line Shader"),
-            source: wgpu::ShaderSource::Wgsl(DEBUG_WGSL_SOURCE.into()),
-        });
-        let debug_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("OgreWM Debug PipelineLayout"),
-                bind_group_layouts: &[&frame_bind_group_layout],
-                push_constant_ranges: &[],
-            });
-        let debug_vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: size_of::<DebugVertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-            ],
-        };
-        let debug_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("OgreWM Debug Line Pipeline"),
-            layout: Some(&debug_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &debug_shader,
-                entry_point: Some("vs_debug"),
-                buffers: &[debug_vertex_layout],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &debug_shader,
-                entry_point: Some("fs_debug"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: scene_color_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::LineList,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::LessEqual,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
         let debug_vertex_capacity = 512usize;
         let debug_vertex_buffer = create_debug_vertex_buffer(&device, debug_vertex_capacity);
+
+        // 2d. Multi-Stage Dual Kawase Bloom Pyramid (half-res + quarter-res HDR)
+        let bloom = KawaseBloom::new(
+            &device,
+            &queue,
+            width,
+            height,
+            scene_color_format,
+            &scene_color_view,
+            &post_sampler,
+        );
 
         // 3. Compositor Post-Process Pipeline
         let post_bind_group_layout =
@@ -1445,6 +1359,16 @@ impl PbrRenderer {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -1461,6 +1385,7 @@ impl PbrRenderer {
             &post_uniform_buffer,
             &scene_color_view,
             &post_sampler,
+            bloom.view(),
         );
 
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1515,22 +1440,28 @@ impl PbrRenderer {
             clear_color,
             compositor: default_compositor,
             scene_color_format,
+            msaa4_supported,
+            active_msaa_samples,
             _scene_color_texture: scene_color_texture,
             scene_color_view,
+            _scene_msaa_texture,
+            scene_msaa_view,
             _depth_texture: depth_texture,
             depth_view,
             _shadow_texture: shadow_texture,
             shadow_view,
             shadow_pipeline,
             shadow_cache,
-            animated,
+            animated: scene_pipelines.animated,
             shadow_extent: None,
-            pbr_pipeline,
-            masked_pipelines,
-            pose_pipelines,
-            pbr_double_sided_pipeline,
-            pbr_transparent_pipeline,
-            debug_pipeline,
+            pbr_pipeline: scene_pipelines.pbr_pipeline,
+            masked_pipelines: scene_pipelines.masked_pipelines,
+            pose_pipelines: scene_pipelines.pose_pipelines,
+            pbr_double_sided_pipeline: scene_pipelines.pbr_double_sided_pipeline,
+            pbr_transparent_pipeline: scene_pipelines.pbr_transparent_pipeline,
+            skybox_pipeline: scene_pipelines.skybox_pipeline,
+            debug_pipeline: scene_pipelines.debug_pipeline,
+            bloom,
             post_pipeline,
             debug_flags: DebugDrawFlags::default(),
             debug_batch: DebugLineBatch::new(),
@@ -1555,7 +1486,7 @@ impl PbrRenderer {
             material_stride,
             material_capacity: INITIAL_BATCH_CAPACITY,
             material_frame: MaterialFrame::default(),
-            cascade_staging: vec![0; shadow_cascade_stride as usize * SHADOW_CASCADE_COUNT],
+            cascade_staging: vec![0; shadow_cascade_stride as usize * SHADOW_ATLAS_TILES],
             last_post: None,
             material_sampler,
             default_white_tex,
@@ -1612,12 +1543,12 @@ impl PbrRenderer {
             .map_or([0, 0], animated::Animated::stats)
     }
 
-    /// Enables asynchronous WebGPU timing when available. Returns the active
-    /// state. Disabling releases the query set and staging buffers.
+    /// Enables asynchronous GPU pass timing (`TIMESTAMP_QUERY`) on any supported backend
+    /// (WebGPU, Metal, Vulkan). Disabling releases the query set and staging buffers.
     pub fn profile(&mut self, enabled: bool) -> bool {
         if !enabled {
             self.timer = None;
-        } else if self.timer.is_none() && self.backend == BackendKind::WebGpu {
+        } else if self.timer.is_none() {
             self.timer = GpuTimer::new(&self.device, &self.queue);
         }
         self.timer.is_some()
@@ -1632,6 +1563,10 @@ impl PbrRenderer {
         self.backend
     }
 
+    pub const fn active_msaa_samples(&self) -> u32 {
+        self.active_msaa_samples
+    }
+
     pub const fn compositor(&self) -> &CompositorConfig {
         &self.compositor
     }
@@ -1639,6 +1574,49 @@ impl PbrRenderer {
     pub fn set_compositor(&mut self, config: CompositorConfig) {
         if config.environment != self.compositor.environment {
             self.ibl.upload_preset(&self.queue, config.environment);
+        }
+        let next_msaa = if config.msaa_samples >= 4 && self.msaa4_supported {
+            4
+        } else {
+            1
+        };
+        if next_msaa != self.active_msaa_samples {
+            self.active_msaa_samples = next_msaa;
+            let w = self.surface_config.width.max(1);
+            let h = self.surface_config.height.max(1);
+            if next_msaa > 1 {
+                let (tex, view) = create_msaa_color_texture(
+                    &self.device,
+                    w,
+                    h,
+                    self.scene_color_format,
+                    next_msaa,
+                );
+                self._scene_msaa_texture = Some(tex);
+                self.scene_msaa_view = Some(view);
+            } else {
+                self._scene_msaa_texture = None;
+                self.scene_msaa_view = None;
+            }
+            let (depth_tex, depth_view) = create_depth_texture(&self.device, w, h, next_msaa);
+            self._depth_texture = depth_tex;
+            self.depth_view = depth_view;
+            let rebuilt = create_scene_pipelines(
+                &self.device,
+                &self.frame_bind_group_layout,
+                &self.material_bind_group_layout,
+                self.scene_color_format,
+                next_msaa,
+                self.shadow_cache.is_some(),
+            );
+            self.animated = rebuilt.animated;
+            self.pbr_pipeline = rebuilt.pbr_pipeline;
+            self.masked_pipelines = rebuilt.masked_pipelines;
+            self.pose_pipelines = rebuilt.pose_pipelines;
+            self.pbr_double_sided_pipeline = rebuilt.pbr_double_sided_pipeline;
+            self.pbr_transparent_pipeline = rebuilt.pbr_transparent_pipeline;
+            self.skybox_pipeline = rebuilt.skybox_pipeline;
+            self.debug_pipeline = rebuilt.debug_pipeline;
         }
         self.compositor = config;
     }
@@ -1739,9 +1717,34 @@ impl PbrRenderer {
         self._scene_color_texture = scene_tex;
         self.scene_color_view = scene_view;
 
-        let (depth_texture, depth_view) = create_depth_texture(&self.device, w, h);
+        if self.active_msaa_samples > 1 {
+            let (msaa_tex, msaa_view) = create_msaa_color_texture(
+                &self.device,
+                w,
+                h,
+                self.scene_color_format,
+                self.active_msaa_samples,
+            );
+            self._scene_msaa_texture = Some(msaa_tex);
+            self.scene_msaa_view = Some(msaa_view);
+        } else {
+            self._scene_msaa_texture = None;
+            self.scene_msaa_view = None;
+        }
+
+        let (depth_texture, depth_view) =
+            create_depth_texture(&self.device, w, h, self.active_msaa_samples);
         self._depth_texture = depth_texture;
         self.depth_view = depth_view;
+
+        self.bloom.resize(
+            &self.device,
+            &self.queue,
+            w,
+            h,
+            &self.scene_color_view,
+            &self.post_sampler,
+        );
 
         self.post_bind_group = create_post_bind_group(
             &self.device,
@@ -1749,6 +1752,7 @@ impl PbrRenderer {
             &self.post_uniform_buffer,
             &self.scene_color_view,
             &self.post_sampler,
+            self.bloom.view(),
         );
     }
 
@@ -1860,7 +1864,14 @@ impl PbrRenderer {
         let vertices = base
             .morphed_vertices(weights)
             .into_iter()
-            .map(StreamVertex::from)
+            .enumerate()
+            .map(|(i, v)| {
+                let mut sv = StreamVertex::from(v);
+                if let Some(&t) = base.tangents.get(i) {
+                    sv.tangent_packed = pack_tangent_f32(t);
+                }
+                sv
+            })
             .collect::<Vec<_>>();
         if !self.update_vertex_range(mesh_id, 0, &vertices) {
             self.upload_stream(mesh_id, &vertices, &base.indices);
@@ -2084,7 +2095,15 @@ impl PbrRenderer {
             .find(|l| matches!(l.light_type, ogre_core::LightType::Directional))
             .or_else(|| scene.lights().first());
         let (cascade_vps, cascade_splits) = compute_csm_light_vps(active_camera, primary_dir_light);
-        let cam_uniform = CameraUniform::from_camera(active_camera, cascade_vps, cascade_splits);
+        let spot_shadow = primary_spot_light_slot(scene.lights())
+            .map(|(slot, light)| (slot, compute_spot_light_vp(light)));
+        let cam_uniform = CameraUniform::from_camera_full(
+            active_camera,
+            cascade_vps,
+            cascade_splits,
+            spot_shadow,
+            &self.compositor,
+        );
         let light_uniform = LightArrayUniform::from_scene_manager(scene, &self.compositor);
         let post_uniform = CompositorUniform::from_config(
             &self.compositor,
@@ -2094,11 +2113,22 @@ impl PbrRenderer {
         );
 
         let draw_shadows = light_uniform.shadow_params[0] > 0.0 && !batches.is_empty();
+        let active_shadow_tiles = if spot_shadow.is_some() {
+            SHADOW_ATLAS_TILES
+        } else {
+            SHADOW_CASCADE_COUNT
+        };
         if draw_shadows {
             for (i, vp) in cascade_vps.iter().enumerate() {
                 let cu = ShadowCascadeUniform::from_matrix(*vp);
                 let b = bytemuck::bytes_of(&cu);
                 let off = i * self.shadow_cascade_stride as usize;
+                self.cascade_staging[off..off + b.len()].copy_from_slice(b);
+            }
+            if let Some((_, spot_vp)) = spot_shadow {
+                let cu = ShadowCascadeUniform::from_matrix(spot_vp);
+                let b = bytemuck::bytes_of(&cu);
+                let off = SHADOW_CASCADE_COUNT * self.shadow_cascade_stride as usize;
                 self.cascade_staging[off..off + b.len()].copy_from_slice(b);
             }
             self.queue
@@ -2232,8 +2262,8 @@ impl PbrRenderer {
             shadow_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
 
             let mut cached = false;
-            for cascade_idx in 0..SHADOW_CASCADE_COUNT {
-                let tile_x = (cascade_idx as u32) * SHADOW_TILE_SIZE;
+            for tile_idx in 0..active_shadow_tiles {
+                let tile_x = (tile_idx as u32) * SHADOW_TILE_SIZE;
                 shadow_pass.set_viewport(
                     tile_x as f32,
                     0.0,
@@ -2243,9 +2273,9 @@ impl PbrRenderer {
                     1.0,
                 );
                 shadow_pass.set_scissor_rect(tile_x, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
-                let dyn_off = (cascade_idx as u32) * (self.shadow_cascade_stride as u32);
+                let dyn_off = (tile_idx as u32) * (self.shadow_cascade_stride as u32);
 
-                // The cascade offset changes at every tile boundary.
+                // The cascade/spot offset changes at every tile boundary.
                 let mut bound_skin = None;
                 let mut bound_mesh = None;
                 for (index, batch) in batches.iter().enumerate() {
@@ -2253,14 +2283,18 @@ impl PbrRenderer {
                         continue;
                     }
                     // A grouped draw can span multiple depths. Keep all tiles for it.
-                    if let Some(extent) = self.shadow_extent.filter(|_| batch.instance_count == 1) {
-                        let origin = ogre_core::Vec3::from_slice(
-                            &instances[batch.first_instance as usize].model_col3,
-                        );
-                        let depth = (origin - active_camera.position)
-                            .dot(ogre_core::Vec3::from_slice(&cam_uniform.camera_forward));
-                        if !shadow_overlaps(depth, extent, cascade_idx, &cascade_splits) {
-                            continue;
+                    if tile_idx < SHADOW_CASCADE_COUNT {
+                        if let Some(extent) =
+                            self.shadow_extent.filter(|_| batch.instance_count == 1)
+                        {
+                            let origin = ogre_core::Vec3::from_slice(
+                                &instances[batch.first_instance as usize].model_col3,
+                            );
+                            let depth = (origin - active_camera.position)
+                                .dot(ogre_core::Vec3::from_slice(&cam_uniform.camera_forward));
+                            if !shadow_overlaps(depth, extent, tile_idx, &cascade_splits) {
+                                continue;
+                            }
                         }
                     }
                     let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
@@ -2327,17 +2361,25 @@ impl PbrRenderer {
             );
         }
 
-        // Pass 2: Main Offscreen Instanced PBR Pass
+        // Pass 2: Main Offscreen Instanced PBR + Optional HDRI Skybox Pass (MSAA 1x or 4x)
         let mut draw_calls = 0u32;
         {
+            let (color_view, resolve_target, store_op) = match &self.scene_msaa_view {
+                Some(msaa_view) => (
+                    msaa_view,
+                    Some(&self.scene_color_view),
+                    wgpu::StoreOp::Discard,
+                ),
+                None => (&self.scene_color_view, None, wgpu::StoreOp::Store),
+            };
             let mut scene_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("OgreWM Scene PBR RenderPass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.scene_color_view,
-                    resolve_target: None,
+                    view: color_view,
+                    resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(self.clear_color),
-                        store: wgpu::StoreOp::Store,
+                        store: store_op,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -2369,19 +2411,26 @@ impl PbrRenderer {
                 scene_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
             }
             let frame = &self.material_frame;
-            let mut bound_skin = None;
-            let mut bound_material = None;
-            let mut bound_mesh = None;
+            let mut bound_skin: Option<u32> = None;
+            let mut bound_material: Option<usize> = None;
+            let mut bound_mesh: Option<ogre_core::MeshId> = None;
             // Never read stale pose offsets when shadow preparation was skipped.
             let pose_cache = if draw_shadows {
                 self.shadow_cache.as_ref()
             } else {
                 None
             };
-            let mut bound_pipeline = None;
+            let mut bound_pipeline: Option<(usize, bool, bool)> = None;
             // All PBR pipelines use the same explicit pipeline layout.
             // Reuse compatible bindings across draws, including pipeline changes.
-            let mut draw = |pass: &mut wgpu::RenderPass<'_>, index: usize, mode: usize| {
+            let draw = |pass: &mut wgpu::RenderPass<'_>,
+                        index: usize,
+                        mode: usize,
+                        bound_skin: &mut Option<u32>,
+                        bound_material: &mut Option<usize>,
+                        bound_mesh: &mut Option<ogre_core::MeshId>,
+                        bound_pipeline: &mut Option<(usize, bool, bool)>,
+                        draw_calls: &mut u32| {
                 let batch = &batches[index];
                 if self.animated.as_ref().is_some_and(|a| a.contains(index))
                     || batch.instance_count == 0
@@ -2397,16 +2446,16 @@ impl PbrRenderer {
 
                 let skin_slot = (batch.skin_index as usize).min(self.skin_capacity - 1) as u32;
                 let skin_off = skin_slot * self.skin_stride as u32;
-                if bound_skin != Some(skin_off) {
+                if *bound_skin != Some(skin_off) {
                     pass.set_bind_group(0, &self.frame_bind_group, &[skin_off]);
-                    bound_skin = Some(skin_off);
+                    *bound_skin = Some(skin_off);
                 }
                 let slot = frame.batch_slot[index];
-                if bound_material != Some(slot) {
+                if *bound_material != Some(slot) {
                     let group = &self.material_bind_group_cache[&frame.keys[slot]];
                     let offset = slot as u32 * self.material_stride as u32;
                     pass.set_bind_group(1, group, &[offset]);
-                    bound_material = Some(slot);
+                    *bound_material = Some(slot);
                 }
                 // Masked surfaces must retain discard, including paired geometry.
                 let masked = materials
@@ -2417,9 +2466,9 @@ impl PbrRenderer {
                 } else {
                     None
                 };
-                let bound_pipeline_is_prepared = matches!(bound_pipeline, Some((_, true, _)));
+                let bound_pipeline_is_prepared = matches!(*bound_pipeline, Some((_, true, _)));
                 let pipeline = (mode, pose.is_some(), masked);
-                if bound_pipeline != Some(pipeline) {
+                if *bound_pipeline != Some(pipeline) {
                     let pbr = match pipeline {
                         (side, _, true) => &self.masked_pipelines[side],
                         (side, true, _) => &self.pose_pipelines.as_ref().unwrap()[side],
@@ -2428,30 +2477,66 @@ impl PbrRenderer {
                         _ => &self.pbr_transparent_pipeline,
                     };
                     pass.set_pipeline(pbr);
-                    bound_pipeline = Some(pipeline);
+                    *bound_pipeline = Some(pipeline);
                 }
                 // A mesh may appear with different skin slots in the same frame.
                 if let Some(slice) = pose {
                     pass.set_vertex_buffer(0, slice);
-                } else if bound_mesh != Some(batch.mesh_id) || bound_pipeline_is_prepared {
+                } else if *bound_mesh != Some(batch.mesh_id) || bound_pipeline_is_prepared {
                     pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 }
-                if bound_mesh != Some(batch.mesh_id) {
+                if *bound_mesh != Some(batch.mesh_id) {
                     pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    bound_mesh = Some(batch.mesh_id);
+                    *bound_mesh = Some(batch.mesh_id);
                 }
                 let end = batch.first_instance + batch.instance_count;
                 pass.draw_indexed(0..mesh.index_count, 0, batch.first_instance..end);
-                draw_calls += 1;
+                *draw_calls += 1;
             };
             for &index in &frame.opaque {
-                draw(&mut scene_pass, index, 0);
+                draw(
+                    &mut scene_pass,
+                    index,
+                    0,
+                    &mut bound_skin,
+                    &mut bound_material,
+                    &mut bound_mesh,
+                    &mut bound_pipeline,
+                    &mut draw_calls,
+                );
             }
             for &index in &frame.double_sided {
-                draw(&mut scene_pass, index, 1);
+                draw(
+                    &mut scene_pass,
+                    index,
+                    1,
+                    &mut bound_skin,
+                    &mut bound_material,
+                    &mut bound_mesh,
+                    &mut bound_pipeline,
+                    &mut draw_calls,
+                );
+            }
+            // 2b. HDRI Skybox Pass (depth LessEqual at z = 1.0, drawn after opaque and before transparent)
+            if self.compositor.skybox_enabled {
+                scene_pass.set_pipeline(&self.skybox_pipeline);
+                scene_pass.set_bind_group(0, &self.frame_bind_group, &[0]);
+                scene_pass.draw(0..3, 0..1);
+                draw_calls += 1;
+                bound_pipeline = None;
+                bound_skin = Some(0);
             }
             for &(index, _) in &frame.transparent {
-                draw(&mut scene_pass, index, 2);
+                draw(
+                    &mut scene_pass,
+                    index,
+                    2,
+                    &mut bound_skin,
+                    &mut bound_material,
+                    &mut bound_mesh,
+                    &mut bound_pipeline,
+                    &mut draw_calls,
+                );
             }
             // 2c. World-Space Debug Draw LineList overlay (depth-tested)
             if debug_vertex_count >= 2 {
@@ -2461,6 +2546,11 @@ impl PbrRenderer {
                 scene_pass.draw(0..debug_vertex_count, 0..1);
                 draw_calls += 1;
             }
+        }
+
+        // Pass 2.5: Multi-Stage Dual Kawase Bloom Pyramid (half-res + quarter-res HDR)
+        if self.compositor.bloom_intensity > 0.001 {
+            self.bloom.encode(&mut encoder);
         }
 
         // Pass 3: Compositor Post-Process (Bloom + FXAA + ACES Tone Mapping) -> Swapchain
@@ -2502,6 +2592,589 @@ impl PbrRenderer {
     }
 }
 
+struct ScenePipelines {
+    animated: Option<animated::Animated>,
+    pbr_pipeline: wgpu::RenderPipeline,
+    masked_pipelines: [wgpu::RenderPipeline; 2],
+    pose_pipelines: Option<[wgpu::RenderPipeline; 2]>,
+    pbr_double_sided_pipeline: wgpu::RenderPipeline,
+    pbr_transparent_pipeline: wgpu::RenderPipeline,
+    skybox_pipeline: wgpu::RenderPipeline,
+    debug_pipeline: wgpu::RenderPipeline,
+}
+
+pub(crate) fn supports_msaa4(
+    adapter: &wgpu::Adapter,
+    backend: BackendKind,
+    color_format: wgpu::TextureFormat,
+) -> bool {
+    if backend == BackendKind::WebGl2 {
+        return false;
+    }
+    let color_ok = adapter
+        .get_texture_format_features(color_format)
+        .flags
+        .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
+    let depth_ok = adapter
+        .get_texture_format_features(DEPTH_FORMAT)
+        .flags
+        .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
+    color_ok && depth_ok
+}
+
+pub(crate) fn create_skybox_pipeline(
+    device: &wgpu::Device,
+    frame_bind_group_layout: &wgpu::BindGroupLayout,
+    scene_color_format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> wgpu::RenderPipeline {
+    let skybox_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("OgreWM Skybox Shader"),
+        source: wgpu::ShaderSource::Wgsl(SKYBOX_WGSL_SOURCE.into()),
+    });
+    let skybox_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("OgreWM Skybox PipelineLayout"),
+        bind_group_layouts: &[frame_bind_group_layout],
+        push_constant_ranges: &[],
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("OgreWM HDRI Skybox Pipeline"),
+        layout: Some(&skybox_layout),
+        vertex: wgpu::VertexState {
+            module: &skybox_shader,
+            entry_point: Some("vs_skybox"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &skybox_shader,
+            entry_point: Some("fs_skybox"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: scene_color_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            ..Default::default()
+        },
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn create_scene_pipelines(
+    device: &wgpu::Device,
+    frame_bind_group_layout: &wgpu::BindGroupLayout,
+    material_bind_group_layout: &wgpu::BindGroupLayout,
+    scene_color_format: wgpu::TextureFormat,
+    sample_count: u32,
+    has_shadow_cache: bool,
+) -> ScenePipelines {
+    let (vertex_layout, instance_layout) = stream_layouts();
+    let animated = has_shadow_cache.then(|| {
+        animated::Animated::new(
+            device,
+            frame_bind_group_layout,
+            material_bind_group_layout,
+            scene_color_format,
+            sample_count,
+        )
+    });
+    let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("OgreWM PBR Shader"),
+        source: wgpu::ShaderSource::Wgsl(PBR_WGSL_SOURCE.into()),
+    });
+    let pbr_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("OgreWM PBR PipelineLayout"),
+        bind_group_layouts: &[frame_bind_group_layout, material_bind_group_layout],
+        push_constant_ranges: &[],
+    });
+    let pose_attributes = wgpu::vertex_attr_array![
+        0=>Float32x4, 1=>Float32x3, 2=>Float32x2, 9=>Float32x3
+    ];
+    let pose_layout = wgpu::VertexBufferLayout {
+        array_stride: shadow_cache::POSE_STRIDE,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &pose_attributes,
+    };
+    let multisample = wgpu::MultisampleState {
+        count: sample_count,
+        ..Default::default()
+    };
+    let make_pbr = |label, prepared: bool, cull_mode, transparent: bool, masked: bool| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pbr_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &pbr_shader,
+                entry_point: Some(if prepared {
+                    "vs_prepared_pose"
+                } else {
+                    "vs_main"
+                }),
+                buffers: &[
+                    if prepared {
+                        pose_layout.clone()
+                    } else {
+                        vertex_layout.clone()
+                    },
+                    instance_layout.clone(),
+                ],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &pbr_shader,
+                entry_point: Some(if masked { "fs_main" } else { "fs_unmasked" }),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: scene_color_format,
+                    blend: Some(if transparent {
+                        wgpu::BlendState::ALPHA_BLENDING
+                    } else {
+                        wgpu::BlendState::REPLACE
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: !transparent,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample,
+            multiview: None,
+            cache: None,
+        })
+    };
+
+    let back = Some(wgpu::Face::Back);
+    let pbr_pipeline = make_pbr("OgreWM PBR Opaque Pipeline", false, back, false, false);
+    let pbr_double_sided_pipeline = make_pbr(
+        "OgreWM PBR Double-Sided Pipeline",
+        false,
+        None,
+        false,
+        false,
+    );
+    let pbr_transparent_pipeline =
+        make_pbr("OgreWM PBR Transparent Pipeline", false, None, true, false);
+    let pose_pipelines = has_shadow_cache.then(|| {
+        [
+            make_pbr("OgreWM PBR Reused Pose", true, back, false, false),
+            make_pbr(
+                "OgreWM PBR Reused Double-Sided Pose",
+                true,
+                None,
+                false,
+                false,
+            ),
+        ]
+    });
+    let masked_pipelines = [
+        make_pbr("OgreWM PBR Mask", false, back, false, true),
+        make_pbr("OgreWM PBR Double-Sided Mask", false, None, false, true),
+    ];
+
+    let skybox_pipeline = create_skybox_pipeline(
+        device,
+        frame_bind_group_layout,
+        scene_color_format,
+        sample_count,
+    );
+
+    let debug_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("OgreWM Debug Line Shader"),
+        source: wgpu::ShaderSource::Wgsl(DEBUG_WGSL_SOURCE.into()),
+    });
+    let debug_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("OgreWM Debug PipelineLayout"),
+        bind_group_layouts: &[frame_bind_group_layout],
+        push_constant_ranges: &[],
+    });
+    let debug_vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: size_of::<DebugVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 12,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+        ],
+    };
+    let debug_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("OgreWM Debug Line Pipeline"),
+        layout: Some(&debug_pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &debug_shader,
+            entry_point: Some("vs_debug"),
+            buffers: &[debug_vertex_layout],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &debug_shader,
+            entry_point: Some("fs_debug"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: scene_color_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::LineList,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample,
+        multiview: None,
+        cache: None,
+    });
+
+    ScenePipelines {
+        animated,
+        pbr_pipeline,
+        masked_pipelines,
+        pose_pipelines,
+        pbr_double_sided_pipeline,
+        pbr_transparent_pipeline,
+        skybox_pipeline,
+        debug_pipeline,
+    }
+}
+
+/// Multi-stage Dual Kawase Bloom pyramid (half-res + quarter-res HDR downsample & tent upsample).
+pub(crate) struct KawaseBloom {
+    format: wgpu::TextureFormat,
+    bind_group_layout: wgpu::BindGroupLayout,
+    prefilter_pipeline: wgpu::RenderPipeline,
+    downsample_pipeline: wgpu::RenderPipeline,
+    upsample_pipeline: wgpu::RenderPipeline,
+    uniform_buffers: [wgpu::Buffer; 3],
+    _mip0_tex: wgpu::Texture,
+    mip0_view: wgpu::TextureView,
+    _mip1_tex: wgpu::Texture,
+    mip1_view: wgpu::TextureView,
+    bind_groups: [wgpu::BindGroup; 3],
+}
+
+impl KawaseBloom {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        scene_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> Self {
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("OgreWM Kawase Bloom BindGroupLayout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(size_of::<BloomUniform>() as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("OgreWM Kawase Bloom Shader"),
+            source: wgpu::ShaderSource::Wgsl(BLOOM_WGSL_SOURCE.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("OgreWM Kawase Bloom PipelineLayout"),
+            bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let make = |label, entry, blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fullscreen"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let additive = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::REPLACE,
+        };
+        let prefilter_pipeline = make(
+            "OgreWM Bloom Prefilter",
+            "fs_bloom_prefilter",
+            wgpu::BlendState::REPLACE,
+        );
+        let downsample_pipeline = make(
+            "OgreWM Bloom Downsample",
+            "fs_bloom_downsample",
+            wgpu::BlendState::REPLACE,
+        );
+        let upsample_pipeline = make("OgreWM Bloom Upsample", "fs_bloom_upsample", additive);
+
+        let uniform_buffers = std::array::from_fn(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("OgreWM Bloom Uniform"),
+                size: size_of::<BloomUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let (mip0_tex, mip0_view, mip1_tex, mip1_view, bind_groups) = Self::build_targets(
+            device,
+            queue,
+            width,
+            height,
+            format,
+            &bind_group_layout,
+            &uniform_buffers,
+            scene_view,
+            sampler,
+        );
+        Self {
+            format,
+            bind_group_layout,
+            prefilter_pipeline,
+            downsample_pipeline,
+            upsample_pipeline,
+            uniform_buffers,
+            _mip0_tex: mip0_tex,
+            mip0_view,
+            _mip1_tex: mip1_tex,
+            mip1_view,
+            bind_groups,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_targets(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        layout: &wgpu::BindGroupLayout,
+        uniform_buffers: &[wgpu::Buffer; 3],
+        scene_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> (
+        wgpu::Texture,
+        wgpu::TextureView,
+        wgpu::Texture,
+        wgpu::TextureView,
+        [wgpu::BindGroup; 3],
+    ) {
+        let w0 = (width / 2).max(1);
+        let h0 = (height / 2).max(1);
+        let w1 = (w0 / 2).max(1);
+        let h1 = (h0 / 2).max(1);
+        let (mip0_tex, mip0_view) = create_scene_color_texture(device, w0, h0, format);
+        let (mip1_tex, mip1_view) = create_scene_color_texture(device, w1, h1, format);
+
+        let uniforms = [
+            BloomUniform {
+                params: [
+                    1.0 / width.max(1) as f32,
+                    1.0 / height.max(1) as f32,
+                    0.75,
+                    1.5,
+                ],
+            },
+            BloomUniform {
+                params: [1.0 / w0 as f32, 1.0 / h0 as f32, 0.0, 1.5],
+            },
+            BloomUniform {
+                params: [1.0 / w1 as f32, 1.0 / h1 as f32, 0.0, 1.25],
+            },
+        ];
+        for (buf, u) in uniform_buffers.iter().zip(uniforms.iter()) {
+            queue.write_buffer(buf, 0, bytemuck::bytes_of(u));
+        }
+
+        let make_bg = |buf: &wgpu::Buffer, view: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("OgreWM Kawase Bloom BindGroup"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            })
+        };
+        let bind_groups = [
+            make_bg(&uniform_buffers[0], scene_view),
+            make_bg(&uniform_buffers[1], &mip0_view),
+            make_bg(&uniform_buffers[2], &mip1_view),
+        ];
+        (mip0_tex, mip0_view, mip1_tex, mip1_view, bind_groups)
+    }
+
+    pub(crate) fn resize(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        scene_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) {
+        let (mip0_tex, mip0_view, mip1_tex, mip1_view, bind_groups) = Self::build_targets(
+            device,
+            queue,
+            width,
+            height,
+            self.format,
+            &self.bind_group_layout,
+            &self.uniform_buffers,
+            scene_view,
+            sampler,
+        );
+        self._mip0_tex = mip0_tex;
+        self.mip0_view = mip0_view;
+        self._mip1_tex = mip1_tex;
+        self.mip1_view = mip1_view;
+        self.bind_groups = bind_groups;
+    }
+
+    pub(crate) fn view(&self) -> &wgpu::TextureView {
+        &self.mip0_view
+    }
+
+    pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
+        let passes: [(
+            &str,
+            &wgpu::TextureView,
+            &wgpu::RenderPipeline,
+            &wgpu::BindGroup,
+            wgpu::LoadOp<wgpu::Color>,
+        ); 3] = [
+            (
+                "OgreWM Bloom Prefilter",
+                &self.mip0_view,
+                &self.prefilter_pipeline,
+                &self.bind_groups[0],
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            ),
+            (
+                "OgreWM Bloom Downsample",
+                &self.mip1_view,
+                &self.downsample_pipeline,
+                &self.bind_groups[1],
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            ),
+            (
+                "OgreWM Bloom Upsample",
+                &self.mip0_view,
+                &self.upsample_pipeline,
+                &self.bind_groups[2],
+                wgpu::LoadOp::Load,
+            ),
+        ];
+        for (label, target, pipeline, bg, load) in passes {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
+
 fn create_scene_color_texture(
     device: &wgpu::Device,
     width: u32,
@@ -2526,10 +3199,36 @@ fn create_scene_color_texture(
     (texture, view)
 }
 
+fn create_msaa_color_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("OgreWM Scene MSAA Color Target"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
 fn create_depth_texture(
     device: &wgpu::Device,
     width: u32,
     height: u32,
+    sample_count: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("OgreWM Depth Texture"),
@@ -2539,7 +3238,7 @@ fn create_depth_texture(
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count,
         dimension: wgpu::TextureDimension::D2,
         format: DEPTH_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -2686,6 +3385,7 @@ fn create_post_bind_group(
     uniform_buffer: &wgpu::Buffer,
     scene_view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
+    bloom_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("OgreWM PostProcess BindGroup"),
@@ -2702,6 +3402,10 @@ fn create_post_bind_group(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(bloom_view),
             },
         ],
     })
@@ -2753,40 +3457,41 @@ mod tests {
         let batches = [batch(0, 0), batch(1, 1), batch(0, 2), batch(2, 3)];
         let eye = ogre_core::Vec3::ZERO;
         let size = size_of::<MaterialUniform>();
+        let stride = align_up(size as u64, 256) as usize;
         assert_eq!(
-            frame.prepare(&batches, &materials, &[], eye, 256),
-            0..512 + size
+            frame.prepare(&batches, &materials, &[], eye, stride),
+            0..stride * 2 + size
         );
         assert_eq!(frame.batch_slot, [0, 1, 0, 2]);
         assert_eq!(frame.keys.len(), 3);
         assert!(frame
-            .prepare(&batches, &materials, &[], eye, 256)
+            .prepare(&batches, &materials, &[], eye, stride)
             .is_empty());
         materials[1].roughness = 0.25;
         assert_eq!(
-            frame.prepare(&batches, &materials, &[], eye, 256),
-            256..256 + size
+            frame.prepare(&batches, &materials, &[], eye, stride),
+            stride..stride + size
         );
         materials[1].base_color_texture = Some(2);
         assert_eq!(
-            frame.prepare(&batches, &materials, &[], eye, 256),
-            256..256 + size
+            frame.prepare(&batches, &materials, &[], eye, stride),
+            stride..stride + size
         );
         // Changing only the texture handle preserves uniform contents but
         // must select the new texture's bind group on the next draw.
         materials[1].base_color_texture = Some(5);
         assert!(frame
-            .prepare(&batches, &materials, &[], eye, 256)
+            .prepare(&batches, &materials, &[], eye, stride)
             .is_empty());
         assert_eq!(frame.keys[1].0, Some(5));
 
         // Replacing the GPU buffer invalidates the shadow copy.
         frame.uniforms.clear();
         assert_eq!(
-            frame.prepare(&batches, &materials, &[], eye, 256),
-            0..512 + size
+            frame.prepare(&batches, &materials, &[], eye, stride),
+            0..stride * 2 + size
         );
-        assert!(frame.prepare(&[], &materials, &[], eye, 256).is_empty());
+        assert!(frame.prepare(&[], &materials, &[], eye, stride).is_empty());
         assert!(frame.batch_slot.is_empty() && frame.opaque.is_empty());
     }
 
@@ -2797,24 +3502,25 @@ mod tests {
         let batches = [batch(0, 0), batch(1, 1)];
         let eye = ogre_core::Vec3::ZERO;
         let size = size_of::<MaterialUniform>();
-        let _ = frame.prepare(&batches, &materials, &[], eye, 256);
+        let stride = align_up(size as u64, 256) as usize;
+        let _ = frame.prepare(&batches, &materials, &[], eye, stride);
         let mut regions = [[0.; 4]; 4];
         for cutoff in [0., 0.5] {
             regions[3] = [0.8, 0.9, 1., cutoff];
             materials[1].regions = Some(regions);
             assert_eq!(
-                frame.prepare(&batches, &materials, &[], eye, 256),
-                256..256 + size
+                frame.prepare(&batches, &materials, &[], eye, stride),
+                stride..stride + size
             );
             let data: MaterialUniform =
-                bytemuck::pod_read_unaligned(&frame.uniforms[256..256 + size]);
+                bytemuck::pod_read_unaligned(&frame.uniforms[stride..stride + size]);
             assert_eq!(
                 data.clearcoat_params[3],
                 64. + material_fallback_mask(&materials[1])
             );
             assert_eq!(data.regions, regions);
             assert!(frame
-                .prepare(&batches, &materials, &[], eye, 256)
+                .prepare(&batches, &materials, &[], eye, stride)
                 .is_empty());
         }
     }
@@ -2835,7 +3541,14 @@ mod tests {
         let mut instances = vec![InstanceData::from_cols_array_2d([[0.0; 4]; 4]); 5];
         instances[0].model_col3[0] = 1.0;
         instances[3].model_col3[1] = 2.0;
-        let _ = frame.prepare(&batches, &materials, &instances, ogre_core::Vec3::ZERO, 256);
+        let stride = align_up(size_of::<MaterialUniform>() as u64, 256) as usize;
+        let _ = frame.prepare(
+            &batches,
+            &materials,
+            &instances,
+            ogre_core::Vec3::ZERO,
+            stride,
+        );
         assert_eq!(frame.batch_slot, [0, 1, 2, 0, 2]);
         assert_eq!(frame.opaque, [2, 4]);
         assert_eq!(frame.double_sided, [1]);
@@ -2928,6 +3641,18 @@ mod tests {
                 label: Some("Validate Debug WGSL"),
                 source: wgpu::ShaderSource::Wgsl(DEBUG_WGSL_SOURCE.into()),
             });
+        let skybox_mod = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Validate Skybox WGSL"),
+                source: wgpu::ShaderSource::Wgsl(SKYBOX_WGSL_SOURCE.into()),
+            });
+        let bloom_mod = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Validate Kawase Bloom WGSL"),
+                source: wgpu::ShaderSource::Wgsl(BLOOM_WGSL_SOURCE.into()),
+            });
 
         let compute = ctx
             .device
@@ -2955,7 +3680,9 @@ mod tests {
                     .into(),
                 ),
             });
-        let _ = (shadow_mod, pbr_mod, post_mod, debug_mod, compute, animated);
+        let _ = (
+            shadow_mod, pbr_mod, post_mod, debug_mod, skybox_mod, bloom_mod, compute, animated,
+        );
         let validation_err = pollster::block_on(ctx.device.pop_error_scope());
         assert!(
             validation_err.is_none(),
@@ -3003,5 +3730,39 @@ mod tests {
             validation_err.is_none(),
             "GpuTexture fallback produced GPU validation error: {validation_err:?}"
         );
+    }
+
+    #[test]
+    fn packs_octahedral_tangents_into_normal_finite_floats() {
+        assert_eq!(pack_tangent_f32([0.0, 0.0, 0.0, 1.0]).to_bits(), 0);
+        for t in [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, -1.0],
+            [0.0, 0.0, -1.0, 1.0],
+            [-0.577, -0.577, -0.577, -1.0],
+        ] {
+            let f = pack_tangent_f32(t);
+            assert!(
+                f.is_normal() && f > 0.0,
+                "packed tangent must be normal finite f32"
+            );
+            let bits = f.to_bits();
+            let qx = (bits & 8191) as f32 * (2.0 / 8191.0) - 1.0;
+            let qy = ((bits >> 13) & 8191) as f32 * (2.0 / 8191.0) - 1.0;
+            let sign = if ((bits >> 26) & 1) != 0 { 1.0 } else { -1.0 };
+            let z = 1.0 - qx.abs() - qy.abs();
+            let (dx, dy) = if z < 0.0 {
+                (
+                    (1.0 - qy.abs()) * if qx >= 0.0 { 1.0 } else { -1.0 },
+                    (1.0 - qx.abs()) * if qy >= 0.0 { 1.0 } else { -1.0 },
+                )
+            } else {
+                (qx, qy)
+            };
+            let decoded = ogre_core::Vec3::new(dx, dy, z).normalize();
+            let expected = ogre_core::Vec3::new(t[0], t[1], t[2]).normalize();
+            assert!((decoded - expected).length() < 0.002);
+            assert_eq!(sign, t[3]);
+        }
     }
 }

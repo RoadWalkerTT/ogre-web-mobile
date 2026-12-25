@@ -30,8 +30,9 @@
 | **v1.0.4** | v1.0.3 複審硬化：glTF／場景圖／骨架全鏈路迭代化與配置前預算（含解碼前影像標頭驗證）、WebGPU 前置裝置請求與雙路徑新畫布自動降級、Worker 交易式初始化、`strictTextures` 明確語意、Android 世代防護、iOS 中止回報與多骨架穩定動畫槽位 | 已完成（v1.0.4 正式發佈） |
 | **v1.0.5** | v1.0.4 複審收斂：React / Vue 降級畫布重新綁定與卸載還原、稀疏 `SkinAnimationTable` 與 64 關節強制邊界、預表面脫離畫布復用、引擎 256 MiB 常駐預算、Fail-Closed 貼圖標頭與嚴格子樹回滾、Lavapipe 序列 GPU CI 與精確 SHA Release 門檻 | 已完成（v1.0.5 正式發佈） |
 | **v1.0.6** | v1.0.5 複審收斂：解析期聯合預算與中繼資料計費、WASM 墓碑槽位與 `import_id` 所有權真實回滾、雙重失敗交易式畫布還原與已污染畫布追蹤、原生 iOS / Android 鎖內預扣與 Web 未知影像格式 Fail-Closed、獨立 macOS CI 工作流與原子化 Release 發佈 | 已完成（v1.0.6 正式發佈） |
-| **v1.1.0（規劃中）** | 階段 B 渲染品質升級：HDRI Skybox 通道、多級 Kawase Bloom、可選 MSAA 4x、聚光燈陰影、glTF `KHR_texture_transform` / `TANGENT` 與可選 KTX2 BasisU 模組 | 規劃中 |
-| **v1.2.0（規劃中）** | 階段 C 效能剖析與生態擴充：GPU `TIMESTAMP_QUERY` 耗時分析、真實 glTF 黃金影像 CI 回歸、獨立 `ogre-physics-rapier` 物理外掛與多框架啟動樣板 | 規劃中 |
+| **v1.1.0** | 程序化渲染管線：`@ogre-wm/sdk/procedural`、`MeshRenderer`、`FramePacer`、WebGPU 預蒙皮姿勢復用、鏡頭偏移、`setNodeTransforms`、`seekAnimation` 與 `CharacterAppearance` | 已完成（v1.1.0） |
+| **v1.2.0** | 階段 B 渲染品質升級：HDRI Skybox 通道、多級 Dual Kawase Bloom、可選 MSAA 4x（WebGL 2 安全降級 1x）、聚光燈透視陰影、glTF `KHR_materials_unlit` / `KHR_texture_transform` / 顯式 `TANGENT` 與可選 `ktx2-transcode`（Zstd） | 已完成（v1.2.0 本機驗證） |
+| **v1.3.0** | 階段 C 效能剖析與生態擴充：跨平台 GPU `TIMESTAMP_QUERY` 耗時分析（Web / iOS / Android）、SSIM 黃金影像 GPU 回歸測試、獨立 `ogre-physics-rapier` 物理外掛與 React / Vue / Next.js 啟動樣板 | 已完成（v1.3.0 本機驗證） |
 
 > 專案策略紀錄：`v0.1.0` 至 `v0.9.0` 全部於本機完成開發、封版與三端實機驗證，並於 `v1.0.0` 正式凍結公開 API 後統一推送至 GitHub 與啟用 CI / Pages / Release。
 
@@ -111,7 +112,7 @@
 
 ---
 
-## 四、 後 v1.0 演進計畫（v1.0.1 至 v1.2.0）
+## 四、 後 v1.0 演進計畫（v1.0.1 至 v1.3.0）
 
 ### v1.0.1：全棧深度稽核與安全硬化（已完成）
 1. 完成 Rust 解析器溢位 / OOM / 循環骨架防護、WGSL 一致性與 `safe_normalize` 修正、按需上傳 GPU 資源 GC 修復，以及 iOS `DisplayLinkProxy` 與 Android 多指手勢 / 直通 Alpha 硬化。
@@ -142,10 +143,14 @@
 2. 實作 `OgreRoot.create` 雙重失敗交易式畫布還原、`WeakSet` 已污染畫布追蹤，以及 React / Vue 轉接器 `onReady` / `onCanvasReplaced` 拋錯與中途 `dispose()` 清理及 ref 還原通知。
 3. 補齊 iOS / Android 鎖內解碼前原子預扣、Web 未知影像格式 Fail-Closed 預設策略；將 macOS CI 拆分至獨立 `macos-ios.yml` 消除與正式 Release 的 Mac Runner 爭用，並將 `release.yml` 升級為全平台驗證全數通過後才發佈之原子流程。
 
-### v1.1.0：階段 B 渲染品質與資產標準升級（規劃中）
-1. 新增複用 Split-Sum IBL 環境貼圖之 HDRI Skybox 通道、多級 Kawase Bloom 與可選 MSAA 4x（WebGL 2 自動降級 1x + FXAA）。
-2. 補齊聚光燈透視陰影投影、glTF `KHR_texture_transform` / `KHR_materials_unlit` / 頂點 `TANGENT` 直讀，以及 Feature-Gated KTX2 BasisU / Zstd 轉碼模組。
+### v1.1.0：程序化渲染管線、`MeshRenderer` 與 WebGPU 效能最佳化（已完成）
+1. 新增 `@ogre-wm/sdk/procedural` 零相依程序化場景圖、疊加動畫、阻尼彈簧、`TwoBoneIK` 與 `ParadeRing`，並於雙 WASM 匯出 `MeshRenderer` 串流介面與 `FramePacer` 畫格排程。
+2. 實作 WebGPU Compute 預蒙皮姿勢復用、`ShiftedPerspective` 鏡頭偏移、`setNodeTransforms` 批次變換、`seekAnimation` / `getSkinMatrices` 重播 API 與 `CharacterAppearance` 區域花紋上色。
 
-### v1.2.0：階段 C GPU 剖析、黃金影像與生態外掛（規劃中）
-1. 接入可選 `wgpu::Features::TIMESTAMP_QUERY`，於 Web Inspector 與行動端 HUD 顯示 Shadow / PBR / PostProcess 分段毫秒耗時與常駐資源統計。
-2. 建立標準 Khronos glTF 範例展示與 SSIM 黃金影像回歸 CI，並提供獨立 `ogre-physics-rapier` 外掛與多框架最小啟動樣板。
+### v1.2.0：階段 B 渲染品質與資產標準升級（已完成）
+1. 新增複用 Split-Sum IBL 環境貼圖之 HDRI Skybox 通道（[skybox.wgsl](../crates/ogre-render/src/shaders/skybox.wgsl)）、多級 Dual Kawase Bloom（[bloom.wgsl](../crates/ogre-render/src/shaders/bloom.wgsl)）與可選 MSAA 4x（WebGL 2 自動降級 1x + FXAA）。
+2. 擴充 4 分區陰影圖集補齊聚光燈透視陰影投影；實作 glTF `KHR_materials_unlit`、四槽位獨立 `KHR_texture_transform`、13-bit 八面體封裝顯式頂點 `TANGENT`，以及 Feature-Gated `ktx2-transcode`（純 Rust `ruzstd` 串流限額解壓）。
+
+### v1.3.0：階段 C GPU 剖析、黃金影像與生態外掛（已完成）
+1. 跨平台接入 `wgpu::Features::TIMESTAMP_QUERY`（WebGPU / iOS Metal / Android Vulkan），於 Web Playground Inspector / HUD 與行動端 Swift / Kotlin 介面輸出 Pre-Skinning / Shadow / Scene / PostProcess 分段毫秒耗時與常駐資產統計。
+2. 於 `headless.rs` 實作 8×8 視窗 SSIM 指標與 `v1.2.0` 全功能視覺回歸測試；新增獨立純 Rust [crates/ogre-physics-rapier](../crates/ogre-physics-rapier/src/lib.rs) 物理外掛與 [examples/react-starter](../examples/react-starter/README.md) / [examples/vue-starter](../examples/vue-starter/README.md) / [examples/nextjs-starter](../examples/nextjs-starter/README.md) 最小啟動樣板。

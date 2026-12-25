@@ -365,6 +365,47 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         nativeLoadOgreParticle(ptr, script, x, y, z, materialId)
     }
 
+    data class GpuTimings(
+        val frame: Double,
+        val preSkinMs: Double,
+        val shadowMs: Double,
+        val sceneMs: Double,
+        val postMs: Double
+    )
+
+    fun configureSkyboxAndMsaa(
+        skyboxEnabled: Boolean = true,
+        skyboxRoughness: Float = 0.15f,
+        msaaSamples: Int = 4
+    ) {
+        withEngineLock(Unit) { ptr ->
+            nativeSetCompositorV2(
+                ptr,
+                if (skyboxEnabled) 1 else 0,
+                skyboxRoughness,
+                msaaSamples
+            )
+        }
+    }
+
+    fun setGpuProfilingEnabled(enabled: Boolean): Boolean =
+        withEngineLock(false) { ptr ->
+            nativeSetGpuProfiling(ptr, if (enabled) 1 else 0) != 0
+        }
+
+    fun getGpuTimings(): GpuTimings? =
+        withEngineLock(null) { ptr ->
+            val values = nativeGetGpuTimings(ptr)
+            if (values != null && values.size >= 5) {
+                GpuTimings(values[0], values[1], values[2], values[3], values[4])
+            } else {
+                null
+            }
+        }
+
+    fun residentAssetBytes(): Long =
+        withEngineLock(0L) { ptr -> nativeResidentAssetBytes(ptr) }
+
     fun gcGpuResources(): Int =
         withEngineLock(0) { ptr -> nativeGcGpuResources(ptr) }
 
@@ -454,6 +495,15 @@ class OgreSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         z: Float,
         materialId: Int
     ): Int
+    private external fun nativeSetCompositorV2(
+        enginePtr: Long,
+        skyboxEnabled: Int,
+        skyboxRoughness: Float,
+        msaaSamples: Int
+    )
+    private external fun nativeSetGpuProfiling(enginePtr: Long, enabled: Int): Int
+    private external fun nativeGetGpuTimings(enginePtr: Long): DoubleArray?
+    private external fun nativeResidentAssetBytes(enginePtr: Long): Long
     private external fun nativeGcGpuResources(enginePtr: Long): Int
     private external fun nativeDestroy(enginePtr: Long)
 

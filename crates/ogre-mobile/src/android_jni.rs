@@ -3,15 +3,16 @@
 use crate::{
     ogre_mobile_attach_surface, ogre_mobile_clear_pending_images,
     ogre_mobile_copy_pending_image_bytes, ogre_mobile_create, ogre_mobile_destroy,
-    ogre_mobile_detach_surface, ogre_mobile_gc_gpu_resources, ogre_mobile_load_gltf,
-    ogre_mobile_load_hdr_environment, ogre_mobile_load_ktx2_texture,
+    ogre_mobile_detach_surface, ogre_mobile_gc_gpu_resources, ogre_mobile_get_gpu_timings,
+    ogre_mobile_load_gltf, ogre_mobile_load_hdr_environment, ogre_mobile_load_ktx2_texture,
     ogre_mobile_load_ogre_compositor, ogre_mobile_load_ogre_material,
     ogre_mobile_load_ogre_particle, ogre_mobile_orbit_camera, ogre_mobile_pause,
     ogre_mobile_pending_image_count, ogre_mobile_pending_image_is_srgb,
     ogre_mobile_pending_image_len, ogre_mobile_pending_image_tex_id, ogre_mobile_pick_screen_point,
     ogre_mobile_play_animation, ogre_mobile_play_skeleton_animation, ogre_mobile_render_frame,
-    ogre_mobile_replace_texture_rgba, ogre_mobile_resize, ogre_mobile_resume,
-    ogre_mobile_set_debug_draw, ogre_mobile_set_dpr_cap, ogre_mobile_set_environment,
+    ogre_mobile_replace_texture_rgba, ogre_mobile_resident_asset_bytes, ogre_mobile_resize,
+    ogre_mobile_resume, ogre_mobile_set_compositor_v2, ogre_mobile_set_debug_draw,
+    ogre_mobile_set_dpr_cap, ogre_mobile_set_environment, ogre_mobile_set_gpu_profiling,
     MobileEngineHandle,
 };
 use jni::objects::{JByteArray, JClass, JObject, JString};
@@ -620,6 +621,86 @@ pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativeGcGpu
     }
     // SAFETY: Validated non-zero pointer from `nativeCreate`.
     unsafe { ogre_mobile_gc_gpu_resources(engine_ptr as *mut MobileEngineHandle) as jint }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativeSetCompositorV2(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    engine_ptr: jlong,
+    skybox_enabled: jint,
+    skybox_roughness: jfloat,
+    msaa_samples: jint,
+) {
+    if engine_ptr == 0 {
+        return;
+    }
+    // SAFETY: Validated non-zero pointer from `nativeCreate`.
+    unsafe {
+        ogre_mobile_set_compositor_v2(
+            engine_ptr as *mut MobileEngineHandle,
+            skybox_enabled != 0,
+            skybox_roughness,
+            msaa_samples.max(1) as u32,
+        );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativeSetGpuProfiling(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    engine_ptr: jlong,
+    enabled: jint,
+) -> jint {
+    if engine_ptr == 0 {
+        return 0;
+    }
+    // SAFETY: Validated non-zero pointer from `nativeCreate`.
+    unsafe {
+        i32::from(ogre_mobile_set_gpu_profiling(
+            engine_ptr as *mut MobileEngineHandle,
+            enabled != 0,
+        ))
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativeGetGpuTimings(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    engine_ptr: jlong,
+) -> jni::sys::jdoubleArray {
+    let mut timings = [0.0f64; 5];
+    let ok = if engine_ptr != 0 {
+        // SAFETY: Validated non-zero pointer and stack-allocated 5-element buffer.
+        unsafe {
+            ogre_mobile_get_gpu_timings(engine_ptr as *mut MobileEngineHandle, timings.as_mut_ptr())
+        }
+    } else {
+        false
+    };
+    let len = if ok { 5 } else { 0 };
+    let Ok(arr) = env.new_double_array(len) else {
+        return std::ptr::null_mut();
+    };
+    if ok {
+        let _ = env.set_double_array_region(&arr, 0, &timings);
+    }
+    arr.into_raw()
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_ogrewm_mobile_OgreSurfaceView_nativeResidentAssetBytes(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    engine_ptr: jlong,
+) -> jlong {
+    if engine_ptr == 0 {
+        return 0;
+    }
+    // SAFETY: Validated non-zero pointer from `nativeCreate`.
+    unsafe { ogre_mobile_resident_asset_bytes(engine_ptr as *const MobileEngineHandle) as jlong }
 }
 
 #[no_mangle]

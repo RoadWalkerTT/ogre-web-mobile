@@ -42,7 +42,7 @@ publishing {
         register<MavenPublication>("release") {
             groupId = "org.ogrewm"
             artifactId = "ogre-sdk"
-            version = "1.0.6"
+            version = "1.3.0"
 
             afterEvaluate {
                 from(components["release"])

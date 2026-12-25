@@ -2,6 +2,37 @@
 
 [English](CHANGELOG.en.md) · [繁體中文](CHANGELOG.md) · **简体中文**　|　[文档目录](docs/README.zh-Hans.md)
 
+## v1.3.0 (2026-12-26)
+
+### 跨平台 GPU Pass 耗时剖析、SSIM 黄金图像回归、独立 Rapier 物理插件与多框架启动样板
+* **跨平台 GPU `TIMESTAMP_QUERY` 剖析与资源统计**：
+  * [pipeline.rs](crates/ogre-render/src/pipeline.rs) 扩大启用 `GpuTimer`（覆盖 WebGPU、iOS Metal 与 Android Vulkan 等支持 `TIMESTAMP_QUERY` 之后端），测量 Shadow、PBR 主场景、Pre-Skinning 与后处理通道毫秒耗时。
+  * [lib.rs](crates/ogre-wasm/src/lib.rs)、[engine.ts](packages/sdk/src/engine.ts) 与 [types.ts](packages/sdk/src/types.ts) 添加 `setGpuProfilingEnabled`、`getGpuTimings`（`GpuPassTimings`）与 `getResourceStats`（`EngineResourceStats`）；[index.html](apps/web-demo/index.html) 与 [main.ts](apps/web-demo/src/main.ts) 于 Playground Inspector 与 HUD 补齐 GPU Pass 剖析开关、MSAA 4x 与 Skybox 控制项及常驻资源显示。
+  * [lib.rs](crates/ogre-mobile/src/lib.rs)、[android_jni.rs](crates/ogre-mobile/src/android_jni.rs)、[OgreMobile.h](apps/mobile-shell/ios/OgreMobile.h)、[OgreMetalView.swift](apps/mobile-shell/ios/OgreMetalView.swift) 与 [OgreSurfaceView.kt](apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt) 同步添加 `ogre_mobile_set_compositor_v2`、`ogre_mobile_set_gpu_profiling`、`ogre_mobile_get_gpu_timings` 与 `ogre_mobile_resident_asset_bytes`（Swift / Kotlin `GpuTimings`）。
+* **SSIM 黄金图像 GPU 视觉回归测试**：
+  * [headless.rs](crates/ogre-render/src/headless.rs) 添加 8×8 窗口 SSIM 指标（`OffscreenFrame::ssim_rgb`）与 `gpu_v12_skybox_kawase_bloom_msaa4_and_spot_shadow_visual_regression` 集成测试，验证聚光灯透视阴影、HDRI Skybox、Dual Kawase Bloom、MSAA 4x 可重现性（`SSIM > 0.999`）、`KHR_materials_unlit`、`KHR_texture_transform` 与显式顶点 `TANGENT`。
+* **独立纯 Rust 物理插件与多框架最小启动样板**：
+  * 添加独立工作区包 [crates/ogre-physics-rapier](crates/ogre-physics-rapier/src/lib.rs)（基于纯 Rust `rapier3d 0.36` 实现 `ogre_core::PhysicsWorld`，提供刚体几何形状 `Cuboid` / `Ball` / `CapsuleY`、静态地面、冲量施加、3D 射线检测与 `SceneManager` 位姿回写），不增加内核与轻量 WebGPU WASM 体积。
+  * 添加 [examples/react-starter](examples/react-starter/README.md)、[examples/vue-starter](examples/vue-starter/README.md) 与 [examples/nextjs-starter](examples/nextjs-starter/README.md) 最小启动样板，并补齐三语教程 [05-v130-rendering-profiling-physics.zh-Hans.md](docs/tutorials/05-v130-rendering-profiling-physics.zh-Hans.md)。
+
+## v1.2.0 (2026-12-26)
+
+### HDRI Skybox、多级 Dual Kawase Bloom、可选 MSAA 4x、聚光灯阴影、glTF 扩充与 KTX2 Zstd 转码
+* **现代渲染品质升级**：
+  * 添加 [skybox.wgsl](crates/ogre-render/src/shaders/skybox.wgsl) 复用 Split-Sum IBL 预滤波环境贴图（可调粗糙度模糊）与 [bloom.wgsl](crates/ogre-render/src/shaders/bloom.wgsl) 多级 Dual Kawase 降／升采样 Bloom 金字塔。
+  * [compositor.rs](crates/ogre-render/src/compositor.rs)、[pipeline.rs](crates/ogre-render/src/pipeline.rs) 与 [headless.rs](crates/ogre-render/src/headless.rs) 支持运行期切换可选 MSAA 4x（`msaa_samples: 1 | 4`，WebGL 2 与不支持 4x 设备自动降级为 `1x + FXAA`）。
+  * 阴影图集扩充为 4 分区（`2048 × 512`：分区 0..2 为方向光 3 级联 CSM，分区 3 为首盏聚光灯透视阴影 + 3×3 PCF）。
+* **glTF 2.0 扩充与显式顶点切线（维持 WebGL 2 16 属性上限）**：
+  * [gltf_loader.rs](crates/ogre-assets/src/gltf_loader.rs)、[material.rs](crates/ogre-assets/src/material.rs) 与 [pbr.wgsl](crates/ogre-render/src/shaders/pbr.wgsl) 添加 `KHR_materials_unlit`、四贴图槽位独立 `KHR_texture_transform`（Offset / Scale / Rotation）与显式顶点 `TANGENT` 读取（以 13-bit 八面体编码 + 1-bit 手性封装于 `@location(9) color_tangent: vec4<f32>`，`StreamVertex` 为 120 bytes、`MaterialUniform` 为 288 bytes，零新增顶点属性）。
+* **可选 KTX2 Zstd 超压缩转码**：
+  * [texture.rs](crates/ogre-assets/src/texture.rs) 添加 Feature-Gated `ktx2-transcode`（默认关闭，纯 Rust `ruzstd`、`MAX_KTX2_UNCOMPRESSED_BYTES = 64 MiB` 流式限额防护解压炸弹），不影响轻量 WebGPU WASM 体积预算。
+
+## v1.1.0 (2026-12-25)
+
+### 程序化渲染管线、`MeshRenderer`、`FramePacer`、GPU 预蒙皮与角色外观分区
+* 添加 `@ogre-wm/sdk/procedural` 零依赖程序化场景图、叠加动画控制器、阻尼弹簧、`TwoBoneIK` 与 `ParadeRing` 展示环。
+* 添加双 WASM 导出之 `MeshRenderer` 流式渲染接口、WebGPU `FramePacer` 帧调度、WebGPU Compute 预蒙皮姿势复用、镜头光轴偏移（`ShiftedPerspective`）、`setNodeTransforms` 批量变换、`seekAnimation` / `getSkinMatrices` 回放支持与 `CharacterAppearance` 分区上色。
+
 ## v1.0.6 (2026-12-24)
 
 ### glTF 所有权真实回滚、双重失败交易式画布还原、原生锁内预扣与独立 Mac CI / 原子发布

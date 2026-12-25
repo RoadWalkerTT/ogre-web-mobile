@@ -12,6 +12,7 @@
 | [02 · glTF and PBR](tutorials/02-gltf-pbr-textures.en.md) | A textured model with image-based lighting and postprocessing |
 | [03 · OGRE assets](tutorials/03-migrating-ogre-assets.en.md) | A scene from material scripts, meshes and DotScene files |
 | [04 · React, Vue and mobile](tutorials/04-react-vue-mobile-hud.en.md) | A framework component and a multi-ABI Android library |
+| [05 · v1.3.0 Rendering, GPU Profiling & Physics](tutorials/05-v130-rendering-profiling-physics.en.md) | Skybox, Kawase Bloom, MSAA 4x, GPU timestamps, Rapier physics and starter templates |
 
 ## Integration
 

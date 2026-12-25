@@ -1,0 +1,92 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import type { MountedOgreSession } from "@ogre-wm/sdk";
+
+/**
+ * SSR-safe Next.js App Router client component that dynamically imports `@ogre-wm/sdk`
+ * and its slim WebGPU / WebGL 2 WASM bundles strictly in the browser.
+ */
+export function OgreCanvas() {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [hud, setHud] = useState("Loading OgreWM...");
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    let session: MountedOgreSession | null = null;
+    let cancelled = false;
+
+    void import("@ogre-wm/sdk")
+      .then(({ mountOgreForReact }) =>
+        mountOgreForReact(canvas, {
+          preferredBackend: "auto",
+          strictRendering: true,
+          loadWebGpuWasm: () => import("@ogre-wm/sdk/wasm-webgpu"),
+          loadWebGlWasm: () => import("@ogre-wm/sdk/wasm-webgl"),
+          onCanvasReplaced: (fresh) => {
+            canvasRef.current = fresh;
+          },
+          onReady: (root, orbit) => {
+            if (cancelled) return;
+            root.setCompositor({
+              shadowsEnabled: true,
+              toneMappingEnabled: true,
+              exposure: 1.15,
+              bloomIntensity: 0.25,
+              fxaaEnabled: true,
+              iblIntensity: 0.4,
+              environment: "studio",
+              skyboxEnabled: true,
+              skyboxRoughness: 0.15,
+              msaaSamples: 4,
+            });
+            root.setGpuProfilingEnabled(true);
+            const hero = root.getSceneManager().getRootSceneNode().createChildSceneNode("NextHero");
+            hero.attachNewEntity("HeroCube", 0, 0);
+            orbit.reset(0.55, 0.4, 5.2);
+
+            let t = 0;
+            let hudTimer = 0;
+            root.startRenderingLoop((stats, dt) => {
+              t += dt;
+              hudTimer += dt;
+              hero.setRotationEuler(0.15, t * 0.6, 0);
+              if (hudTimer >= 0.2) {
+                hudTimer = 0;
+                const res = root.getResourceStats();
+                const gpu = root.getGpuTimings();
+                setHud(
+                  gpu
+                    ? `${stats.backend.toUpperCase()} | MSAA ${res.activeMsaaSamples}x | Scene ${gpu.sceneMs.toFixed(2)}ms`
+                    : `${stats.backend.toUpperCase()} | MSAA ${res.activeMsaaSamples}x | DC ${stats.queuedDrawCalls}`
+                );
+              }
+            });
+          },
+        })
+      )
+      .then((mounted) => {
+        if (cancelled) {
+          mounted.dispose();
+        } else {
+          session = mounted;
+        }
+      })
+      .catch((err) => setHud(`Renderer error: ${String(err)}`));
+
+    return () => {
+      cancelled = true;
+      session?.dispose();
+    };
+  }, []);
+
+  return (
+    <div style={{ position: "relative", width: "100vw", height: "100vh" }}>
+      <canvas ref={canvasRef} style={{ width: "100%", height: "100%", display: "block" }} />
+      <div style={{ position: "fixed", top: 12, left: 12, padding: "6px 10px", background: "#0f172acc", color: "#e2e8f0", borderRadius: 6, fontFamily: "monospace", fontSize: 12 }}>
+        {hud}
+      </div>
+    </div>
+  );
+}

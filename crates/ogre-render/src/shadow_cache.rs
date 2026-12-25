@@ -42,7 +42,7 @@ fn mirror_y(a: &StreamInstance, b: &StreamInstance) -> bool {
 }
 
 const STRIDE: u64 = 256;
-const _: () = assert!(size_of::<StreamVertex>() == 116 && size_of::<StreamInstance>() == 112);
+const _: () = assert!(size_of::<StreamVertex>() == 120 && size_of::<StreamInstance>() == 112);
 
 pub(crate) fn eligible(vertices: &[StreamVertex]) -> bool {
     (MIN_VERTICES..=MAX_VERTICES).contains(&(vertices.len() as u64))
@@ -598,8 +598,8 @@ mod tests {
         assert_eq!(offset_of!(StreamVertex, color), 14 * 4);
         assert_eq!(offset_of!(ogre_assets::Vertex, joints), 8 * 4);
         assert_eq!(offset_of!(ogre_assets::Vertex, weights), 10 * 4);
-        assert_eq!(offset_of!(StreamVertex, displacements), 17 * 4);
-        assert_eq!(size_of::<StreamVertex>(), 29 * 4);
+        assert_eq!(offset_of!(StreamVertex, displacements), 18 * 4);
+        assert_eq!(size_of::<StreamVertex>(), 30 * 4);
         assert_eq!(offset_of!(StreamInstance, blend), 64);
         assert_eq!(offset_of!(Params, start), 112);
         assert_eq!(offset_of!(Params, count), 116);

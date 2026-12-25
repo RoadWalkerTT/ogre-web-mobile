@@ -1,4 +1,4 @@
-# OgreWM architecture (v1.0.0)
+# OgreWM architecture (v1.3.0)
 
 **English** · [繁體中文](ARCHITECTURE.md) · [简体中文](ARCHITECTURE.zh-Hans.md)　|　[Documentation](README.en.md)
 
@@ -12,7 +12,7 @@
 
 ### Out of scope
 1. Fixed-function rendering, Direct3D 9 and OpenGL ES 2.0.
-2. A full UI framework or heavy physics engine. The core provides the `PhysicsWorld` trait and a built-in `SimplePhysicsWorld` implementation with no external dependencies.
+2. A full UI framework or mandatory heavy physics engine in core. The core provides the `PhysicsWorld` trait and a built-in `SimplePhysicsWorld` implementation with no external dependencies, while `crates/ogre-physics-rapier` offers an optional standalone pure-Rust Rapier 3D plugin.
 3. Binary compatibility with the `OGRECave/ogre` C++ ABI.
 
 ---
@@ -41,12 +41,12 @@
 |  +--------------------+  +--------------------+  +-------------------+  |
 |  | crates/ogre-core   |  | crates/ogre-assets |  | crates/ogre-render|  |
 |  |                    |  |                    |  |                   |  |
-|  | - 64-bit Handle    |  | - glTF 2.0 + Clear |  | - 3-Cascade CSM   |  |
-|  | - Transform SoA    |  | - KTX2 Level-Index |  | - Multi-Skin Pool |  |
-|  | - Frustum + LOD    |  | - Unified Lexer    |  | - Split-Sum IBL   |  |
-|  | - 3D Raycast Pick  |  | - OGRE .material/  |  | - Clearcoat/Morph |  |
-|  | - PhysicsWorld     |  |   .mesh/.skeleton/ |  | - Debug LineList  |  |
-|  |   Trait & Solver   |  |   .particle/.comp  |  | - ACES/Bloom/FXAA |  |
+|  | - 64-bit Handle    |  | - glTF 2.0 + KHR   |  | - 4-Tile CSM+Spot |  |
+|  | - Transform SoA    |  | - KTX2 + opt Zstd  |  | - Multi-Skin Pool |  |
+|  | - Frustum + LOD    |  | - Unified Lexer    |  | - Skybox + IBL    |  |
+|  | - 3D Raycast Pick  |  | - OGRE .material/  |  | - MSAA 4x + Morph |  |
+|  | - PhysicsWorld     |  |   .mesh/.skeleton/ |  | - GpuTimer + SSIM |  |
+|  |   (+ opt Rapier)   |  |   .particle/.comp  |  | - Kawase/ACES/FXAA|  |
 |  +--------------------+  +--------------------+  +-------------------+  |
 +-------------------------------------------------------------------------+
                                     |
@@ -67,15 +67,15 @@
 3. **Picking and physics.** `Camera::screen_point_to_ray` uses slab tests for ray intersections with bounding boxes. External physics engines can implement `PhysicsWorld` and update node transforms via `sync_to_scene`.
 
 ### `ogre-assets` · Shared asset representation and OGRE lexer
-1. **Native image decoding.** `gltf_loader.rs` extracts `KHR_materials_clearcoat`, morph targets, multiple skeletons and embedded image bytes. Native decoders handle PNG, JPEG and WebP through `createImageBitmap` on the web, `UIImage` on iOS and `BitmapFactory` on Android, keeping decoder code out of WASM.
+1. **Native image decoding.** `gltf_loader.rs` extracts `KHR_materials_clearcoat`, `KHR_materials_unlit`, per-slot `KHR_texture_transform`, explicit vertex `TANGENT`, morph targets, multiple skeletons and embedded image bytes. Native decoders handle PNG, JPEG and WebP through `createImageBitmap` on the web, `UIImage` on iOS and `BitmapFactory` on Android, keeping decoder code out of WASM. Optional feature `ktx2-transcode` (off by default) adds pure-Rust `ruzstd` streaming decompression for KTX2.
 2. **Shared lexer.** `ogre_lexer.rs` recognizes braces and feeds the `.material`, `.particle` and `.compositor` parsers. It handles both multiline and single-line `{ ... }` syntax.
 
 ### `ogre-render` · PBR and postprocessing
-1. **Shadow atlas (`1536 x 512` `Depth32Float`).** A single `RenderPass` draws three cascades using dynamic `ShadowCascadeUniform` offsets and `set_viewport`. It skips `cast_shadows == false` batches. The fragment shader applies 3×3 PCF and blends over 15% of each cascade boundary.
-2. **Cook–Torrance GGX lighting, skinning and debug overlays**
+1. **Shadow atlas (`2048 x 512` `Depth32Float`).** A single `RenderPass` draws three directional cascades (tiles 0..2) plus the primary spot-light perspective shadow map (tile 3) using dynamic `ShadowCascadeUniform` offsets and `set_viewport`. It skips `cast_shadows == false` batches. The fragment shader applies 3×3 PCF and blends over 15% of each cascade boundary.
+2. **Cook–Torrance GGX lighting, skybox, optional 4× MSAA and debug overlays**
    * `u_skin` uses a palette buffer with dynamic offsets. Slot `0` holds the identity transform. Slots `1..N` hold individual skeletons. Capacity doubles as needed. Batching by `(material_id, mesh_id, skin_index, cast_shadows)` reduces state changes.
-   * The pipeline supports inverse-transpose normal matrices for nonuniform scaling (`cofactor_mat3`), clearcoat, dedicated double-sided pipelines, split-sum HDR image-based lighting with five prefiltered levels and a 64×64 GGX BRDF lookup table. It draws transparent objects back to front and renders `LineList` debug overlays in world space.
-3. **Postprocessing.** The compositor applies bloom, FXAA and ACES filmic tone mapping to the offscreen texture (`Rgba16Float` or `Rgba8Unorm` on WebGL 2) and writes to the output surface.
+   * The pipeline supports inverse-transpose normal matrices for nonuniform scaling (`cofactor_mat3`), 13-bit octahedral packed explicit vertex `TANGENT` inside `@location(9) color_tangent: vec4<f32>` (preserving WebGL 2's 16-attribute limit), `KHR_materials_unlit`, per-slot `KHR_texture_transform`, clearcoat, dedicated double-sided pipelines, split-sum HDR image-based lighting with an optional skybox pass (`skybox.wgsl`), runtime-toggleable 4× MSAA (falling back to 1× on WebGL 2), back-to-front transparent draws and world-space `LineList` debug overlays.
+3. **Postprocessing and GPU timing.** The compositor runs multi-stage Dual Kawase bloom (`bloom.wgsl`), FXAA and ACES filmic tone mapping on the offscreen texture (`Rgba16Float` or `Rgba8Unorm` on WebGL 2) and writes to the output surface. On backends supporting `TIMESTAMP_QUERY` (WebGPU, Metal and Vulkan), `GpuTimer` records per-pass timings.
 4. **GPU memory.** `unload_mesh`, `unload_texture` and `gc_unused_resources` reclaim unused resources.
 
 ---

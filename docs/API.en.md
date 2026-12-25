@@ -13,7 +13,8 @@ This guide covers `@ogre-wm/sdk`, framework adapters, Web Workers, WebXR and nat
 * `getSceneManager(): SceneManager` returns the main scene manager.
 * `setCameraPosition(x, y, z)` and `setCameraTarget(x, y, z)` set the camera position and target.
 * `setClearColor(r, g, b, a)` sets the background clear color.
-* `setCompositor(options: CompositorOptions)` controls three shadow cascades, ACES tone mapping, exposure, bloom, FXAA, IBL intensity and HDR environment presets (`"studio" | "sunset" | "night"`).
+* `setCompositor(options: CompositorOptions)` controls three directional shadow cascades plus spot-light perspective shadows, ACES tone mapping, exposure, multi-stage Dual Kawase bloom, FXAA, IBL intensity, HDRI skybox (`skyboxEnabled` / `skyboxRoughness`), optional 4× MSAA (`msaaSamples: 1 | 4`, falling back to 1× on WebGL 2) and HDR environment presets (`"studio" | "sunset" | "night"`).
+* `setGpuProfilingEnabled(enabled: boolean): boolean`, `getGpuTimings(): GpuPassTimings | null` and `getResourceStats(): EngineResourceStats` toggle WebGPU `TIMESTAMP_QUERY` pass timing (pre-skinning, shadow, scene and postprocessing) and report resident asset counts, bytes and active MSAA sample count.
 * `loadHdrEnvironment(bytes: Uint8Array)` uploads a Radiance `.hdr` map and rebuilds five prefiltered mip levels on the GPU.
 * `setDebugDraw({ wireframeAabb, lightGizmos })` toggles world-space bounding boxes and light direction indicators.
 * `resize(width, height)` resizes the surface and updates the camera aspect ratio.
@@ -52,17 +53,20 @@ This guide covers `@ogre-wm/sdk`, framework adapters, Web Workers, WebXR and nat
 The root [Package.swift](../Package.swift) and the C header [OgreMobile.h](../apps/mobile-shell/ios/OgreMobile.h) expose the Metal integration used by `OgreMetalView` and `OgreMobileEngine`.
 * Lifecycle and viewport · `attach(view:width:height:)`, `pause()`, `resume()`, `detachSurface()` and `resize(logicalWidth:logicalHeight:dpr:)`
 * Camera and interaction · `orbitCamera(deltaYaw:deltaPitch:zoomDelta:)`, `pickScreenPoint(normX:normY:)`, `onFrameStats` and `onEntityPicked`
-* Assets and rendering · `loadGltf(data:)`, `pendingImageCount()`, `replaceTextureRgba(...)`, `loadOgreMaterial(script:)`, `loadOgreCompositor(script:)`, `loadOgreParticle(script:x:y:z:materialId:)`, `loadHdrEnvironment(data:)`, `loadKtx2Texture(data:)`, `setEnvironmentPreset(_:)`, `playAnimation(clipIndex:blendDurationSec:)`, `setDebugDraw(wireframeAabb:lightGizmos:)` and `gcGpuResources()`
+* Assets and rendering · `loadGltf(data:)`, `pendingImageCount()`, `replaceTextureRgba(...)`, `loadOgreMaterial(script:)`, `loadOgreCompositor(script:)`, `loadOgreParticle(script:x:y:z:materialId:)`, `loadHdrEnvironment(data:)`, `loadKtx2Texture(data:)`, `setEnvironmentPreset(_:)`, `setCompositorV2(...)` (skybox, 4× MSAA and Dual Kawase bloom), `setGpuProfiling(_:)`, `gpuTimings()` (`GpuTimings`), `residentAssetBytes()`, `playAnimation(clipIndex:blendDurationSec:)`, `setDebugDraw(wireframeAabb:lightGizmos:)` and `gcGpuResources()`
 
 ### 2. Android (Kotlin, JNI and the `:ogre-sdk` multi-ABI `.aar`)
 `org.ogrewm.mobile.OgreSurfaceView` ([OgreSurfaceView.kt](../apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt)) binds `ANativeWindow*` through [android_jni.rs](../crates/ogre-mobile/src/android_jni.rs). Android tries Vulkan first, then OpenGL ES 3.0.
-* Use `onActivityPause`, `onActivityResume` and `releaseEngine` for lifecycle events, `onEntityPicked` and `pickScreenPoint` for picking, and `setEnvironmentPreset`, `playAnimation` and `playSkeletonAnimation` for environments and animation. Import and replace assets with `loadGltf`, `loadGltfWithTextures`, `pendingImageCount`, `replaceTextureRgba`, `loadHdrEnvironment` and `loadKtx2Texture`. Load OGRE scripts with `loadOgreMaterial`, `loadOgreCompositor` and `loadOgreParticle`. Use `setDebugDraw` for debugging and `gcGpuResources` to release GPU resources.
+* Use `onActivityPause`, `onActivityResume` and `releaseEngine` for lifecycle events, `onEntityPicked` and `pickScreenPoint` for picking, and `setEnvironmentPreset`, `setCompositorV2`, `setGpuProfiling`, `getGpuTimings`, `getResidentAssetBytes`, `playAnimation` and `playSkeletonAnimation` for environments, compositor, profiling and animation. Import and replace assets with `loadGltf`, `loadGltfWithTextures`, `pendingImageCount`, `replaceTextureRgba`, `loadHdrEnvironment` and `loadKtx2Texture`. Load OGRE scripts with `loadOgreMaterial`, `loadOgreCompositor` and `loadOgreParticle`. Use `setDebugDraw` for debugging and `gcGpuResources` to release GPU resources.
 
 ---
 
-## 3. Procedural rendering on `main`
+## 3. Procedural rendering, Rapier physics plugin and optional KTX2 transcoding (v1.1.0 – v1.3.0)
 
-See the [TypeScript SDK guide](../packages/sdk/README.md) for `MeshRenderer`, `FramePacer`, `CharacterAppearance`, `EquipmentSlots` and `ParadeRing`. These additions require a source build.
+* **Procedural rendering.** See the [TypeScript SDK guide](../packages/sdk/README.md) for `MeshRenderer`, `FramePacer`, `CharacterAppearance`, `EquipmentSlots` and `ParadeRing`.
+* **Standalone physics plugin (`ogre-physics-rapier`).** [crates/ogre-physics-rapier](../crates/ogre-physics-rapier/src/lib.rs) implements `ogre_core::PhysicsWorld` on pure-Rust `rapier3d 0.36`, exposing `RapierPhysicsWorld`, `ColliderShape` (`Cuboid`, `Ball`, `CapsuleY`), `add_static_ground`, `add_shaped_body`, `raycast` and `sync_to_scene` without inflating core WASM bundles.
+* **Optional KTX2 Zstd inflation (`ogre-assets` feature `ktx2-transcode`).** Enable `--features ktx2-transcode` to call `TextureData::from_ktx2_bytes_transcoded(bytes, Ktx2TranscodeTarget)` with bounded streaming Zstd decompression (`MAX_KTX2_UNCOMPRESSED_BYTES = 64 MiB`).
+* **Framework starters.** See [examples/react-starter](../examples/react-starter/README.md), [examples/vue-starter](../examples/vue-starter/README.md), [examples/nextjs-starter](../examples/nextjs-starter/README.md) and Tutorial 05 ([05-v130-rendering-profiling-physics.en.md](tutorials/05-v130-rendering-profiling-physics.en.md)).
 
 ---
 
@@ -75,7 +79,7 @@ See the [TypeScript SDK guide](../packages/sdk/README.md) for `MeshRenderer`, `F
    * Binary OGRE `.mesh` files allow `256` submeshes, `2,000,000` vertices, `6,000,000` indices and `128 MiB` decoded data. Each submesh retains only the shared vertices referenced by its indices.
    * Images are limited to `4096 px` per side and `4096 x 4096` pixels each. An engine can hold `128 MiB` of decoded RGBA data. Browsers check PNG, JPEG, WebP and GIF headers and reject malformed or truncated headers before decoding. Unknown formats require `allowUnknownImageFormats: true`. Both mobile platforms reserve budget under a lock before decoding to prevent concurrent allocations exceeding the limit.
 2. **Supported and rejected glTF features**
-   * **Supported.** Parent-first traversal of `default_scene` or the first scene, independent default PBR materials, `KHR_materials_clearcoat`, embedded PNG, JPEG and WebP textures in sRGB or linear space, `Triangles`, `TriangleStrip` and `TriangleFan`. Sparse multi-skeleton animations keep stable slots, support `LINEAR` and `STEP` interpolation and allow per-skeleton playback with `playSkeletonAnimation`.
+   * **Supported.** Parent-first traversal of `default_scene` or the first scene, independent default PBR materials, `KHR_materials_clearcoat`, `KHR_materials_unlit`, per-slot `KHR_texture_transform` (offset, scale and rotation), explicit vertex `TANGENT` (packed via 13-bit octahedral encoding within WebGL 2's 16-attribute limit), embedded PNG, JPEG and WebP textures in sRGB or linear space, `Triangles`, `TriangleStrip` and `TriangleFan`. Sparse multi-skeleton animations keep stable slots, support `LINEAR` and `STEP` interpolation and allow per-skeleton playback with `playSkeletonAnimation`.
    * **Rejected with structured errors.** Cycles, multiple parents, skeletons with more than 64 joints, invalid joint indices with nonzero weights, `Points`, `Lines`, `LineLoop`, `LineStrip`, `CUBICSPLINE` interpolation, animated transforms on non-joint nodes and animated morph weights.
 3. **Fallback, partial imports and mobile threading**
    * `OgreRoot.create` and `attachOgreWorkerHost` distinguish `[pre_surface]` from `[post_surface]` failures. Before surface creation WebGL 2 can reuse the canvas, even if detached. Once WebGPU owns it, `createFallbackCanvas`, transactional DOM replacement or `fallback_required` provides a fresh canvas. If WebGL 2 also fails after default replacement, `OgreRoot.create` restores the original `<canvas>` and remembers its WebGPU context for retries. With `preferredBackend: "webgpu"`, no fallback occurs.

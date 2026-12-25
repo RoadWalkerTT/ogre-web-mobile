@@ -12,6 +12,7 @@
 | [02 · glTF 与 PBR](tutorials/02-gltf-pbr-textures.zh-Hans.md) | 加载带有贴图的模型，设置环境光照与后处理 |
 | [03 · OGRE 资产](tutorials/03-migrating-ogre-assets.zh-Hans.md) | 用材质脚本、网格与 DotScene 文件创建场景 |
 | [04 · React、Vue 与移动平台](tutorials/04-react-vue-mobile-hud.zh-Hans.md) | 集成框架组件并创建多 ABI Android 库 |
+| [05 · v1.3.0 进阶渲染、GPU 剖析与物理插件](tutorials/05-v130-rendering-profiling-physics.zh-Hans.md) | Skybox、Kawase Bloom、MSAA 4x、GPU 计时、Rapier 物理与多框架模板 |
 
 ## 平台集成
 

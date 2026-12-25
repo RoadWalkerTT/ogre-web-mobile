@@ -55,6 +55,7 @@ pub struct MobileEngineHandle {
     lifecycle: SurfaceLifecycleState,
     compositor: CompositorConfig,
     debug_flags: DebugDrawFlags,
+    gpu_profiling_enabled: bool,
     particles: Vec<(ParticleSystem, u32)>,
     last_stats: FrameRenderStats,
     dpr_cap: f32,
@@ -197,6 +198,7 @@ impl MobileEngineHandle {
             lifecycle: SurfaceLifecycleState::Detached,
             compositor: CompositorConfig::default(),
             debug_flags: DebugDrawFlags::default(),
+            gpu_profiling_enabled: false,
             particles: Vec::new(),
             last_stats: FrameRenderStats::default(),
             dpr_cap: 2.0,
@@ -344,6 +346,9 @@ impl MobileEngineHandle {
                     );
                     renderer.set_compositor(self.compositor);
                     renderer.set_debug_flags(self.debug_flags);
+                    if self.gpu_profiling_enabled {
+                        let _ = renderer.profile(true);
+                    }
                     self.renderer = Some(renderer);
                     return Ok(());
                 }
@@ -1102,12 +1107,108 @@ pub unsafe extern "C" fn ogre_mobile_set_compositor(
         exposure: safe_clamp(exposure, 0.1, 4.0, 1.15),
         bloom_intensity: safe_clamp(bloom_intensity, 0.0, 2.0, 0.22),
         fxaa_enabled,
-        ibl_intensity: handle.compositor.ibl_intensity,
-        environment: handle.compositor.environment,
+        ..handle.compositor
     };
     if let Some(renderer) = &mut handle.renderer {
         renderer.set_compositor(handle.compositor);
     }
+}
+
+/// Configures v1.2+ compositor extensions (HDRI Skybox background and optional MSAA 4x).
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_set_compositor_v2(
+    engine: *mut MobileEngineHandle,
+    skybox_enabled: bool,
+    skybox_roughness: f32,
+    msaa_samples: u32,
+) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    handle.compositor.skybox_enabled = skybox_enabled;
+    handle.compositor.skybox_roughness = if skybox_roughness.is_finite() {
+        skybox_roughness.clamp(0.0, 1.0)
+    } else {
+        0.15
+    };
+    handle.compositor.msaa_samples = if msaa_samples >= 4 { 4 } else { 1 };
+    if let Some(renderer) = &mut handle.renderer {
+        renderer.set_compositor(handle.compositor);
+    }
+}
+
+/// Enables or disables GPU `TIMESTAMP_QUERY` pass profiling when supported by the native GPU.
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_set_gpu_profiling(
+    engine: *mut MobileEngineHandle,
+    enabled: bool,
+) -> bool {
+    if engine.is_null() {
+        return false;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &mut *engine };
+    handle.gpu_profiling_enabled = enabled;
+    handle
+        .renderer
+        .as_mut()
+        .is_some_and(|renderer| renderer.profile(enabled))
+}
+
+/// Writes the latest resolved GPU pass timings `[frame, pre_skin_ms, shadow_ms, scene_ms, post_ms]`
+/// into `out_five_f64`. Returns `true` when a valid sample was written.
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+/// - `out_five_f64` must be null or point to writable memory for at least 5 `f64` values.
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_get_gpu_timings(
+    engine: *mut MobileEngineHandle,
+    out_five_f64: *mut f64,
+) -> bool {
+    if engine.is_null() || out_five_f64.is_null() {
+        return false;
+    }
+    // SAFETY: Validated non-null pointers owned by caller.
+    let handle = unsafe { &mut *engine };
+    let Some(t) = handle
+        .renderer
+        .as_mut()
+        .and_then(|renderer| renderer.gpu_times())
+    else {
+        return false;
+    };
+    let slice = unsafe { std::slice::from_raw_parts_mut(out_five_f64, 5) };
+    slice[0] = t.frame as f64;
+    slice[1] = t.pre_skin_ms;
+    slice[2] = t.shadow_ms;
+    slice[3] = t.scene_ms;
+    slice[4] = t.post_ms;
+    true
+}
+
+/// Returns the currently tracked resident asset bytes inside the mobile engine.
+///
+/// # Safety
+/// - `engine` must be null or a valid pointer from [`ogre_mobile_create`].
+#[no_mangle]
+pub unsafe extern "C" fn ogre_mobile_resident_asset_bytes(
+    engine: *const MobileEngineHandle,
+) -> u64 {
+    if engine.is_null() {
+        return 0;
+    }
+    // SAFETY: Validated non-null pointer owned by caller.
+    let handle = unsafe { &*engine };
+    handle.resident_asset_bytes as u64
 }
 
 /// Returns the number of queued embedded glTF images awaiting native decode.
@@ -1670,6 +1771,11 @@ mod tests {
             ogre_mobile_set_dpr_cap(engine, f32::NAN);
             ogre_mobile_orbit_camera(engine, f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
             ogre_mobile_set_compositor(engine, true, true, f32::NAN, f32::INFINITY, true);
+            ogre_mobile_set_compositor_v2(engine, true, f32::NAN, 4);
+            assert!(!ogre_mobile_set_gpu_profiling(engine, true));
+            let mut timings = [0.0f64; 5];
+            assert!(!ogre_mobile_get_gpu_timings(engine, timings.as_mut_ptr()));
+            let _ = ogre_mobile_resident_asset_bytes(engine);
             ogre_mobile_resize(engine, 800, 600, f32::NAN);
             assert_eq!(ogre_mobile_pick_screen_point(engine, f32::NAN, 0.5), 0);
             // Center screen raycast must still hit hero cube because NaN orbit was rejected!
@@ -1678,6 +1784,9 @@ mod tests {
             assert!(h.dpr_cap.is_finite());
             assert!(h.compositor.exposure.is_finite());
             assert!(h.compositor.bloom_intensity.is_finite());
+            assert!(h.compositor.skybox_enabled);
+            assert!(h.compositor.skybox_roughness.is_finite());
+            assert_eq!(h.compositor.msaa_samples, 4);
             ogre_mobile_destroy(engine);
         }
     }

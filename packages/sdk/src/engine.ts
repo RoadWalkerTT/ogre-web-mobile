@@ -3,6 +3,8 @@ import { SceneManager } from "./scene-manager.js";
 import type {
   CameraPerspective,
   CompositorOptions,
+  EngineResourceStats,
+  GpuPassTimings,
   SceneLight,
   EngineOptions,
   FrameStats,
@@ -271,7 +273,51 @@ export class OgreRoot {
       options.iblIntensity,
       envCode
     );
+    if (
+      this.bridge.set_compositor_v2 &&
+      (options.skyboxEnabled !== undefined ||
+        options.skyboxRoughness !== undefined ||
+        options.msaaSamples !== undefined)
+    ) {
+      this.bridge.set_compositor_v2(
+        options.skyboxEnabled ?? false,
+        options.skyboxRoughness ?? 0.15,
+        options.msaaSamples ?? 1
+      );
+    }
     return this;
+  }
+
+  /** Enables or disables GPU `TIMESTAMP_QUERY` pass profiling when supported by the backend. */
+  setGpuProfilingEnabled(enabled: boolean): boolean {
+    return this.bridge.set_gpu_profiling_enabled?.(enabled) ?? false;
+  }
+
+  /** Returns the latest completed GPU pass timing sample in milliseconds, or `null` if unavailable. */
+  getGpuTimings(): GpuPassTimings | null {
+    const sample = this.bridge.gpu_timings?.();
+    if (!sample || sample.length < 5) {
+      return null;
+    }
+    return {
+      frame: sample[0]!,
+      preSkinMs: sample[1]!,
+      shadowMs: sample[2]!,
+      sceneMs: sample[3]!,
+      postMs: sample[4]!,
+    };
+  }
+
+  /** Returns resident CPU/GPU asset counts, byte usage, and active MSAA sample count. */
+  getResourceStats(): EngineResourceStats {
+    return {
+      activeMeshes: this.bridge.active_mesh_count?.() ?? 0,
+      activeMaterials: this.bridge.active_material_count?.() ?? 0,
+      activeTextures: this.bridge.active_texture_count?.() ?? 0,
+      residentAssetBytes: this.bridge.resident_asset_bytes?.() ?? 0,
+      residentDecodedTextureBytes: this.bridge.resident_decoded_texture_bytes?.() ?? 0,
+      activeMsaaSamples: this.bridge.active_msaa_samples?.() ?? 1,
+    };
   }
 
   loadHdrEnvironment(hdrBytes: Uint8Array): this {

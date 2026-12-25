@@ -10,8 +10,13 @@ keywords = ["ogre", "gltf", "ktx2", "3d", "assets"]
 categories = ["game-engines", "rendering::data-formats"]
 description = "glTF 2.0 loader (slim, zero-image-bloat), KTX2 parser, and classic OGRE asset translators"
 
+[features]
+default = []
+ktx2-transcode = ["dep:ruzstd"]
+
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true
 gltf.workspace = true
+ruzstd = { workspace = true, optional = true }
 thiserror.workspace = true

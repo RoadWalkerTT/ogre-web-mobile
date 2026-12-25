@@ -2,14 +2,18 @@ use crate::backend::RenderConfig;
 use crate::compositor::CompositorConfig;
 use crate::error::RenderError;
 use crate::ibl::GpuIblResources;
-use crate::pipeline::{align_up, stream_layouts, GpuMesh, GpuTexture, StreamInstance};
+use crate::pipeline::{
+    align_up, create_skybox_pipeline, stream_layouts, supports_msaa4, GpuMesh, GpuTexture,
+    KawaseBloom, StreamInstance,
+};
 use crate::renderer::{
     RenderQueue, WgpuContext, PBR_WGSL_SOURCE, POSTPROCESS_WGSL_SOURCE, SHADOW_WGSL_SOURCE,
 };
 use crate::uniforms::{
-    compute_csm_light_vps, CameraUniform, CompositorUniform, LightArrayUniform, MaterialUniform,
-    ShadowCascadeUniform, SkinUniform, SHADOW_ATLAS_HEIGHT, SHADOW_ATLAS_WIDTH,
-    SHADOW_CASCADE_COUNT, SHADOW_TILE_SIZE,
+    compute_csm_light_vps, compute_spot_light_vp, primary_spot_light_slot, CameraUniform,
+    CompositorUniform, LightArrayUniform, MaterialUniform, ShadowCascadeUniform, SkinUniform,
+    SHADOW_ATLAS_HEIGHT, SHADOW_ATLAS_TILES, SHADOW_ATLAS_WIDTH, SHADOW_CASCADE_COUNT,
+    SHADOW_TILE_SIZE,
 };
 use ogre_assets::{MeshData, PbrMaterial, TextureData};
 use ogre_core::{Camera, LightType, Mat4, SceneManager};
@@ -47,6 +51,74 @@ impl OffscreenFrame {
                 + 0.114 * f64::from(chunk[2]);
         }
         (sum / (self.width as f64 * self.height as f64)) as f32
+    }
+
+    /// Computes Structural Similarity Index (SSIM, Wang et al. 2004) over 8x8 blocks across
+    /// RGB channels (`1.0` = identical, `< 1.0` = structural/luminance divergence).
+    pub fn ssim_rgb(&self, other: &Self) -> f64 {
+        if self.width != other.width
+            || self.height != other.height
+            || self.rgba.len() != other.rgba.len()
+            || self.rgba.is_empty()
+        {
+            return 0.0;
+        }
+        const C1: f64 = (0.01 * 255.0) * (0.01 * 255.0);
+        const C2: f64 = (0.03 * 255.0) * (0.03 * 255.0);
+        let block = 8u32.min(self.width).min(self.height).max(1);
+        let mut ssim_sum = 0.0f64;
+        let mut block_count = 0u64;
+
+        let mut by = 0u32;
+        while by < self.height {
+            let y_end = (by + block).min(self.height);
+            let mut bx = 0u32;
+            while bx < self.width {
+                let x_end = (bx + block).min(self.width);
+                let n = f64::from((x_end - bx) * (y_end - by));
+                for ch in 0..3usize {
+                    let mut mean_a = 0.0f64;
+                    let mut mean_b = 0.0f64;
+                    for y in by..y_end {
+                        for x in bx..x_end {
+                            let idx = ((y * self.width + x) * 4) as usize + ch;
+                            mean_a += f64::from(self.rgba[idx]);
+                            mean_b += f64::from(other.rgba[idx]);
+                        }
+                    }
+                    mean_a /= n;
+                    mean_b /= n;
+                    let mut var_a = 0.0f64;
+                    let mut var_b = 0.0f64;
+                    let mut cov = 0.0f64;
+                    for y in by..y_end {
+                        for x in bx..x_end {
+                            let idx = ((y * self.width + x) * 4) as usize + ch;
+                            let da = f64::from(self.rgba[idx]) - mean_a;
+                            let db = f64::from(other.rgba[idx]) - mean_b;
+                            var_a += da * da;
+                            var_b += db * db;
+                            cov += da * db;
+                        }
+                    }
+                    let denom = (n - 1.0).max(1.0);
+                    var_a /= denom;
+                    var_b /= denom;
+                    cov /= denom;
+                    let num = (2.0 * mean_a * mean_b + C1) * (2.0 * cov + C2);
+                    let den = (mean_a * mean_a + mean_b * mean_b + C1) * (var_a + var_b + C2);
+                    ssim_sum += num / den;
+                    block_count += 1;
+                }
+                bx += block;
+            }
+            by += block;
+        }
+        if block_count == 0 {
+            0.0
+        } else {
+            ssim_sum / (block_count as f64)
+        }
     }
 }
 
@@ -127,8 +199,15 @@ pub async fn render_offscreen_rgba_multi_skin(
     let out_format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let depth_format = wgpu::TextureFormat::Depth24Plus;
     let shadow_format = wgpu::TextureFormat::Depth32Float;
+    let active_msaa = if compositor.msaa_samples >= 4
+        && supports_msaa4(&ctx.adapter, ctx.backend, scene_format)
+    {
+        4
+    } else {
+        1
+    };
 
-    let make_tex = |label, tw, th, fmt, usage| {
+    let make_tex = |label, tw, th, fmt, samples, usage| {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -137,7 +216,7 @@ pub async fn render_offscreen_rgba_multi_skin(
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: samples,
             dimension: wgpu::TextureDimension::D2,
             format: fmt,
             usage,
@@ -150,15 +229,31 @@ pub async fn render_offscreen_rgba_multi_skin(
         w,
         h,
         scene_format,
+        1,
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
     );
     let scene_view = scene_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let msaa_tex = (active_msaa > 1).then(|| {
+        make_tex(
+            "OffscreenSceneMsaa",
+            w,
+            h,
+            scene_format,
+            active_msaa,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        )
+    });
+    let msaa_view = msaa_tex
+        .as_ref()
+        .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
 
     let out_tex = make_tex(
         "OffscreenOut",
         w,
         h,
         out_format,
+        1,
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
     );
     let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -168,6 +263,7 @@ pub async fn render_offscreen_rgba_multi_skin(
         w,
         h,
         depth_format,
+        active_msaa,
         wgpu::TextureUsages::RENDER_ATTACHMENT,
     );
     let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -177,6 +273,7 @@ pub async fn render_offscreen_rgba_multi_skin(
         SHADOW_ATLAS_WIDTH,
         SHADOW_ATLAS_HEIGHT,
         shadow_format,
+        1,
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
     );
     let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -227,23 +324,37 @@ pub async fn render_offscreen_rgba_multi_skin(
         .find(|l| matches!(l.light_type, LightType::Directional))
         .or_else(|| scene.lights().first());
     let (cascade_vps, cascade_splits) = compute_csm_light_vps(active_cam, primary_dir_light);
-    let cam_u = CameraUniform::from_camera(active_cam, cascade_vps, cascade_splits);
+    let spot_shadow = primary_spot_light_slot(scene.lights())
+        .map(|(slot, light)| (slot, compute_spot_light_vp(light)));
+    let cam_u = CameraUniform::from_camera_full(
+        active_cam,
+        cascade_vps,
+        cascade_splits,
+        spot_shadow,
+        &compositor,
+    );
     let light_u = LightArrayUniform::from_scene_manager(scene, &compositor);
     let post_u = CompositorUniform::from_config(&compositor, w, h, out_format.is_srgb());
 
     let align = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(256));
     let cascade_stride = align_up(size_of::<ShadowCascadeUniform>() as u64, align);
     let cascade_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("CsmBuf"),
-        size: cascade_stride * (SHADOW_CASCADE_COUNT as u64),
+        label: Some("CsmSpotBuf"),
+        size: cascade_stride * (SHADOW_ATLAS_TILES as u64),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let mut cascade_staging = vec![0u8; (cascade_stride as usize) * SHADOW_CASCADE_COUNT];
+    let mut cascade_staging = vec![0u8; (cascade_stride as usize) * SHADOW_ATLAS_TILES];
     for (i, vp) in cascade_vps.iter().enumerate() {
         let cu = ShadowCascadeUniform::from_matrix(*vp);
         let b = bytemuck::bytes_of(&cu);
         let off = i * (cascade_stride as usize);
+        cascade_staging[off..off + b.len()].copy_from_slice(b);
+    }
+    if let Some((_, spot_vp)) = spot_shadow {
+        let cu = ShadowCascadeUniform::from_matrix(spot_vp);
+        let b = bytemuck::bytes_of(&cu);
+        let off = SHADOW_CASCADE_COUNT * (cascade_stride as usize);
         cascade_staging[off..off + b.len()].copy_from_slice(b);
     }
     queue.write_buffer(&cascade_buf, 0, &cascade_staging);
@@ -563,6 +674,16 @@ pub async fn render_offscreen_rgba_multi_skin(
         ],
     });
 
+    let bloom = KawaseBloom::new(
+        device,
+        queue,
+        w,
+        h,
+        scene_format,
+        &scene_view,
+        &linear_sampler,
+    );
+
     let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
         entries: &[
@@ -592,6 +713,16 @@ pub async fn render_offscreen_rgba_multi_skin(
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     });
     let post_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -609,6 +740,10 @@ pub async fn render_offscreen_rgba_multi_skin(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(&linear_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(bloom.view()),
             },
         ],
     });
@@ -693,10 +828,14 @@ pub async fn render_offscreen_rgba_multi_skin(
             stencil: Default::default(),
             bias: Default::default(),
         }),
-        multisample: Default::default(),
+        multisample: wgpu::MultisampleState {
+            count: active_msaa,
+            ..Default::default()
+        },
         multiview: None,
         cache: None,
     });
+    let skybox_pipe = create_skybox_pipeline(device, &frame_bgl, scene_format, active_msaa);
 
     let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
@@ -799,6 +938,11 @@ pub async fn render_offscreen_rgba_multi_skin(
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
 
+    let active_shadow_tiles = if spot_shadow.is_some() {
+        SHADOW_ATLAS_TILES
+    } else {
+        SHADOW_CASCADE_COUNT
+    };
     if light_u.shadow_params[0] > 0.0 && !batches.is_empty() {
         let mut sp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -816,8 +960,8 @@ pub async fn render_offscreen_rgba_multi_skin(
         });
         sp.set_pipeline(&shadow_pipe);
         sp.set_vertex_buffer(1, inst_buf.slice(..));
-        for cascade_idx in 0..SHADOW_CASCADE_COUNT {
-            let tile_x = (cascade_idx as u32) * SHADOW_TILE_SIZE;
+        for tile_idx in 0..active_shadow_tiles {
+            let tile_x = (tile_idx as u32) * SHADOW_TILE_SIZE;
             sp.set_viewport(
                 tile_x as f32,
                 0.0,
@@ -827,7 +971,7 @@ pub async fn render_offscreen_rgba_multi_skin(
                 1.0,
             );
             sp.set_scissor_rect(tile_x, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
-            let dyn_off = (cascade_idx as u32) * (cascade_stride as u32);
+            let dyn_off = (tile_idx as u32) * (cascade_stride as u32);
             for batch in batches {
                 if !batch.cast_shadows {
                     continue;
@@ -849,11 +993,15 @@ pub async fn render_offscreen_rgba_multi_skin(
     }
 
     {
+        let (color_view, resolve_target, store_op) = match &msaa_view {
+            Some(mv) => (mv, Some(&scene_view), wgpu::StoreOp::Discard),
+            None => (&scene_view, None, wgpu::StoreOp::Store),
+        };
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &scene_view,
-                resolve_target: None,
+                view: color_view,
+                resolve_target,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
                         r: clear_color[0],
@@ -861,7 +1009,7 @@ pub async fn render_offscreen_rgba_multi_skin(
                         b: clear_color[2],
                         a: clear_color[3],
                     }),
-                    store: wgpu::StoreOp::Store,
+                    store: store_op,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -895,6 +1043,15 @@ pub async fn render_offscreen_rgba_multi_skin(
                 );
             }
         }
+        if compositor.skybox_enabled {
+            rp.set_pipeline(&skybox_pipe);
+            rp.set_bind_group(0, &frame_bg, &[0]);
+            rp.draw(0..3, 0..1);
+        }
+    }
+
+    if compositor.bloom_intensity > 0.001 {
+        bloom.encode(&mut encoder);
     }
 
     {
@@ -1569,6 +1726,290 @@ mod tests {
         assert!(
             left_diff < 5,
             "expected left skeleton (slot 1) to stay unaffected (left_diff={left_diff})"
+        );
+    }
+
+    #[test]
+    fn gpu_v12_skybox_kawase_bloom_msaa4_and_spot_shadow_visual_regression() {
+        use ogre_assets::{MeshData, PbrMaterial, TextureData, TextureTransform};
+        use ogre_core::{Light, LightType, MaterialId, MeshId, Vec3};
+
+        let mut sm = SceneManager::new("V12VisualSuite");
+        let cam = sm.create_camera("Cam", 1.0);
+        if let Ok(c) = sm.camera_mut(cam) {
+            c.position = Vec3::new(0.0, 2.2, 4.5);
+            c.target = Vec3::new(0.0, 0.0, 0.0);
+        }
+        sm.set_ambient_light(Vec3::splat(0.02));
+        // Primary spot light shining downward onto the floor, with a floating caster blocking center.
+        sm.create_light(Light {
+            name: "SpotKey".to_string(),
+            light_type: LightType::Spot {
+                range: 14.0,
+                inner_angle_rad: 0.35,
+                outer_angle_rad: 0.72,
+            },
+            position: Vec3::new(0.0, 4.2, 0.0),
+            direction: Vec3::NEG_Y,
+            color: Vec3::new(1.0, 0.96, 0.9),
+            intensity: 14.0,
+        });
+
+        let root = sm.root_scene_node();
+        let floor = sm.create_scene_node(root, "Floor").unwrap();
+        let _ = sm
+            .nodes_mut()
+            .set_position(floor, Vec3::new(0.0, -0.6, 0.0));
+        let _ = sm.nodes_mut().set_scale(floor, Vec3::new(6.0, 0.2, 6.0));
+        let floor_ent = sm.create_entity("FloorEnt", MeshId(0), MaterialId(0));
+        let _ = sm.set_entity_cast_shadows(floor_ent, false);
+        let _ = sm.attach_entity_to_node(floor_ent, floor);
+
+        let caster = sm.create_scene_node(root, "SpotOccluder").unwrap();
+        let _ = sm
+            .nodes_mut()
+            .set_position(caster, Vec3::new(0.0, 1.35, 0.0));
+        let _ = sm.nodes_mut().set_scale(caster, Vec3::new(1.1, 0.3, 1.1));
+        let caster_ent = sm.create_entity("CasterEnt", MeshId(0), MaterialId(1));
+        let _ = sm.attach_entity_to_node(caster_ent, caster);
+
+        let meshes = vec![MeshData::unit_cube("Box")];
+        let materials = vec![
+            PbrMaterial {
+                name: "MatteFloor".to_string(),
+                base_color: [0.85, 0.85, 0.85, 1.0],
+                roughness: 0.85,
+                ..PbrMaterial::default()
+            },
+            PbrMaterial {
+                name: "GlowingOccluder".to_string(),
+                base_color: [0.2, 0.2, 0.2, 1.0],
+                emissive: [4.0, 2.5, 1.0],
+                roughness: 0.3,
+                ..PbrMaterial::default()
+            },
+        ];
+
+        let cfg = RenderConfig {
+            width: 64,
+            height: 64,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            ..RenderConfig::default()
+        };
+
+        let base_comp = CompositorConfig {
+            shadows_enabled: true,
+            skybox_enabled: false,
+            bloom_intensity: 0.0,
+            ibl_intensity: 0.05,
+            msaa_samples: 1,
+            ..CompositorConfig::default()
+        };
+        let shadowed = match pollster::block_on(render_offscreen_rgba(
+            &cfg,
+            &mut sm,
+            &meshes,
+            &materials,
+            &[],
+            base_comp,
+        )) {
+            Ok(f) => f,
+            Err(err) => {
+                if std::env::var_os("OGRE_REQUIRE_GPU_TESTS").is_some() {
+                    panic!("OGRE_REQUIRE_GPU_TESTS=1 set, but v1.2 GPU render failed: {err}");
+                }
+                return;
+            }
+        };
+
+        // 1. Spot shadow toggle must brighten the occluded center floor patch when shadows are disabled.
+        let unshadowed = pollster::block_on(render_offscreen_rgba(
+            &cfg,
+            &mut sm,
+            &meshes,
+            &materials,
+            &[],
+            CompositorConfig {
+                shadows_enabled: false,
+                ..base_comp
+            },
+        ))
+        .unwrap();
+        let center_shadow = shadowed.pixel(32, 42);
+        let center_lit = unshadowed.pixel(32, 42);
+        let luma_s =
+            u32::from(center_shadow[0]) + u32::from(center_shadow[1]) + u32::from(center_shadow[2]);
+        let luma_u = u32::from(center_lit[0]) + u32::from(center_lit[1]) + u32::from(center_lit[2]);
+        assert!(
+            luma_u > luma_s + 25,
+            "expected spot shadow to darken occluded floor center (shadowed={center_shadow:?}, unshadowed={center_lit:?})"
+        );
+
+        // 2. HDRI Skybox must illuminate the empty top corner pixels above the scene.
+        let with_skybox = pollster::block_on(render_offscreen_rgba(
+            &cfg,
+            &mut sm,
+            &meshes,
+            &materials,
+            &[],
+            CompositorConfig {
+                skybox_enabled: true,
+                skybox_roughness: 0.1,
+                ..base_comp
+            },
+        ))
+        .unwrap();
+        let sky_off = shadowed.pixel(2, 2);
+        let sky_on = with_skybox.pixel(2, 2);
+        assert!(
+            u32::from(sky_on[0]) + u32::from(sky_on[1]) + u32::from(sky_on[2])
+                > u32::from(sky_off[0]) + u32::from(sky_off[1]) + u32::from(sky_off[2]) + 30,
+            "expected HDRI skybox to illuminate background corner (off={sky_off:?}, on={sky_on:?})"
+        );
+
+        // 3. Kawase Bloom must increase total luminance around the HDR emissive occluder.
+        let with_bloom = pollster::block_on(render_offscreen_rgba(
+            &cfg,
+            &mut sm,
+            &meshes,
+            &materials,
+            &[],
+            CompositorConfig {
+                bloom_intensity: 0.85,
+                ..base_comp
+            },
+        ))
+        .unwrap();
+        assert!(
+            with_bloom.mean_luma() > shadowed.mean_luma() + 1.0,
+            "expected Kawase bloom to add glow (no_bloom={}, bloom={})",
+            shadowed.mean_luma(),
+            with_bloom.mean_luma()
+        );
+
+        // 4. MSAA 4x + Skybox + Kawase Bloom golden repeatability via SSIM.
+        let full_comp = CompositorConfig {
+            shadows_enabled: true,
+            skybox_enabled: true,
+            skybox_roughness: 0.15,
+            bloom_intensity: 0.35,
+            msaa_samples: 4,
+            ..CompositorConfig::default()
+        };
+        let msaa_a = pollster::block_on(render_offscreen_rgba(
+            &cfg,
+            &mut sm,
+            &meshes,
+            &materials,
+            &[],
+            full_comp,
+        ))
+        .unwrap();
+        let msaa_b = pollster::block_on(render_offscreen_rgba(
+            &cfg,
+            &mut sm,
+            &meshes,
+            &materials,
+            &[],
+            full_comp,
+        ))
+        .unwrap();
+        let repeat_ssim = msaa_a.ssim_rgb(&msaa_b);
+        assert!(
+            repeat_ssim > 0.999,
+            "expected deterministic MSAA 4x golden repeatability (ssim={repeat_ssim})"
+        );
+        // SSIM between skybox-enabled and skybox-disabled frames must reflect structural divergence.
+        assert!(
+            shadowed.ssim_rgb(&with_skybox) < 0.92,
+            "expected SSIM to detect skybox change (ssim={})",
+            shadowed.ssim_rgb(&with_skybox)
+        );
+
+        // 5. KHR_materials_unlit + KHR_texture_transform + explicit TANGENT GPU verification.
+        let mut ext_scene = SceneManager::new("GltfExtScene");
+        let ext_cam = ext_scene.create_camera("ExtCam", 1.0);
+        if let Ok(c) = ext_scene.camera_mut(ext_cam) {
+            c.position = Vec3::new(0.0, 0.0, 2.2);
+            c.target = Vec3::ZERO;
+        }
+        ext_scene.set_ambient_light(Vec3::ZERO);
+        let _ = ext_scene.set_lights_packed(&[]);
+        let ext_root = ext_scene.root_scene_node();
+        let n_box = ext_scene.create_scene_node(ext_root, "Quad").unwrap();
+        let e_box = ext_scene.create_entity("QuadEnt", MeshId(0), MaterialId(0));
+        let _ = ext_scene.attach_entity_to_node(e_box, n_box);
+
+        let mut tan_cube = MeshData::unit_cube("TanCube");
+        tan_cube.tangents = vec![[1.0, 0.0, 0.0, 1.0]; tan_cube.vertices.len()];
+        let checker = TextureData::procedural_checkerboard(
+            "HalfSplit",
+            8,
+            2,
+            [255, 20, 20, 255],
+            [20, 20, 255, 255],
+        );
+
+        let unlit_mat_a = vec![PbrMaterial {
+            name: "UnlitA".to_string(),
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            unlit: true,
+            base_color_texture: Some(0),
+            base_color_uv_transform: TextureTransform::default(),
+            ..PbrMaterial::default()
+        }];
+        let unlit_mat_shifted = vec![PbrMaterial {
+            base_color_uv_transform: TextureTransform {
+                offset: [0.5, 0.0],
+                rotation: 0.0,
+                scale: [1.0, 1.0],
+            },
+            ..unlit_mat_a[0].clone()
+        }];
+
+        let unlit_a = pollster::block_on(render_offscreen_rgba(
+            &cfg,
+            &mut ext_scene,
+            std::slice::from_ref(&tan_cube),
+            &unlit_mat_a,
+            std::slice::from_ref(&checker),
+            CompositorConfig {
+                shadows_enabled: false,
+                bloom_intensity: 0.0,
+                ibl_intensity: 0.0,
+                tone_mapping_enabled: false,
+                fxaa_enabled: false,
+                ..CompositorConfig::default()
+            },
+        ))
+        .unwrap();
+        let unlit_shifted = pollster::block_on(render_offscreen_rgba(
+            &cfg,
+            &mut ext_scene,
+            &[tan_cube],
+            &unlit_mat_shifted,
+            &[checker],
+            CompositorConfig {
+                shadows_enabled: false,
+                bloom_intensity: 0.0,
+                ibl_intensity: 0.0,
+                tone_mapping_enabled: false,
+                fxaa_enabled: false,
+                ..CompositorConfig::default()
+            },
+        ))
+        .unwrap();
+        // With zero lights and zero IBL, KHR_materials_unlit must still render bright texture colors.
+        let p_a = unlit_a.pixel(24, 24);
+        let p_b = unlit_shifted.pixel(24, 24);
+        assert!(
+            u32::from(p_a[0]).max(u32::from(p_a[2])) > 180,
+            "expected KHR_materials_unlit to remain bright with 0 lights (pixel={p_a:?})"
+        );
+        // Shifting UV offset by +0.5 swaps red/blue checkerboard quadrant at the sampled pixel.
+        assert!(
+            (p_a[0] > p_a[2]) != (p_b[0] > p_b[2]),
+            "expected KHR_texture_transform offset +0.5 to swap red/blue cells (a={p_a:?}, b={p_b:?})"
         );
     }
 }

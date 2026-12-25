@@ -34,6 +34,8 @@ export type { WebBackendLoaderStep } from "./wasm-bridge.js";
 export type {
   CameraPerspective,
   CompositorOptions,
+  EngineResourceStats,
+  GpuPassTimings,
   SceneLight,
   EngineOptions,
   EnvironmentPresetName,

@@ -52,7 +52,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --workspace --no-deps
       - name: Run CPU crate tests
-        run: cargo test --locked -p ogre-core -p ogre-assets -p ogre-mobile -p ogre-wasm --all-features
+        run: cargo test --locked -p ogre-core -p ogre-assets -p ogre-mobile -p ogre-wasm -p ogre-physics-rapier --all-features
       - name: Run ogre-render GPU tests serially on Lavapipe (required, no silent skip)
         env:
           RUST_BACKTRACE: "1"

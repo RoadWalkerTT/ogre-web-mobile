@@ -1,0 +1,15 @@
+[package]
+name = "ogre-physics-rapier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "../../README.md"
+keywords = ["ogre", "physics", "rapier", "3d", "gamedev"]
+categories = ["game-engines", "simulation"]
+description = "Optional Rapier 3D rigid-body physics backend plugin for ogre-core SceneManager"
+
+[dependencies]
+ogre-core = { version = "1.3.0", path = "../ogre-core" }
+rapier3d.workspace = true

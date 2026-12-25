@@ -337,6 +337,7 @@ fn parse_submesh_chunk(
         vertices,
         indices: final_indices,
         morph_targets: Vec::new(),
+        tangents: Vec::new(),
     })
 }
 

@@ -13,7 +13,8 @@
 * `getSceneManager(): SceneManager`：取得主場景管理器。
 * `setCameraPosition(x, y, z)` / `setCameraTarget(x, y, z)`：控制主相機位置與注視目標。
 * `setClearColor(r, g, b, a)`：設定背景清除色。
-* `setCompositor(options: CompositorOptions)`：即時切換 3 級聯 CSM 陰影、ACES Tone Mapping、Exposure、Bloom、FXAA、IBL 強度與 HDRI 環境預設（`"studio" | "sunset" | "night"`）。
+* `setCompositor(options: CompositorOptions)`：即時切換 3 級聯 CSM 與聚光燈透視陰影、ACES Tone Mapping、Exposure、多級 Dual Kawase Bloom、FXAA、IBL 強度、HDRI Skybox 背景（`skyboxEnabled` / `skyboxRoughness`）、可選 MSAA 4x（`msaaSamples: 1 | 4`，WebGL 2 自動降級 1x）與 HDRI 環境預設（`"studio" | "sunset" | "night"`）。
+* `setGpuProfilingEnabled(enabled: boolean): boolean` / `getGpuTimings(): GpuPassTimings | null` / `getResourceStats(): EngineResourceStats`：開關 WebGPU `TIMESTAMP_QUERY` 分段耗時剖析（Pre-Skinning / Shadow / Scene / PostProcess），並查詢常駐資源數量、位元組與生效 MSAA 倍率。
 * `loadHdrEnvironment(bytes: Uint8Array)`：即時上傳自訂 Radiance `.hdr` 環境貼圖並於 GPU 重建 5 層預濾波 Mipmap。
 * `setDebugDraw({ wireframeAabb, lightGizmos })`：開關世界空間實體 AABB 線框與光源方向除錯 Gizmo。
 * `resize(width, height)`：同步更新 Surface 與相機長寬比。
@@ -52,17 +53,20 @@
 透過根目錄 [Package.swift](../Package.swift) 與 C 標頭 [OgreMobile.h](../apps/mobile-shell/ios/OgreMobile.h) 提供 `OgreMetalView` 與 `OgreMobileEngine`（Metal 後端）：
 * 生命週期與視口：`attach(view:width:height:)`、`pause()`、`resume()`、`detachSurface()`、`resize(logicalWidth:logicalHeight:dpr:)`。
 * 相機與互動：`orbitCamera(deltaYaw:deltaPitch:zoomDelta:)`、`pickScreenPoint(normX:normY:)`、`onFrameStats`、`onEntityPicked`。
-* 資產與渲染：`loadGltf(data:)`、`pendingImageCount()`、`replaceTextureRgba(...)`、`loadOgreMaterial(script:)`、`loadOgreCompositor(script:)`、`loadOgreParticle(script:x:y:z:materialId:)`、`loadHdrEnvironment(data:)`、`loadKtx2Texture(data:)`、`setEnvironmentPreset(_:)`、`playAnimation(clipIndex:blendDurationSec:)`、`setDebugDraw(wireframeAabb:lightGizmos:)`、`gcGpuResources()`。
+* 資產與渲染：`loadGltf(data:)`、`pendingImageCount()`、`replaceTextureRgba(...)`、`loadOgreMaterial(script:)`、`loadOgreCompositor(script:)`、`loadOgreParticle(script:x:y:z:materialId:)`、`loadHdrEnvironment(data:)`、`loadKtx2Texture(data:)`、`setEnvironmentPreset(_:)`、`setCompositorV2(...)`（Skybox / MSAA 4x / Dual Kawase Bloom）、`setGpuProfiling(_:)`、`gpuTimings()`（`GpuTimings`）、`residentAssetBytes()`、`playAnimation(clipIndex:blendDurationSec:)`、`setDebugDraw(wireframeAabb:lightGizmos:)`、`gcGpuResources()`。
 
 ### 2. Android（Kotlin / JNI `:ogre-sdk` 多 ABI `.aar`）
 透過 `org.ogrewm.mobile.OgreSurfaceView`（[OgreSurfaceView.kt](../apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt)）經由 [android_jni.rs](../crates/ogre-mobile/src/android_jni.rs) 綁定 `ANativeWindow*` 與單一後端順序探測（Vulkan 優先、OpenGL ES 3.0 降級）：
-* 完整對齊上述生命週期（`onActivityPause` / `onActivityResume` / `releaseEngine`）、觸控與拾取（`onEntityPicked` / `pickScreenPoint`）、環境與動畫（`setEnvironmentPreset` / `playAnimation` / `playSkeletonAnimation`）、glTF 與貼圖替換（`loadGltf` / `loadGltfWithTextures` / `pendingImageCount` / `replaceTextureRgba` / `loadHdrEnvironment` / `loadKtx2Texture`）、OGRE 腳本（`loadOgreMaterial` / `loadOgreCompositor` / `loadOgreParticle`），以及 `setDebugDraw` 與 `gcGpuResources`。
+* 完整對齊上述生命週期（`onActivityPause` / `onActivityResume` / `releaseEngine`）、觸控與拾取（`onEntityPicked` / `pickScreenPoint`）、環境、Compositor 與剖析（`setEnvironmentPreset` / `setCompositorV2` / `setGpuProfiling` / `getGpuTimings` / `getResidentAssetBytes` / `playAnimation` / `playSkeletonAnimation`）、glTF 與貼圖替換（`loadGltf` / `loadGltfWithTextures` / `pendingImageCount` / `replaceTextureRgba` / `loadHdrEnvironment` / `loadKtx2Texture`）、OGRE 腳本（`loadOgreMaterial` / `loadOgreCompositor` / `loadOgreParticle`），以及 `setDebugDraw` 與 `gcGpuResources`。
 
 ---
 
-## 三、 `main` 分支的程序化渲染
+## 三、 程序化渲染、獨立物理外掛與可選 KTX2 轉碼（v1.1.0 – v1.3.0）
 
-請參閱 [TypeScript SDK 指南](../packages/sdk/README.zh-Hant.md)中的 `MeshRenderer`、`FramePacer`、`CharacterAppearance`、`EquipmentSlots` 和 `ParadeRing`。這些新功能需要從原始碼建置。
+* **程序化渲染**：請參閱 [TypeScript SDK 指南](../packages/sdk/README.zh-Hant.md) 中的 `MeshRenderer`、`FramePacer`、`CharacterAppearance`、`EquipmentSlots` 與 `ParadeRing`。
+* **獨立物理外掛（`ogre-physics-rapier`）**：[crates/ogre-physics-rapier](../crates/ogre-physics-rapier/src/lib.rs) 基於純 Rust `rapier3d 0.36` 實作 `ogre_core::PhysicsWorld`，提供 `RapierPhysicsWorld`、`ColliderShape`（`Cuboid` / `Ball` / `CapsuleY`）、`add_static_ground`、`add_shaped_body`、`raycast` 與 `sync_to_scene`，零 WASM 膨脹。
+* **可選 KTX2 Zstd 轉碼（`ogre-assets` Feature `ktx2-transcode`）**：啟用 `--features ktx2-transcode` 後可使用 `TextureData::from_ktx2_bytes_transcoded(bytes, Ktx2TranscodeTarget)` 安全串流解壓 Zstd 超壓縮 KTX2（受 64 MiB `MAX_KTX2_UNCOMPRESSED_BYTES` 炸彈限額保護）。
+* **框架最小啟動樣板**：請參閱 [examples/react-starter](../examples/react-starter/README.md)、[examples/vue-starter](../examples/vue-starter/README.md) 與 [examples/nextjs-starter](../examples/nextjs-starter/README.md)，以及教學 [05 v1.3.0 進階渲染、GPU 剖析與 Rapier 物理](tutorials/05-v130-rendering-profiling-physics.md)。
 
 ---
 
@@ -75,7 +79,7 @@
    * OGRE 二進位 `.mesh`：Submesh 上限 `256`、累計頂點 `2,000,000`、索引 `6,000,000`、解碼位元組 `128 MiB`，共用頂點依各 Submesh 實引用索引壓縮。
    * 瀏覽器與行動端解碼貼圖預算：單邊上限 `4096 px`、單張上限 `4096 x 4096` 像素、引擎累計解碼 RGBA 上限 `128 MiB`；Web 端預設僅接受可標頭預檢之 PNG / JPEG / WebP / GIF 格式（未知格式須顯式開啟 `allowUnknownImageFormats: true`），標頭損毀或截斷時於呼叫解碼器前即 Fail-Closed 拒絕；行動端 iOS / Android 於鎖內解碼前即原子預扣預算，避免併行解碼超配峰值記憶體。
 2. **glTF 2.0 功能支援與明確拒絕項目**：
-   * **完整支援**：選定場景（`default_scene` 或首個場景）父優先層級、獨立預設 PBR 材質、`KHR_materials_clearcoat`、sRGB / Linear 內嵌 PNG / JPEG / WebP 紋理、`Triangles` / `TriangleStrip` / `TriangleFan` 拓撲、多骨架稀疏隔離固定槽位動畫（`LINEAR` 與 `STEP` 插值）與單骨架指定播放（`playSkeletonAnimation`）。
+   * **完整支援**：選定場景（`default_scene` 或首個場景）父優先層級、獨立預設 PBR 材質、`KHR_materials_clearcoat`、`KHR_materials_unlit`、四貼圖槽位獨立 `KHR_texture_transform`（Offset / Scale / Rotation）、顯式頂點 `TANGENT`（13-bit 八面體封裝維持 WebGL 2 16 屬性上限）、sRGB / Linear 內嵌 PNG / JPEG / WebP 紋理、`Triangles` / `TriangleStrip` / `TriangleFan` 拓撲、多骨架稀疏隔離固定槽位動畫（`LINEAR` 與 `STEP` 插值）與單骨架指定播放（`playSkeletonAnimation`）。
    * **明確拒絕（回傳結構化錯誤而非靜默損毀或錯誤變形）**：循環或多重父節點圖、超過 64 關節之骨架或具非零權重之越界關節索引、`Points` / `Lines` / `LineLoop` / `LineStrip` 拓撲、`CUBICSPLINE` 插值、非關節節點變換動畫與 Morph 權重動畫。
 3. **WebGPU 降級、部分匯入語意與行動端執行緒契約**：
    * `OgreRoot.create` 與 `attachOgreWorkerHost` 區分 `[pre_surface]` 與 `[post_surface]` 失敗：未觸碰畫布之預表面失敗可直接於原畫布（包含脫離 DOM 畫布）復用啟動 WebGL 2；僅於畫布遭 WebGPU 鎖定時透過 `createFallbackCanvas` / 交易式原地 DOM 替換或 `fallback_required` 切換新畫布。若預設 DOM 替換後 WebGL 2 亦失敗，`OgreRoot.create` 會立即還原原 `<canvas>` 並將該畫布標記為 WebGPU 已污染，確保後續重試不會直接於已污染畫布切換不同上下文模式；嚴格 `preferredBackend: "webgpu"` 絕不降級。

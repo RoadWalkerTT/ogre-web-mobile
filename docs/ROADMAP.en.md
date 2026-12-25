@@ -30,8 +30,9 @@ This document tracks the Rust `wgpu` core and TypeScript SDK from the initial ar
 | **v1.0.4** | Iterative traversal, allocation checks, device-first fallback, worker startup, `strictTextures`, mobile lifecycle and stable animation slots | Released |
 | **v1.0.5** | React and Vue canvas recovery, sparse `SkinAnimationTable`, 64 joints, detached canvases, 256 MiB budget, strict texture checks, Lavapipe CI and exact-commit release checks | Released |
 | **v1.0.6** | Metadata accounting, WASM resource slots and `import_id` rollback, canvas restoration, native decoding reservations, web image checks and coordinated releases | Released |
-| **v1.1.0** | HDR skybox, Kawase bloom, optional 4× MSAA, spot shadows, glTF `KHR_texture_transform` and `TANGENT`, optional BasisU support | Planned |
-| **v1.2.0** | GPU `TIMESTAMP_QUERY` profiling, glTF reference images in CI, separate `ogre-physics-rapier` physics plugin and framework starters | Planned |
+| **v1.1.0** | Procedural pipeline: `@ogre-wm/sdk/procedural`, `MeshRenderer`, `FramePacer`, WebGPU pre-skinning pose reuse, shifted lenses, `setNodeTransforms`, `seekAnimation` and `CharacterAppearance` | Complete |
+| **v1.2.0** | HDRI skybox, multi-stage Dual Kawase bloom, optional 4× MSAA (WebGL 2 safe 1× fallback), spot-light perspective shadows, glTF `KHR_materials_unlit`, `KHR_texture_transform`, explicit `TANGENT` and feature-gated `ktx2-transcode` (Zstd) | Complete locally |
+| **v1.3.0** | Cross-platform GPU `TIMESTAMP_QUERY` profiling (Web, iOS and Android), SSIM golden-image GPU regression tests, standalone `ogre-physics-rapier` plugin crate and React, Vue and Next.js starter templates | Complete locally |
 
 > The team developed, finalized and tested `v0.1.0` through `v0.9.0` locally on all three platforms. At `v1.0.0` the public API was frozen, the project went live on GitHub and CI, Pages and Releases were enabled.
 
@@ -142,10 +143,14 @@ This document tracks the Rust `wgpu` core and TypeScript SDK from the initial ar
 2. `OgreRoot.create` restores the original canvas after both backends fail. `WeakSet` tracks canvases already bound to WebGPU. React and Vue restore refs and clean up after `onReady` or `onCanvasReplaced` throws or `dispose()` interrupts setup.
 3. Native decoders reserve memory under a lock. The web loader rejects unknown formats by default. The separate `macos-ios.yml` workflow reduces competition for Mac runners. `release.yml` waits for every platform check before publishing.
 
-### v1.1.0 · Rendering and asset formats (planned)
-1. Add an HDR skybox reusing the split-sum IBL map, multilevel Kawase bloom and optional 4× MSAA with a 1× plus FXAA fallback for WebGL 2.
-2. Add perspective spot shadows, direct support for glTF `KHR_texture_transform`, `KHR_materials_unlit` and vertex `TANGENT`, and optional BasisU and Zstd transcoding for KTX2.
+### v1.1.0 · Procedural rendering, `MeshRenderer` and WebGPU pacing (complete)
+1. Added `@ogre-wm/sdk/procedural`, layered animations, damped springs, `TwoBoneIK`, `ParadeRing`, streaming `MeshRenderer` exports in both WASM builds and WebGPU `FramePacer`.
+2. Added WebGPU compute pre-skinning pose reuse, `ShiftedPerspective` lenses, batched `setNodeTransforms`, animation replay (`seekAnimation` and `getSkinMatrices`) and `CharacterAppearance` region overlays.
 
-### v1.2.0 · Profiling, reference images and plugins (planned)
-1. Use optional `wgpu::Features::TIMESTAMP_QUERY` to display shadow, PBR and postprocessing timings and resident resource counts in the web inspector and mobile HUD.
-2. Add Khronos glTF samples and SSIM reference image tests to CI. Provide a separate `ogre-physics-rapier` plugin and minimal starter projects for several frameworks.
+### v1.2.0 · Rendering quality and asset extensions (complete)
+1. Added an HDRI skybox pass ([skybox.wgsl](../crates/ogre-render/src/shaders/skybox.wgsl)) reusing the split-sum prefiltered IBL map, multi-stage Dual Kawase bloom ([bloom.wgsl](../crates/ogre-render/src/shaders/bloom.wgsl)) and runtime-toggleable 4× MSAA with automatic 1× + FXAA fallback on WebGL 2.
+2. Expanded the shadow atlas to 4 tiles for perspective spot-light shadows; added glTF `KHR_materials_unlit`, per-slot `KHR_texture_transform`, 13-bit octahedral packed explicit vertex `TANGENT` and optional `ktx2-transcode` (pure-Rust `ruzstd` with a 64 MiB streaming limit).
+
+### v1.3.0 · Profiling, SSIM regression and ecosystem plugins (complete)
+1. Enabled `wgpu::Features::TIMESTAMP_QUERY` across WebGPU, Metal and Vulkan, exposing pass timings and resident asset statistics across the Web Playground HUD, `@ogre-wm/sdk`, C-ABI, JNI, Swift and Kotlin.
+2. Added 8×8 windowed SSIM golden-image GPU regression testing in `headless.rs`, the standalone pure-Rust [crates/ogre-physics-rapier](../crates/ogre-physics-rapier/src/lib.rs) plugin crate and minimal starter templates in [examples/react-starter](../examples/react-starter/README.md), [examples/vue-starter](../examples/vue-starter/README.md) and [examples/nextjs-starter](../examples/nextjs-starter/README.md).

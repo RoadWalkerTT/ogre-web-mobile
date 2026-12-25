@@ -42,6 +42,31 @@ export interface CompositorOptions {
   fxaaEnabled: boolean;
   iblIntensity: number;
   environment?: EnvironmentPresetName;
+  /** Renders the Split-Sum HDRI environment map behind scene geometry. */
+  skyboxEnabled?: boolean;
+  /** Prefiltered environment mip roughness (`0.0..=1.0`) for the HDRI skybox. */
+  skyboxRoughness?: number;
+  /** Requested MSAA sample count (`1` or `4`). Automatically falls back to `1` on WebGL 2. */
+  msaaSamples?: 1 | 4;
+}
+
+/** Non-blocking GPU pass durations in milliseconds captured via `TIMESTAMP_QUERY`. */
+export interface GpuPassTimings {
+  frame: number;
+  preSkinMs: number;
+  shadowMs: number;
+  sceneMs: number;
+  postMs: number;
+}
+
+/** Snapshot of resident CPU/GPU asset counts, byte budgets, and active MSAA configuration. */
+export interface EngineResourceStats {
+  activeMeshes: number;
+  activeMaterials: number;
+  activeTextures: number;
+  residentAssetBytes: number;
+  residentDecodedTextureBytes: number;
+  activeMsaaSamples: number;
 }
 
 /**
@@ -128,6 +153,14 @@ export interface WasmEngineBridge {
     iblIntensity: number,
     environmentPreset: number
   ): void;
+  set_compositor_v2?(
+    skyboxEnabled: boolean,
+    skyboxRoughness: number,
+    msaaSamples: number
+  ): void;
+  set_gpu_profiling_enabled?(enabled: boolean): boolean;
+  gpu_timings?(): Float64Array;
+  active_msaa_samples?(): number;
   upload_texture_rgba(
     name: string,
     width: number,

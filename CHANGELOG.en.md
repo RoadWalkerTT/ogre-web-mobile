@@ -2,6 +2,37 @@
 
 **English** · [繁體中文](CHANGELOG.md) · [简体中文](CHANGELOG.zh-Hans.md)　|　[Documentation](docs/README.en.md)
 
+## v1.3.0 (2026-12-26)
+
+### Cross-platform GPU pass profiling, SSIM golden regression, Rapier physics plugin and framework starters
+* **Cross-platform `TIMESTAMP_QUERY` profiling and resource telemetry**
+  * [pipeline.rs](crates/ogre-render/src/pipeline.rs) enables `GpuTimer` across all backends supporting `TIMESTAMP_QUERY` (WebGPU, Metal and Vulkan) to report millisecond pass timings for pre-skinning, shadows, main PBR scene and postprocessing.
+  * [lib.rs](crates/ogre-wasm/src/lib.rs), [engine.ts](packages/sdk/src/engine.ts) and [types.ts](packages/sdk/src/types.ts) add `setGpuProfilingEnabled`, `getGpuTimings` (`GpuPassTimings`) and `getResourceStats` (`EngineResourceStats`). [index.html](apps/web-demo/index.html) and [main.ts](apps/web-demo/src/main.ts) expose Skybox, MSAA 4× and GPU pass profiler controls and live telemetry in the Web Playground HUD.
+  * [lib.rs](crates/ogre-mobile/src/lib.rs), [android_jni.rs](crates/ogre-mobile/src/android_jni.rs), [OgreMobile.h](apps/mobile-shell/ios/OgreMobile.h), [OgreMetalView.swift](apps/mobile-shell/ios/OgreMetalView.swift) and [OgreSurfaceView.kt](apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt) add `ogre_mobile_set_compositor_v2`, `ogre_mobile_set_gpu_profiling`, `ogre_mobile_get_gpu_timings` and `ogre_mobile_resident_asset_bytes` with Swift and Kotlin `GpuTimings` types.
+* **SSIM golden-image GPU regression testing**
+  * [headless.rs](crates/ogre-render/src/headless.rs) adds 8×8 windowed SSIM (`OffscreenFrame::ssim_rgb`) and `gpu_v12_skybox_kawase_bloom_msaa4_and_spot_shadow_visual_regression`, verifying spot-light perspective shadows, HDRI skybox illumination, Dual Kawase bloom, deterministic 4× MSAA repeatability (`SSIM > 0.999`), `KHR_materials_unlit`, `KHR_texture_transform` and explicit vertex `TANGENT`.
+* **Standalone pure-Rust Rapier physics crate and framework starters**
+  * Added workspace plugin crate [crates/ogre-physics-rapier](crates/ogre-physics-rapier/src/lib.rs) implementing `ogre_core::PhysicsWorld` on pure-Rust `rapier3d 0.36` (`Cuboid`, `Ball`, `CapsuleY`, static ground, impulses, 3D raycasts and `SceneManager` transform sync) with zero bytes added to core or WebGPU WASM builds.
+  * Added minimal starter templates in [examples/react-starter](examples/react-starter/README.md), [examples/vue-starter](examples/vue-starter/README.md) and [examples/nextjs-starter](examples/nextjs-starter/README.md), plus trilingual Tutorial 05 ([05-v130-rendering-profiling-physics.en.md](docs/tutorials/05-v130-rendering-profiling-physics.en.md)).
+
+## v1.2.0 (2026-12-26)
+
+### HDRI skybox, Dual Kawase bloom, optional 4× MSAA, spot shadows, glTF extensions and KTX2 Zstd transcoding
+* **Rendering upgrades**
+  * Added [skybox.wgsl](crates/ogre-render/src/shaders/skybox.wgsl) reusing the split-sum prefiltered environment cubemap with configurable roughness blur, and [bloom.wgsl](crates/ogre-render/src/shaders/bloom.wgsl) implementing a multi-stage Dual Kawase downsample and upsample bloom pyramid.
+  * [compositor.rs](crates/ogre-render/src/compositor.rs), [pipeline.rs](crates/ogre-render/src/pipeline.rs) and [headless.rs](crates/ogre-render/src/headless.rs) support runtime toggling between 1× and 4× MSAA (`msaa_samples: 1 | 4`), falling back safely to 1× + FXAA on WebGL 2 or adapters without 4× resolve support.
+  * Expanded the shadow atlas to 4 tiles (`2048 × 512`: tiles 0..2 directional 3-cascade CSM, tile 3 primary spot-light perspective shadow map with 3×3 PCF).
+* **glTF 2.0 extensions and explicit vertex tangents (WebGL 2 16-attribute safe)**
+  * [gltf_loader.rs](crates/ogre-assets/src/gltf_loader.rs), [material.rs](crates/ogre-assets/src/material.rs) and [pbr.wgsl](crates/ogre-render/src/shaders/pbr.wgsl) add `KHR_materials_unlit`, per-slot `KHR_texture_transform` (offset, scale and rotation across all 4 PBR texture slots) and explicit vertex `TANGENT` parsing packed as 13-bit octahedral coordinates + 1-bit handedness inside `@location(9) color_tangent: vec4<f32>` (`StreamVertex` is 120 bytes, `MaterialUniform` is 288 bytes, zero extra vertex attributes).
+* **Feature-gated KTX2 Zstd supercompression inflation**
+  * [texture.rs](crates/ogre-assets/src/texture.rs) adds the optional `ktx2-transcode` Cargo feature (off by default, pure-Rust `ruzstd` with a 64 MiB streaming decompression cap `MAX_KTX2_UNCOMPRESSED_BYTES`), adding zero bytes to the slim WebGPU WASM bundle.
+
+## v1.1.0 (2026-12-25)
+
+### Procedural rendering pipeline, `MeshRenderer`, `FramePacer`, GPU pre-skinning and region recoloring
+* Added the zero-dependency `@ogre-wm/sdk/procedural` scene graph, layered animation controller, damped springs, `TwoBoneIK` and `ParadeRing`.
+* Added streaming `MeshRenderer` exports in both WASM bundles, WebGPU `FramePacer`, WebGPU compute pre-skinning pose reuse, shifted-perspective lenses (`ShiftedPerspective`), batched `setNodeTransforms`, animation replay (`seekAnimation` / `getSkinMatrices`) and `CharacterAppearance` region overlays.
+
 ## v1.0.6 (2026-12-24)
 
 ### glTF rollback, canvas restoration, native memory reservations and release checks

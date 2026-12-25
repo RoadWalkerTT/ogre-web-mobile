@@ -30,7 +30,7 @@ fn vs_animated(@builtin(vertex_index) vertex: u32, @builtin(instance_index) id: 
 
 @fragment
 fn fs_animated(in: ActorVarying, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let v = VertexOutput(in.clip_position,in.world_pos,in.world_normal,in.uv,in.color);
+    let v = VertexOutput(in.clip_position,in.world_pos,in.world_normal,in.uv,in.color,vec4<f32>(0.0));
     // Index the source buffer directly. Passing an entire array by value
     // can force a private copy for each fragment on mobile GPUs.
     let id = u32(clamp(round(in.color.g), 0.0, 9.0));

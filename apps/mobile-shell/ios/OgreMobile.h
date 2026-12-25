@@ -81,6 +81,15 @@ void ogre_mobile_set_compositor(
     float bloom_intensity,
     bool fxaa_enabled
 );
+void ogre_mobile_set_compositor_v2(
+    MobileEngineHandle* engine,
+    bool skybox_enabled,
+    float skybox_roughness,
+    uint32_t msaa_samples
+);
+bool ogre_mobile_set_gpu_profiling(MobileEngineHandle* engine, bool enabled);
+bool ogre_mobile_get_gpu_timings(MobileEngineHandle* engine, double* out_five_f64);
+uint64_t ogre_mobile_resident_asset_bytes(const MobileEngineHandle* engine);
 void ogre_mobile_set_environment(MobileEngineHandle* engine, uint32_t preset);
 int32_t ogre_mobile_load_hdr_environment(
     MobileEngineHandle* engine,

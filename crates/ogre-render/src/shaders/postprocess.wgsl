@@ -9,6 +9,7 @@ struct CompositorUniform {
 @group(0) @binding(0) var<uniform> u_comp: CompositorUniform;
 @group(0) @binding(1) var t_scene: texture_2d<f32>;
 @group(0) @binding(2) var s_scene: sampler;
+@group(0) @binding(3) var t_bloom: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -44,28 +45,19 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
-    let texel = u_comp.texel_size.xy;
     // The scene and output are 1:1. Centre and diagonal taps land exactly
-    // on texels. Use UVs for both framebuffer origins and clamp edge taps.
-    // The four half-texel bloom offsets still require the linear sampler.
+    // on texels, while the half-res Dual Kawase bloom target uses linear sampling.
     let size = textureDimensions(t_scene);
     let pixel = vec2<i32>(in.uv * vec2<f32>(size));
     let end = vec2<i32>(size) - 1;
     let center = textureLoad(t_scene, pixel, 0).rgb;
 
-    // Start the independent linear taps before the FXAA luma reduction.
-    // Keep the combined HDR contribution in registers until the edge mix.
+    // Multi-stage Dual Kawase Bloom pyramid contribution (sampled from half-res bloom target).
     var glow = vec3<f32>(0.0);
     let bloom_strength = u_comp.params.y;
     if (bloom_strength > 0.001) {
-        let r = texel * 2.5;
-        let b1 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( r.x,  0.0), 0.0).rgb;
-        let b2 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>(-r.x,  0.0), 0.0).rgb;
-        let b3 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( 0.0,  r.y), 0.0).rgb;
-        let b4 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( 0.0, -r.y), 0.0).rgb;
-        let avg_bloom = (b1 + b2 + b3 + b4) * 0.25;
-        let bright = max(avg_bloom - vec3<f32>(0.75), vec3<f32>(0.0));
-        glow = bright * bloom_strength;
+        let bloom_sample = textureSampleLevel(t_bloom, s_scene, in.uv, 0.0).rgb;
+        glow = bloom_sample * bloom_strength;
     }
 
     var color = center;
