@@ -36,6 +36,8 @@ jobs:
       - run: npm ci
       - name: Build Web Playground with GitHub Pages base path
         run: npm --workspace=@ogre-wm/sdk run build && npx --workspace=@ogre-wm/web-demo vite build --base=./
+      - name: Scan Web Playground client bundle before Pages upload
+        run: python3 -B scripts/privacy-scan.py apps/web-demo/dist
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
         with:
           path: apps/web-demo/dist

@@ -288,6 +288,101 @@ describe("ProceduralRenderer", () => {
     assert.deepEqual(api.profiles, [true, false]);
     assert.equal(api.reads, 2);
   });
+
+  it("does not leak skin slots or cache broken morph records when shape upload fails", () => {
+    const { scene, api, draw } = fixture();
+    const g = new PlaneGeometry(), mat = new Material();
+    g.morphAttributes.position = [g.attributes.position!.clone(), g.attributes.position!.clone()];
+    const n = g.attributes.position!.count;
+    g.setAttribute("skinIndex", new Float32BufferAttribute(new Float32Array(n * 4), 4));
+    g.setAttribute("skinWeight", new Float32BufferAttribute(Array(n).fill([1, 0, 0, 0]).flat(), 4));
+    const bone = new Bone(), mesh = new SkinnedMesh(g, mat);
+    mesh.add(bone);
+    mesh.bind(new Skeleton([bone], [new Matrix4()]), new Matrix4());
+    mesh.morphTargetInfluences[0] = 0.5;
+    scene.add(mesh);
+
+    let failSecondShape = true;
+    const origShape = api.shape.bind(api);
+    let shapeCalls = 0;
+    api.shape = (id: number) => {
+      shapeCalls += 1;
+      if (failSecondShape && shapeCalls === 2) throw new Error("shape budget exceeded");
+      origShape(id);
+    };
+    assert.throws(draw, /shape budget exceeded/);
+    assert.equal(api.weights.length, 0);
+
+    failSecondShape = false;
+    assert.equal(draw(), 1);
+    assert.equal(api.rows[0]![2], 1);
+    assert.deepEqual(api.palettes[0]![0], 1);
+  });
+
+  it("reuses texture and material slots in place when device update hooks exist", () => {
+    const updatedTextures: { id: number; bytes: number[]; srgb: boolean }[] = [];
+    const updatedMaterials: { id: number; params: number[] }[] = [];
+    class UpdatingDevice extends Device {
+      update_texture(id: number, _w: number, _h: number, bytes: Uint8Array, srgb: boolean) {
+        updatedTextures.push({ id, bytes: [...bytes], srgb });
+      }
+      update_material(id: number, params: Float32Array) {
+        updatedMaterials.push({ id, params: [...params] });
+      }
+    }
+    const api = new UpdatingDevice();
+    const renderer = new ProceduralRenderer(api);
+    const scene = new Scene(), camera = new PerspectiveCamera(90, 1, 0.25, 100);
+    camera.position.z = 5;
+    const map = texture(), mat = new Material({ map });
+    const batch = new InstancedMesh(new PlaneGeometry(), mat, 2);
+    batch.setMatrixAt(0, new Matrix4());
+    batch.setMatrixAt(1, new Matrix4());
+    batch.setColorAt(0, new Color(0xff0000));
+    batch.setColorAt(1, new Color(0x00ff00));
+    scene.add(batch);
+
+    renderer.render(scene, camera);
+    assert.equal(api.textures.length, 1);
+    assert.equal(api.materials.length, 2);
+
+    map.image.data[0] = 180;
+    map.needsUpdate = true;
+    renderer.render(scene, camera);
+    assert.equal(api.textures.length, 1);
+    assert.equal(api.materials.length, 2);
+    assert.equal(updatedTextures.length, 1);
+    assert.equal(updatedTextures[0]!.id, 1);
+    assert.equal(updatedTextures[0]!.bytes[0], 180);
+    assert.equal(updatedMaterials.length, 2);
+
+    mat.roughness = 0.25;
+    mat.needsUpdate = true;
+    renderer.render(scene, camera);
+    assert.equal(api.materials.length, 2);
+    assert.equal(updatedMaterials.length, 4);
+    assert.equal(updatedMaterials[2]!.params[4], 0.25);
+
+    // Replacing texture.image without bumping texture.version must also upload in place.
+    map.image = { data: Uint8Array.of(99, 88, 77, 255), width: 1, height: 1 };
+    renderer.render(scene, camera);
+    assert.equal(api.textures.length, 1);
+    assert.equal(updatedTextures.length, 2);
+    assert.equal(updatedTextures[1]!.bytes[0], 99);
+  });
+
+  it("rejects mismatched UV transforms across textures on the same procedural material", () => {
+    const { scene, draw } = fixture();
+    const map = texture(), normalMap = texture();
+    normalMap.offset.x = 0.5;
+    normalMap.needsUpdate = true;
+    scene.add(new Mesh(new PlaneGeometry(), new Material({ map, normalMap })));
+    assert.throws(draw, /identical UV transform/i);
+
+    normalMap.offset.x = 0;
+    normalMap.needsUpdate = true;
+    assert.equal(draw(), 1);
+  });
 });
 
 describe("observeSurface", () => {

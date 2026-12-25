@@ -9,6 +9,28 @@ permissions:
   contents: read
 
 jobs:
+  privacy-source:
+    name: Privacy Guard & Regression Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: python3 -B -m unittest discover -s scripts -p 'test_privacy*.py'
+      - run: python3 -B scripts/privacy-scan.py --source HEAD
+      - name: Verify Git commit identities (fail-closed range or full history)
+        env:
+          PREVIOUS: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "${PREVIOUS}" =~ ^[0-9a-f]{40}$ && "${PREVIOUS}" != "0000000000000000000000000000000000000000" ]] \
+            && git cat-file -e "${PREVIOUS}^{commit}" 2>/dev/null \
+            && git merge-base --is-ancestor "${PREVIOUS}" HEAD 2>/dev/null \
+            && [[ "$(git rev-list --count "${PREVIOUS}..HEAD")" -gt 0 ]]; then
+            python3 -B scripts/privacy-scan.py --commits "${PREVIOUS}..HEAD"
+          else
+            python3 -B scripts/privacy-scan.py --history
+          fi
+
   rust-core:
     name: Rust Core, Docs, Clippy & Dual WASM Budget
     runs-on: ubuntu-latest
@@ -44,6 +66,8 @@ jobs:
           tar -xzf /tmp/wasm-pack.tar.gz -C /tmp
           sudo mv /tmp/wasm-pack-v0.15.2-x86_64-unknown-linux-musl/wasm-pack /usr/local/bin/wasm-pack
       - run: ./scripts/build-wasm.sh
+      - name: Scan compiled WASM artifacts for path leaks
+        run: python3 scripts/privacy-scan.py packages/sdk/wasm-webgpu packages/sdk/wasm-webgl
       - name: Enforce slim WebGPU WASM gzip budget (< 400 KB)
         run: |
           GZIP_BYTES=$(gzip -c packages/sdk/wasm-webgpu/ogre_wasm_bg.wasm | wc -c)
@@ -74,8 +98,11 @@ jobs:
       - run: npm run typecheck
       - run: npm run test:ts
       - run: npm run build:web
-      - name: Verify npm tarball contents
-        run: (cd packages/sdk && npm pack --dry-run)
+      - name: Verify and scan npm tarball contents
+        run: |
+          mkdir -p "${RUNNER_TEMP}/sdk-pack"
+          (cd packages/sdk && npm pack --pack-destination "${RUNNER_TEMP}/sdk-pack")
+          python3 -B scripts/privacy-scan.py "${RUNNER_TEMP}/sdk-pack"
 
   android-ndk:
     name: Android Multi-ABI Vulkan/GLES .so & .aar Build
@@ -96,3 +123,5 @@ jobs:
         run: ./scripts/build-android.sh
       - name: Assemble Android :ogre-sdk multi-ABI AAR
         run: (cd apps/mobile-shell/android && ./gradlew :ogre-sdk:assembleRelease --no-daemon)
+      - name: Scan compiled Android native libraries and AAR
+        run: python3 scripts/privacy-scan.py apps/mobile-shell/android/jniLibs apps/mobile-shell/android/ogre-sdk/build/outputs/aar/ogre-sdk-release.aar

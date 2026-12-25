@@ -68,23 +68,35 @@ export class GeometryCache {
   get(mesh: Mesh, mat: Material): Resident {
     const g = mesh.geometry,
       pos = g.attributes.position as BufferAttribute;
+    const isSkinned = mesh instanceof SkinnedMesh;
     // Each animated mesh has its own pose. Immutable geometry shares its upload.
-    const key = g.morphAttributes.position || mesh instanceof SkinnedMesh ? mesh : g;
-    const map =
-      mat.map ?? mat.normalMap ?? mat.ormMap ?? mat.roughnessMap ?? mat.emissiveMap;
-    const layout = this.layout(map, mesh instanceof SkinnedMesh);
+    const key = g.morphAttributes.position || isSkinned ? mesh : g;
+    const maps = [mat.map, mat.normalMap, mat.ormMap, mat.roughnessMap, mat.emissiveMap].filter(
+      (t): t is Texture => t != null,
+    );
+    const map = maps[0] ?? null;
+    const layout = this.layout(map, isSkinned);
+    for (let i = 1; i < maps.length; i++) {
+      if (this.layout(maps[i], isSkinned) !== layout) {
+        throw new RangeError(
+          "All textures on a procedural material must share identical UV transform, flipY, and wrapping settings",
+        );
+      }
+    }
     let variants = this.meshes.get(key);
-    if (!variants) this.meshes.set(key, (variants = new Map()));
-    let record = variants.get(layout);
+    let record = variants?.get(layout);
     if (!record) {
-      if (mesh instanceof SkinnedMesh && this.slots >= 256)
+      if (isSkinned && this.slots >= 256)
         throw new RangeError("Skin palette limit reached");
-      const slot = mesh instanceof SkinnedMesh ? ++this.slots : 0;
+      if (isSkinned) {
+        const { bones } = mesh.skeleton;
+        if (!bones.length || bones.length > 64)
+          throw new RangeError("Expected 1–64 joints per skin");
+      }
+      const slot = isSkinned ? this.slots + 1 : 0;
       let sources = this.sources.get(g);
       const source = sources?.get(layout);
       const id = source === undefined ? upload(this.api, g, map, slot) : this.api.instance(source);
-      record = { id, version: pos.version, slot };
-      variants.set(layout, record);
       if (g.morphAttributes.position && source === undefined) {
         for (const [i, shape] of g.morphAttributes.position.entries()) {
           this.api.shape(
@@ -96,6 +108,10 @@ export class GeometryCache {
         if (!sources) this.sources.set(g, (sources = new Map()));
         sources.set(layout, id);
       }
+      if (isSkinned) this.slots = slot;
+      record = { id, version: pos.version, slot };
+      if (!variants) this.meshes.set(key, (variants = new Map()));
+      variants.set(layout, record);
     }
     if (pos.version !== record.version) {
       if (!g.attributes.normal && !record.fallbackNormals) {

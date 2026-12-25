@@ -10,6 +10,9 @@ on:
       - "Cargo.lock"
       - "scripts/build-ios.sh"
       - "scripts/package-ios-xcframework.sh"
+      - "scripts/privacy-rustflags.sh"
+      - "scripts/privacy-scan.py"
+      - "scripts/test_privacy_gates.py"
       - ".github/workflows/macos-ios.yml"
   push:
     branches:
@@ -37,9 +40,23 @@ jobs:
         with:
           toolchain: "1.100.1"
           targets: aarch64-apple-ios, aarch64-apple-ios-sim
+      - name: Verify privacy helpers on macOS Bash
+        run: python3 -m unittest discover -s scripts -p 'test_privacy*.py'
       - name: Run macOS Metal GPU regression tests (required, serial + adapter log)
         env:
           RUST_BACKTRACE: "1"
           OGRE_REQUIRE_GPU_TESTS: "1"
         run: cargo test --locked -p ogre-render -- --test-threads=1 --nocapture
       - run: ./scripts/build-ios.sh
+      - name: Scan compiled iOS XCFramework for path leaks
+        run: python3 -B scripts/privacy-scan.py apps/mobile-shell/ios/build/OgreMobile.xcframework
+      - name: Produce privacy-checked SwiftPM candidate ZIP
+        if: github.event_name != 'pull_request'
+        run: ./scripts/package-ios-xcframework.sh "${GITHUB_WORKSPACE}/OgreMobile.xcframework.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name != 'pull_request'
+        with:
+          name: OgreMobile-iOS-Candidate
+          path: |
+            OgreMobile.xcframework.zip
+            OgreMobile.xcframework.zip.sha256

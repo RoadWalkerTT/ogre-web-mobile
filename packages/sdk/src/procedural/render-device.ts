@@ -27,6 +27,7 @@ export interface RenderDevice {
   update_material?(id: number, params: Float32Array): void;
   animated_stats?(): Uint32Array;
   texture(width: number, height: number, rgba: Uint8Array, srgb: boolean): number;
+  update_texture?(id: number, width: number, height: number, rgba: Uint8Array, srgb: boolean): void;
   draw(camera: Float32Array, lights: Float32Array, draws: Float32Array): number;
   last_upload_bytes(): number;
   last_vertex_allocations(): number;
@@ -84,9 +85,17 @@ export class SurfaceCache implements MaterialResolver {
   private readonly slots = new MaterialSlots();
   private readonly surfaces = new WeakMap<
     Material,
-    { version: number; variants: Map<number, number>; current: () => boolean }
+    {
+      version: number;
+      revision: number;
+      variants: Map<number, { id: number; revision: number }>;
+      current: () => boolean;
+    }
   >();
-  private readonly textures = new WeakMap<Texture, Map<PbrTextureUsage, { version: number; id: number }>>();
+  private readonly textures = new WeakMap<
+    Texture,
+    Map<PbrTextureUsage, { version: number; image: Texture["image"]; id: number }>
+  >();
   private paint?: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
   constructor(private readonly api: RenderDevice) {}
@@ -97,7 +106,7 @@ export class SurfaceCache implements MaterialResolver {
     let group = this.textures.get(texture);
     if (!group) this.textures.set(texture, (group = new Map()));
     const entry = group.get(usage);
-    if (entry && entry.version === texture.version) return entry.id;
+    if (entry && entry.version === texture.version && entry.image === image) return entry.id;
     const cols = texture.wrapS === MirroredRepeatWrapping ? 2 : 1,
       rows = texture.wrapT === MirroredRepeatWrapping ? 2 : 1;
     const w = image.width,
@@ -132,8 +141,15 @@ export class SurfaceCache implements MaterialResolver {
       bytes = new Uint8Array(c.getImageData(0, 0, w * cols, h * rows).data.buffer);
     }
     const srgb = (usage === "color" || usage === "emissive") && texture.colorSpace === SRGBColorSpace;
-    const id = this.api.texture(w * cols, h * rows, preparePbrPixels(bytes, usage), srgb);
-    group.set(usage, { version: texture.version, id });
+    const prepared = preparePbrPixels(bytes, usage);
+    if (entry && this.api.update_texture) {
+      this.api.update_texture(entry.id, w * cols, h * rows, prepared, srgb);
+      entry.version = texture.version;
+      entry.image = image;
+      return entry.id;
+    }
+    const id = this.api.texture(w * cols, h * rows, prepared, srgb);
+    group.set(usage, { version: texture.version, image, id });
     return id;
   };
 
@@ -141,18 +157,34 @@ export class SurfaceCache implements MaterialResolver {
     if (material.paint && !tint)
       return this.slots.resolve(this.api, material, () => packPbrMaterial(material, this.upload));
     let state = this.surfaces.get(material);
-    if (!state || state.version !== material.version || !state.current()) {
+    if (!state) {
       const current = watchSurface(material);
-      this.surfaces.set(material, (state = { version: material.version, variants: new Map(), current }));
+      this.surfaces.set(
+        material,
+        (state = { version: material.version, revision: 0, variants: new Map(), current }),
+      );
+    } else if (state.version !== material.version || !state.current()) {
+      state.version = material.version;
+      state.current = watchSurface(material);
+      if (this.api.update_material) {
+        state.revision += 1;
+      } else {
+        state.variants.clear();
+      }
     }
     const key = tint ? tint.getHex() : -1;
-    let id = state.variants.get(key);
-    if (id === undefined) {
+    let slot = state.variants.get(key);
+    if (!slot) {
       const base = tint ? material.color.clone().multiply(tint) : material.color;
-      id = this.api.material(packPbrMaterial(material, this.upload, { base }));
-      state.variants.set(key, id);
+      const id = this.api.material(packPbrMaterial(material, this.upload, { base }));
+      slot = { id, revision: state.revision };
+      state.variants.set(key, slot);
+    } else if (slot.revision !== state.revision) {
+      const base = tint ? material.color.clone().multiply(tint) : material.color;
+      this.api.update_material!(slot.id, packPbrMaterial(material, this.upload, { base }));
+      slot.revision = state.revision;
     }
-    return id;
+    return slot.id;
   }
 }
 

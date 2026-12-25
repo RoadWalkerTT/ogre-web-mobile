@@ -139,7 +139,11 @@ export class SceneManager {
   }
 
   loadGltf(bytes: Uint8Array, parent: SceneNode = this.rootNode): number {
-    return this.bridge.instantiate_gltf_bytes(parent.handle, bytes);
+    const meshCount = this.bridge.instantiate_gltf_bytes(parent.handle, bytes);
+    // This synchronous API does not decode embedded images. Do not leave its
+    // pending queue to be consumed by a later asynchronous import.
+    this.bridge.clear_pending_embedded_images();
+    return meshCount;
   }
 
   /**
@@ -224,12 +228,14 @@ export class SceneManager {
     const shouldRollbackOnFailure =
       options.rollbackOnTextureError ?? Boolean(options.strictTextures);
 
+    // Async loads own only the queue produced by their synchronous instantiation.
+    // Discard any previously abandoned queue (e.g. low-level bridge use).
+    this.bridge.clear_pending_embedded_images();
     const meshCount = this.bridge.instantiate_gltf_bytes(parent.handle, bytes);
     const importId = this.bridge.take_last_gltf_import_id?.() ?? 0n;
     const spawnedRootNodes = Array.from(
       this.bridge.take_last_gltf_spawned_root_nodes?.() ?? []
     );
-    const pending = this.bridge.pending_embedded_image_count();
     const batch: DrainedEmbeddedImage[] = [];
     const uploadedTextureIds: number[] = [];
     const failedTextures: { textureId: number; error: unknown }[] = [];
@@ -237,10 +243,12 @@ export class SceneManager {
     const hasNativeTexResidency =
       typeof this.bridge.resident_decoded_texture_bytes === "function";
 
+    let rollbackAttempted = false;
     const rollbackSpawnedImport = (): boolean => {
-      if (this.isDisposed()) {
+      if (rollbackAttempted || this.isDisposed()) {
         return false;
       }
+      rollbackAttempted = true;
       if (importId > 0n && typeof this.bridge.rollback_gltf_import === "function") {
         const reclaimed = this.bridge.rollback_gltf_import(importId);
         if (!hasNativeTexResidency && fallbackImportDecodedBytes > 0) {
@@ -269,7 +277,8 @@ export class SceneManager {
       return anyRemoved || spawnedRootNodes.length === 0;
     };
 
-    if (pending > 0) {
+    try {
+      const pending = this.bridge.pending_embedded_image_count();
       try {
         for (let i = 0; i < pending; i++) {
           const meta = this.bridge.pending_embedded_image_meta(i);
@@ -278,175 +287,172 @@ export class SceneManager {
           if (firstSep < 0 || lastSep <= firstSep) {
             const err = new Error(`Malformed embedded image metadata at index ${i}: '${meta}'`);
             failedTextures.push({ textureId: -1, error: err });
-            options.onTextureError?.(-1, err);
             continue;
           }
           const texId = Number(meta.slice(0, firstSep));
           const mime = meta.slice(firstSep + 1, lastSep);
           const srgb = meta.slice(lastSep + 1) !== "0";
           const encoded = this.bridge.pending_embedded_image_bytes(i);
-          if (!Number.isFinite(texId) || encoded.byteLength === 0) {
-            const safeTexId = Number.isFinite(texId) ? texId : -1;
+          if (!Number.isSafeInteger(texId) || texId < 0 || encoded.byteLength === 0) {
+            const safeTexId = Number.isSafeInteger(texId) && texId >= 0 ? texId : -1;
             const err = new Error(
               `Empty or invalid embedded image entry for texture #${safeTexId}`
             );
             failedTextures.push({ textureId: safeTexId, error: err });
-            options.onTextureError?.(safeTexId, err);
             continue;
           }
           batch.push({ texId, mime, srgb, encoded: new Uint8Array(encoded) });
         }
       } finally {
-        // Synchronously clear the shared WASM queue before any `await` so overlapping
-        // `loadGltfWithTextures` calls receive strictly isolated batches.
+        // Drain synchronously before yielding. In particular, never invoke
+        // user callbacks while the shared WASM queue is still populated.
         this.bridge.clear_pending_embedded_images();
       }
-    }
 
-    // Asset genuinely contained zero embedded images.
-    if (pending === 0) {
-      return {
-        meshCount,
-        uploadedTextureIds,
-        failedTextures,
-        rolledBack: false,
-        spawnedRootNodes,
-      };
-    }
+      const canDecode =
+        typeof createImageBitmap === "function" &&
+        (typeof document !== "undefined" || typeof OffscreenCanvas !== "undefined");
 
-    const canDecode =
-      typeof createImageBitmap === "function" &&
-      (typeof document !== "undefined" || typeof OffscreenCanvas !== "undefined");
-
-    if (batch.length > 0 && !canDecode) {
-      const unavailableErr = new Error(
-        "Embedded glTF texture decoding is unavailable in this runtime (missing createImageBitmap or Canvas2D)"
-      );
-      for (const item of batch) {
-        failedTextures.push({ textureId: item.texId, error: unavailableErr });
-        options.onTextureError?.(item.texId, unavailableErr);
-      }
-      const rolledBack = shouldRollbackOnFailure ? rollbackSpawnedImport() : false;
-      if (options.strictTextures) {
-        throw unavailableErr;
-      }
-      return {
-        meshCount,
-        uploadedTextureIds,
-        failedTextures,
-        rolledBack,
-        spawnedRootNodes,
-      };
-    }
-
-    for (const item of batch) {
-      if (this.isDisposed()) {
-        throw new Error("glTF texture loading aborted because OgreRoot was disposed");
-      }
-      let reservedBytes = 0;
-      try {
-        const preflight = probeEncodedImageDimensions(item.encoded);
-        if (!preflight) {
-          if (isKnownProbedImageFormat(item.mime, item.encoded)) {
-            throw new Error(
-              `Corrupt or truncated image header for texture #${item.texId} (${item.mime || "known image format"}); rejected before decode`
-            );
-          }
-          if (!options.allowUnknownImageFormats) {
-            throw new Error(
-              `Unsupported or unprobed image format for texture #${item.texId} (${item.mime || "unknown"}); rejected before decode (set allowUnknownImageFormats: true to opt in)`
-            );
-          }
+      if (batch.length > 0 && !canDecode) {
+        const unavailableErr = new Error(
+          "Embedded glTF texture decoding is unavailable in this runtime (missing createImageBitmap or Canvas2D)"
+        );
+        for (const item of batch) {
+          failedTextures.push({ textureId: item.texId, error: unavailableErr });
         }
-        if (preflight) {
-          const prePixels = preflight.width * preflight.height;
-          const preBytes = prePixels * 4;
-          if (
-            preflight.width <= 0 ||
-            preflight.height <= 0 ||
-            preflight.width > maxTextureDimension ||
-            preflight.height > maxTextureDimension ||
-            prePixels > maxTexturePixels ||
-            this.getCurrentCommittedAndInFlightTextureBytes() + preBytes > maxTotalDecodedBytes
-          ) {
-            throw new Error(
-              `Encoded texture #${item.texId} header (${preflight.width}x${preflight.height}, ${preBytes} decoded bytes) exceeds decoded pixel budget before decode`
-            );
-          }
-          // Reserve bytes across concurrent decodes before awaiting browser image decoding.
-          this.inFlightDecodedTextureBytes += preBytes;
-          reservedBytes = preBytes;
-        }
-        const safeCopy = new Uint8Array(item.encoded);
-        const blob = new Blob([safeCopy], { type: item.mime || "image/png" });
-        const bitmap = await createImageBitmap(blob);
-        try {
+      } else {
+        for (const item of batch) {
           if (this.isDisposed()) {
             throw new Error("glTF texture loading aborted because OgreRoot was disposed");
           }
-          const pixels = bitmap.width * bitmap.height;
-          const decodedBytes = pixels * 4;
-          const totalAfterReplace =
-            this.getCurrentCommittedAndInFlightTextureBytes() - reservedBytes + decodedBytes;
-          if (
-            bitmap.width <= 0 ||
-            bitmap.height <= 0 ||
-            bitmap.width > maxTextureDimension ||
-            bitmap.height > maxTextureDimension ||
-            pixels > maxTexturePixels ||
-            totalAfterReplace > maxTotalDecodedBytes
-          ) {
-            throw new Error(
-              `Decoded texture #${item.texId} (${bitmap.width}x${bitmap.height}, ${decodedBytes} bytes) exceeds decoded pixel budget`
-            );
+          let reservedBytes = 0;
+          try {
+            const preflight = probeEncodedImageDimensions(item.encoded);
+            if (!preflight) {
+              if (isKnownProbedImageFormat(item.mime, item.encoded)) {
+                throw new Error(
+                  `Corrupt or truncated image header for texture #${item.texId} (${item.mime || "known image format"}); rejected before decode`
+                );
+              }
+              if (!options.allowUnknownImageFormats) {
+                throw new Error(
+                  `Unsupported or unprobed image format for texture #${item.texId} (${item.mime || "unknown"}); rejected before decode (set allowUnknownImageFormats: true to opt in)`
+                );
+              }
+            }
+            if (preflight) {
+              const prePixels = preflight.width * preflight.height;
+              const preBytes = prePixels * 4;
+              if (
+                preflight.width <= 0 ||
+                preflight.height <= 0 ||
+                preflight.width > maxTextureDimension ||
+                preflight.height > maxTextureDimension ||
+                prePixels > maxTexturePixels ||
+                this.getCurrentCommittedAndInFlightTextureBytes() + preBytes > maxTotalDecodedBytes
+              ) {
+                throw new Error(
+                  `Encoded texture #${item.texId} header (${preflight.width}x${preflight.height}, ${preBytes} decoded bytes) exceeds decoded pixel budget before decode`
+                );
+              }
+              // Reserve bytes across concurrent decodes before awaiting browser image decoding.
+              this.inFlightDecodedTextureBytes += preBytes;
+              reservedBytes = preBytes;
+            }
+            const safeCopy = new Uint8Array(item.encoded);
+            const blob = new Blob([safeCopy], { type: item.mime || "image/png" });
+            const bitmap = await createImageBitmap(blob);
+            try {
+              if (this.isDisposed()) {
+                throw new Error("glTF texture loading aborted because OgreRoot was disposed");
+              }
+              const pixels = bitmap.width * bitmap.height;
+              const decodedBytes = pixels * 4;
+              const totalAfterReplace =
+                this.getCurrentCommittedAndInFlightTextureBytes() - reservedBytes + decodedBytes;
+              if (
+                bitmap.width <= 0 ||
+                bitmap.height <= 0 ||
+                bitmap.width > maxTextureDimension ||
+                bitmap.height > maxTextureDimension ||
+                pixels > maxTexturePixels ||
+                totalAfterReplace > maxTotalDecodedBytes
+              ) {
+                throw new Error(
+                  `Decoded texture #${item.texId} (${bitmap.width}x${bitmap.height}, ${decodedBytes} bytes) exceeds decoded pixel budget`
+                );
+              }
+              const rgba = this.readImageBitmapRgba(bitmap);
+              if (!rgba) {
+                throw new Error(`Failed to extract RGBA pixels for texture #${item.texId}`);
+              }
+              if (importId > 0n) {
+                if (typeof this.bridge.replace_gltf_import_texture_rgba !== "function") {
+                  // v1.0.6 WASM has reusable slots but lacks this ownership guard.
+                  // Refuse mixed-version unsafe uploads instead of falling back.
+                  throw new Error("glTF import ownership guard unavailable; upgrade the WASM bundle");
+                }
+                this.bridge.replace_gltf_import_texture_rgba(
+                  importId,
+                  item.texId,
+                  bitmap.width,
+                  bitmap.height,
+                  rgba,
+                  item.srgb
+                );
+              } else {
+                // Legacy bridges without import identities never reclaimed/reused slots.
+                this.bridge.replace_texture_rgba(item.texId, bitmap.width, bitmap.height, rgba, item.srgb);
+              }
+              if (reservedBytes > 0) {
+                this.inFlightDecodedTextureBytes = Math.max(
+                  0,
+                  this.inFlightDecodedTextureBytes - reservedBytes
+                );
+                reservedBytes = 0;
+              }
+              if (!hasNativeTexResidency) {
+                this.fallbackResidentDecodedTextureBytes += decodedBytes;
+                fallbackImportDecodedBytes += decodedBytes;
+              }
+              uploadedTextureIds.push(item.texId);
+            } finally {
+              bitmap.close();
+            }
+          } catch (err) {
+            if (reservedBytes > 0) {
+              this.inFlightDecodedTextureBytes = Math.max(
+                0,
+                this.inFlightDecodedTextureBytes - reservedBytes
+              );
+              reservedBytes = 0;
+            }
+            if (this.isDisposed()) {
+              throw err instanceof Error
+                ? err
+                : new Error("glTF texture loading aborted because OgreRoot was disposed");
+            }
+            failedTextures.push({ textureId: item.texId, error: err });
           }
-          const rgba = this.readImageBitmapRgba(bitmap);
-          if (!rgba) {
-            throw new Error(`Failed to extract RGBA pixels for texture #${item.texId}`);
-          }
-          this.bridge.replace_texture_rgba(
-            item.texId,
-            bitmap.width,
-            bitmap.height,
-            rgba,
-            item.srgb
-          );
-          if (reservedBytes > 0) {
-            this.inFlightDecodedTextureBytes = Math.max(
-              0,
-              this.inFlightDecodedTextureBytes - reservedBytes
-            );
-            reservedBytes = 0;
-          }
-          if (!hasNativeTexResidency) {
-            this.fallbackResidentDecodedTextureBytes += decodedBytes;
-            fallbackImportDecodedBytes += decodedBytes;
-          }
-          uploadedTextureIds.push(item.texId);
-        } finally {
-          bitmap.close();
         }
-      } catch (err) {
-        if (reservedBytes > 0) {
-          this.inFlightDecodedTextureBytes = Math.max(
-            0,
-            this.inFlightDecodedTextureBytes - reservedBytes
-          );
-          reservedBytes = 0;
-        }
-        if (this.isDisposed()) {
-          throw err instanceof Error
-            ? err
-            : new Error("glTF texture loading aborted because OgreRoot was disposed");
-        }
-        failedTextures.push({ textureId: item.texId, error: err });
-        options.onTextureError?.(item.texId, err);
       }
+    } catch (err) {
+      // Unexpected bridge/decoder exceptions must not bypass strict cleanup.
+      if (shouldRollbackOnFailure) {
+        rollbackSpawnedImport();
+      }
+      throw err;
     }
 
     let rolledBack = false;
     if (failedTextures.length > 0 && shouldRollbackOnFailure) {
       rolledBack = rollbackSpawnedImport();
+    }
+
+    // Call external code only once the engine transaction has finished.
+    // A throwing callback cannot prevent rollback or corrupt the shared queue.
+    for (const failure of failedTextures) {
+      options.onTextureError?.(failure.textureId, failure.error);
     }
 
     if (failedTextures.length > 0 && options.strictTextures) {

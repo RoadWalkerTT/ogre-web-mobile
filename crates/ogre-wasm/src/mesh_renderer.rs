@@ -29,6 +29,7 @@ pub struct MeshRenderer {
     visible: Vec<RenderableInstance>,
     materials: Vec<PbrMaterial>,
     texture_count: u32,
+    texture_bytes: Vec<usize>,
     // Static meshes need no CPU copy. Independent morph instances share one source.
     meshes: Vec<Option<Rc<Source>>>,
     scratch: Vec<StreamVertex>,
@@ -45,6 +46,40 @@ fn reserve_bytes(used: usize, amount: usize) -> Result<usize, &'static str> {
     used.checked_add(amount)
         .filter(|&n| n <= super::DEFAULT_RESIDENT_ASSET_BUDGET_BYTES)
         .ok_or("MeshRenderer asset budget exceeded")
+}
+
+fn texture_mip_bytes(width: u32, height: u32, len: usize) -> Result<usize, &'static str> {
+    if width == 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+        || len != (width * height * 4) as usize
+    {
+        return Err("Invalid RGBA image");
+    }
+    let (mut w, mut h) = (width, height);
+    let mut texture_bytes = 0usize;
+    loop {
+        texture_bytes += (w * h * 4) as usize;
+        if w == 1 && h == 1 {
+            break;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    Ok(texture_bytes)
+}
+
+fn replace_texture_budget(
+    used: usize,
+    previous: usize,
+    width: u32,
+    height: u32,
+    len: usize,
+) -> Result<(usize, usize), &'static str> {
+    let next = texture_mip_bytes(width, height, len)?;
+    let total = reserve_bytes(used.saturating_sub(previous), next)?;
+    Ok((next, total))
 }
 
 struct Source {
@@ -334,6 +369,7 @@ impl MeshRenderer {
             visible: Vec::new(),
             materials: vec![],
             texture_count: 0,
+            texture_bytes: vec![],
             meshes: vec![],
             scratch: vec![],
             pending: Transfers::default(),
@@ -408,6 +444,7 @@ impl MeshRenderer {
         self.meshes.clear();
         self.materials.clear();
         self.texture_count = 0;
+        self.texture_bytes.clear();
         self.required_joints.clear();
         self.palettes.fill(0);
         self.scratch = Vec::new();
@@ -433,24 +470,7 @@ impl MeshRenderer {
         bytes: Vec<u8>,
         srgb: bool,
     ) -> Result<u32, JsValue> {
-        if width == 0
-            || height == 0
-            || width > 4096
-            || height > 4096
-            || bytes.len() != (width * height * 4) as usize
-        {
-            return Err("Invalid RGBA image".into());
-        }
-        let (mut w, mut h) = (width, height);
-        let mut texture_bytes = 0;
-        loop {
-            texture_bytes += (w * h * 4) as usize;
-            if w == 1 && h == 1 {
-                break;
-            }
-            w = (w / 2).max(1);
-            h = (h / 2).max(1);
-        }
+        let texture_bytes = texture_mip_bytes(width, height, bytes.len())?;
         self.asset_bytes = reserve_bytes(self.asset_bytes, texture_bytes)?;
         let id = self.texture_count;
         let format = if srgb {
@@ -468,8 +488,46 @@ impl MeshRenderer {
                 format,
             },
         );
+        self.texture_bytes.push(texture_bytes);
         self.texture_count += 1;
         Ok(id)
+    }
+
+    /// Replace an existing texture slot in place, adjusting resident asset bytes
+    /// by the net mip-chain delta while preserving the texture handle.
+    pub fn update_texture(
+        &mut self,
+        id: u32,
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+        srgb: bool,
+    ) -> Result<(), JsValue> {
+        let previous = self
+            .texture_bytes
+            .get(id as usize)
+            .copied()
+            .ok_or("Unknown texture")?;
+        let (texture_bytes, next_total) =
+            replace_texture_budget(self.asset_bytes, previous, width, height, bytes.len())?;
+        let format = if srgb {
+            TextureFormat::Rgba8UnormSrgb
+        } else {
+            TextureFormat::Rgba8Unorm
+        };
+        self.gpu.upload_texture(
+            id,
+            &TextureData {
+                name: format!("map-{id}"),
+                width,
+                height,
+                bytes,
+                format,
+            },
+        );
+        self.texture_bytes[id as usize] = texture_bytes;
+        self.asset_bytes = next_total;
+        Ok(())
     }
 
     /// Legacy 15-float records remain valid. Extended records append a linear
@@ -1040,4 +1098,31 @@ fn sparse_gpu_slots_preserve_signed_normals_and_fall_back_on_overlap() {
     assert!(source.deform(&[1., 2., 3., 4.], &mut out));
     assert_eq!(out[0].vertex.normal, (4. * exact).to_array());
     assert_eq!(out[0].displacements[2][3], 0x03ff4080);
+}
+
+#[test]
+fn in_place_texture_budget_adjusts_by_mip_delta_and_enforces_cap() {
+    let base = texture_mip_bytes(4, 4, 4 * 4 * 4).unwrap();
+    assert_eq!(base, (16 + 4 + 1) * 4);
+
+    // Same-size replacement leaves total resident bytes unchanged.
+    let (next, total) = replace_texture_budget(base, base, 4, 4, 4 * 4 * 4).unwrap();
+    assert_eq!(next, base);
+    assert_eq!(total, base);
+
+    // Growing and shrinking adjust resident bytes cleanly.
+    let big = texture_mip_bytes(8, 8, 8 * 8 * 4).unwrap();
+    let (grown, total_grown) = replace_texture_budget(base, base, 8, 8, 8 * 8 * 4).unwrap();
+    assert_eq!(grown, big);
+    assert_eq!(total_grown, big);
+    let (shrunk, total_shrunk) =
+        replace_texture_budget(total_grown, grown, 2, 2, 2 * 2 * 4).unwrap();
+    assert_eq!(shrunk, (4 + 1) * 4);
+    assert_eq!(total_shrunk, shrunk);
+
+    // Overflowing the budget fails closed without corrupting inputs.
+    let near_cap = super::DEFAULT_RESIDENT_ASSET_BUDGET_BYTES - 16;
+    assert!(replace_texture_budget(near_cap, 0, 8, 8, 8 * 8 * 4).is_err());
+    assert!(replace_texture_budget(base, base, 0, 4, 0).is_err());
+    assert!(replace_texture_budget(base, base, 4, 4, 4).is_err());
 }

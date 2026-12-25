@@ -2,16 +2,14 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${ROOT_DIR}/scripts/privacy-rustflags.sh"
 OUT_DIR="${ROOT_DIR}/apps/mobile-shell/android/jniLibs"
 
 rustup target add aarch64-linux-android armv7-linux-androideabi
 
 if command -v cargo-ndk >/dev/null 2>&1; then
-  cargo ndk \
-    -t arm64-v8a \
-    -t armeabi-v7a \
-    -o "${OUT_DIR}" \
-    build --locked --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release
+  (ogre_privacy_rustflags aarch64-linux-android -C link-arg=-Wl,-z,max-page-size=16384; cargo ndk -t arm64-v8a -o "${OUT_DIR}" build --locked --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release)
+  (ogre_privacy_rustflags armv7-linux-androideabi; cargo ndk -t armeabi-v7a -o "${OUT_DIR}" build --locked --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release)
   exit 0
 fi
 
@@ -40,25 +38,29 @@ LINKER_ARMV7="${TOOLCHAIN_BIN}/armv7a-linux-androideabi28-clang"
 AR_BIN="${TOOLCHAIN_BIN}/llvm-ar"
 
 if [ ! -x "${LINKER_ARM64}" ] || [ ! -x "${LINKER_ARMV7}" ]; then
-  echo "Error: Expected NDK clang linkers in ${TOOLCHAIN_BIN}" >&2
+  echo "Error: Expected NDK clang linkers not found" >&2
   exit 1
 fi
 
-echo "==> Building 16KB-aligned arm64-v8a libogre_mobile.so using NDK at ${NDK_DIR}..."
+echo "==> Building 16KB-aligned arm64-v8a libogre_mobile.so..."
+(
+ogre_privacy_rustflags aarch64-linux-android -C link-arg=-Wl,-z,max-page-size=16384
 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${LINKER_ARM64}" \
 CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="${AR_BIN}" \
-CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
 cargo build \
   --locked \
   --manifest-path "${ROOT_DIR}/Cargo.toml" \
   -p ogre-mobile \
   --release \
   --target aarch64-linux-android
+)
 
 mkdir -p "${OUT_DIR}/arm64-v8a"
 cp "${ROOT_DIR}/target/aarch64-linux-android/release/libogre_mobile.so" "${OUT_DIR}/arm64-v8a/libogre_mobile.so"
 
 echo "==> Building armeabi-v7a libogre_mobile.so..."
+(
+ogre_privacy_rustflags armv7-linux-androideabi
 CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="${LINKER_ARMV7}" \
 CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR="${AR_BIN}" \
 cargo build \
@@ -67,6 +69,7 @@ cargo build \
   -p ogre-mobile \
   --release \
   --target armv7-linux-androideabi
+)
 
 mkdir -p "${OUT_DIR}/armeabi-v7a"
 cp "${ROOT_DIR}/target/armv7-linux-androideabi/release/libogre_mobile.so" "${OUT_DIR}/armeabi-v7a/libogre_mobile.so"
