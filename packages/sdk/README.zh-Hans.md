@@ -9,7 +9,7 @@ OgreWM 是跨平台的 3D 渲染 SDK，沿用 OGRE 的场景图设计。各平�
 
 ## 安装
 
-> 本指南对应 `main` 分支。若要使用程序化 API 与沙圈，请[从源代码构建 SDK](https://github.com/RoadWalkerTT/ogre-web-mobile/blob/main/README.zh-Hans.md)。v1.0.6 发行包尚未包含这些功能。
+> 本指南对应 `@ogre-wm/sdk` `v1.3.0`（包含程序化 API、沙圈、HDRI Skybox、Dual Kawase Bloom、可选 MSAA 4x 与 GPU Pass 剖析）。
 
 ```bash
 npm install @ogre-wm/sdk
@@ -18,7 +18,7 @@ npm install @ogre-wm/sdk
 也可以直接安装 GitHub Release 提供的压缩包。
 
 ```bash
-npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/ogre-wm-sdk-1.0.6.tgz
+npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.3.0/ogre-wm-sdk-1.3.0.tgz
 ```
 
 ## 快速入门

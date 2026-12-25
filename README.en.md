@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/RoadWalkerTT/ogre-web-mobile)](https://github.com/RoadWalkerTT/ogre-web-mobile/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-OgreWM is an open-source 3D renderer for the web, iOS and Android. TypeScript, Swift and Kotlin applications share a Rust core built on `wgpu` (workspace version `v1.3.0`; latest published GitHub Release `v1.0.6`).
+OgreWM is an open-source 3D renderer for the web, iOS and Android. TypeScript, Swift and Kotlin applications share a Rust core built on `wgpu`. The current stable release is `v1.3.0`.
 
 [Hello Cube](docs/tutorials/01-hello-cube.en.md) · [TypeScript SDK](packages/sdk/README.md) · [iOS and Android](apps/mobile-shell/README.en.md) · [API reference](docs/API.en.md)
 
@@ -69,7 +69,7 @@ ogre-web-mobile/
 
 ```bash
 # Install the prebuilt package without a local Rust toolchain.
-npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/ogre-wm-sdk-1.0.6.tgz
+npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.3.0/ogre-wm-sdk-1.3.0.tgz
 
 # If published to the npm registry, use the package name.
 # npm install @ogre-wm/sdk
@@ -79,9 +79,9 @@ npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1
 
 ```toml
 [dependencies]
-ogre-core = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.6" }
-ogre-assets = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.6" }
-ogre-render = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.6" }
+ogre-core = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.3.0" }
+ogre-assets = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.3.0" }
+ogre-render = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.3.0" }
 ```
 
 ### 3. iOS with Swift Package Manager and Metal
@@ -90,7 +90,7 @@ Add the dependency in Xcode under `Package Dependencies` or in `Package.swift`.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/RoadWalkerTT/ogre-web-mobile.git", from: "1.0.6")
+    .package(url: "https://github.com/RoadWalkerTT/ogre-web-mobile.git", from: "1.3.0")
 ]
 ```
 
@@ -107,7 +107,7 @@ repositories {
     }
 }
 dependencies {
-    implementation("org.ogrewm:ogre-sdk:1.0.6")
+    implementation("org.ogrewm:ogre-sdk:1.3.0")
 }
 ```
 

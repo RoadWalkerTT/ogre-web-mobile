@@ -9,7 +9,7 @@ Cross-platform OGRE-style 3D rendering SDK powered by a single Rust `wgpu` WebAs
 
 ## Installation
 
-> This guide tracks `main`. For the procedural API and parade ring, [build the SDK from source](https://github.com/RoadWalkerTT/ogre-web-mobile/blob/main/README.en.md). The v1.0.6 archive predates those features.
+> This guide covers `@ogre-wm/sdk` `v1.3.0` (including the procedural API, parade ring, HDRI skybox, Dual Kawase bloom, optional 4× MSAA, and GPU pass profiling).
 
 ```bash
 npm install @ogre-wm/sdk
@@ -18,7 +18,7 @@ npm install @ogre-wm/sdk
 Or install directly from a GitHub Release tarball:
 
 ```bash
-npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/ogre-wm-sdk-1.0.6.tgz
+npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.3.0/ogre-wm-sdk-1.3.0.tgz
 ```
 
 ## Quick Start

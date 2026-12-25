@@ -15,8 +15,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "OgreMobileFFI",
-            url: "https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/OgreMobile.xcframework.zip",
-            checksum: "49bfb94433eaa32612c458c2cac9fdacb3e15df8ae857a7f1e43689a9bd8d451"
+            url: "https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.3.0/OgreMobile.xcframework.zip",
+            checksum: "72f556a0c6ae929f099773e1fef42ea9c8dfa0431994bd7481fb2836c7f2a26e"
         ),
         .target(
             name: "OgreMobile",

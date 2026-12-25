@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/RoadWalkerTT/ogre-web-mobile)](https://github.com/RoadWalkerTT/ogre-web-mobile/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotlin 高階封裝的開源跨平台 3D 渲染引擎（工作區版本：`v1.3.0`，最新已發佈 GitHub Release：`v1.0.6`）。
+OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotlin 高階封裝的開源跨平台 3D 渲染引擎（目前正式版本：`v1.3.0`）。
 
 [第一個 3D 場景](docs/tutorials/01-hello-cube.md) · [TypeScript SDK](packages/sdk/README.zh-Hant.md) · [iOS 與 Android](apps/mobile-shell/README.md) · [API 參考](docs/API.md)
 
@@ -70,7 +70,7 @@ ogre-web-mobile/
 
 ```bash
 # 直接透過 GitHub Release 產物安裝（零本機 Rust 工具鏈需求）
-npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/ogre-wm-sdk-1.0.6.tgz
+npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.3.0/ogre-wm-sdk-1.3.0.tgz
 
 # 若已啟用 npm Registry 同步，亦可直接安裝：
 # npm install @ogre-wm/sdk
@@ -80,9 +80,9 @@ npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1
 
 ```toml
 [dependencies]
-ogre-core = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.6" }
-ogre-assets = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.6" }
-ogre-render = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.0.6" }
+ogre-core = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.3.0" }
+ogre-assets = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.3.0" }
+ogre-render = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.3.0" }
 ```
 
 ### 3. iOS（Swift Package Manager，支援 Metal）
@@ -91,7 +91,7 @@ ogre-render = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/RoadWalkerTT/ogre-web-mobile.git", from: "1.0.6")
+    .package(url: "https://github.com/RoadWalkerTT/ogre-web-mobile.git", from: "1.3.0")
 ]
 ```
 
@@ -108,7 +108,7 @@ repositories {
     }
 }
 dependencies {
-    implementation("org.ogrewm:ogre-sdk:1.0.6")
+    implementation("org.ogrewm:ogre-sdk:1.3.0")
 }
 ```
 
