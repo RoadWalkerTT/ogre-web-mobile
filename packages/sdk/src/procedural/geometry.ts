@@ -79,6 +79,20 @@ export class BufferGeometry {
   morphAttributes: Record<string, BufferAttribute[]> = {};
   morphTargetsRelative = false;
   boundingSphere: Sphere | null = null;
+  private boundAttributes: { attribute: BufferAttribute; version: number }[] = [];
+  private boundRelative = false;
+
+  private currentBoundAttributes() {
+    return [this.getAttribute("position"), ...(this.morphAttributes.position ?? [])];
+  }
+  /** Recompute the default bound after replacing or editing positions or morph targets. */
+  ensureBoundingSphere(): void {
+    const attrs = this.currentBoundAttributes();
+    if (!this.boundingSphere || this.boundRelative !== this.morphTargetsRelative ||
+        attrs.length !== this.boundAttributes.length ||
+        attrs.some((a, i) => a !== this.boundAttributes[i]?.attribute ||
+          a.version !== this.boundAttributes[i]?.version)) this.computeBoundingSphere();
+  }
 
   getAttribute(name: string): BufferAttribute {
     const a = this.attributes[name];
@@ -159,6 +173,8 @@ export class BufferGeometry {
 
   /** Bound the base positions plus the possible displacement of every active shape. */
   computeBoundingSphere(): void {
+    this.boundAttributes = this.currentBoundAttributes().map(attribute => ({ attribute, version: attribute.version }));
+    this.boundRelative = this.morphTargetsRelative;
     const p = this.getAttribute("position");
     const center = new Vector3();
     if (!p.count) {

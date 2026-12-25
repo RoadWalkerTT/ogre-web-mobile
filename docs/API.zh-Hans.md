@@ -79,7 +79,7 @@
    * OGRE 二进制 `.mesh`：Submesh 上限 `256`、累计顶点 `2,000,000`、索引 `6,000,000`、解码字节 `128 MiB`，共用顶点依各 Submesh 实引用索引压缩。
    * 浏览器与移动端解码贴图预算：单边上限 `4096 px`、单张上限 `4096 x 4096` 像素、引擎累计解码 RGBA 上限 `128 MiB`；Web 端默认仅接受可头部预检之 PNG / JPEG / WebP / GIF 格式（未知格式须显式打开 `allowUnknownImageFormats: true`），头部损毁或截断时于调用解码器前即 Fail-Closed 拒绝；移动端 iOS / Android 于锁内解码前即原子预扣预算，避免并行解码超配峰值内存。
 2. **glTF 2.0 功能支持与明确拒绝项目**：
-   * **完整支持**：选定场景（`default_scene` 或首个场景）父优先层级、独立默认 PBR 材质、`KHR_materials_clearcoat`、`KHR_materials_unlit`、四贴图槽位独立 `KHR_texture_transform`（Offset / Scale / Rotation）、显式顶点 `TANGENT`（13-bit 八面体封装维持 WebGL 2 16 属性上限）、sRGB / Linear 内嵌 PNG / JPEG / WebP 纹理、`Triangles` / `TriangleStrip` / `TriangleFan` 拓扑、多骨架稀疏隔离固定槽位动画（`LINEAR` 与 `STEP` 插值）与单骨架指定播放（`playSkeletonAnimation`）。
+   * **完整支持**：选定场景（`default_scene` 或首个场景）父优先层级、独立默认 PBR 材质、`KHR_materials_clearcoat`、`KHR_materials_unlit`、四贴图槽位独立 `KHR_texture_transform`（有效坐标集仅限 `TEXCOORD_0`，其他 UV 坐标选择会明确拒绝）（Offset / Scale / Rotation）、显式顶点 `TANGENT`（13-bit 八面体封装维持 WebGL 2 16 属性上限）、sRGB / Linear 内嵌 PNG / JPEG / WebP 纹理、`Triangles` / `TriangleStrip` / `TriangleFan` 拓扑、多骨架稀疏隔离固定槽位动画（`LINEAR` 与 `STEP` 插值）与单骨架指定播放（`playSkeletonAnimation`）。
    * **明确拒绝（返回结构化错误而非静默损毁或错误变形）**：循环或多重父节点图、超过 64 关节之骨架或具非零权重之越界关节索引、`Points` / `Lines` / `LineLoop` / `LineStrip` 拓扑、`CUBICSPLINE` 插值、非关节节点变换动画与 Morph 权重动画。
 3. **WebGPU 降级、部分导入语义与移动端线程契约**：
    * `OgreRoot.create` 与 `attachOgreWorkerHost` 区分 `[pre_surface]` 与 `[post_surface]` 失败：未触碰画布之预表面失败可直接于原画布（包含脱离 DOM 画布）复用启动 WebGL 2；仅于画布遭 WebGPU 锁定时通过 `createFallbackCanvas` / 交易式原地 DOM 替换或 `fallback_required` 切换新画布。若默认 DOM 替换后 WebGL 2 亦失败，`OgreRoot.create` 会立即还原原 `<canvas>` 并将该画布标记为 WebGPU 已污染，确保后续重试不会直接于已污染画布切换不同上下文模式；严格 `preferredBackend: "webgpu"` 绝不降级。

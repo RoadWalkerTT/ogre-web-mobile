@@ -2,6 +2,14 @@
 
 **English** · [繁體中文](CHANGELOG.md) · [简体中文](CHANGELOG.zh-Hans.md)　|　[Documentation](docs/README.en.md)
 
+## Unreleased (review fixes)
+
+- Procedural scene traversal, transforms and cloning are iterative, with explicit depth/node limits and cycle checks.
+- Geometry cache invalidates changed attribute identity/version, topology and bounds; compatible dynamic streams update in place. Retired streams remain charged until explicit renderer reset.
+- Rapier raycasts ignore standalone ground colliders. Scene sync converts world poses into parent-relative TRS, preserving local scale; unsupported singular, reflected or sheared poses are left unchanged.
+- glTF texture coordinate selection respects extension overrides; unsupported effective UV sets fail explicitly instead of silently sampling UV0.
+- Run existing CI on release candidate branches without requiring a pull request or weakening the full-history release privacy gate.
+
 ## v1.3.0 (2026-12-26)
 
 ### Cross-platform GPU pass profiling, SSIM golden regression, Rapier physics plugin and framework starters

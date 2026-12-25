@@ -75,6 +75,58 @@ function texture() {
 }
 
 describe("ProceduralRenderer", () => {
+  it("invalidates static stream attributes and topology after replacement or revision", () => {
+    const { scene, api, draw } = fixture();
+    const g = new BufferGeometry().setAttribute("position", new Float32BufferAttribute([0,0,0,1,0,0,0,1,0], 3));
+    const mesh = new Mesh(g, new Material());
+    mesh.frustumCulled = false;
+    scene.add(mesh);
+    draw();
+    g.setAttribute("position", new Float32BufferAttribute([9,0,0,1,0,0,0,1,0], 3));
+    draw();
+    assert.equal(api.meshes.length, 2);
+    assert.equal(api.meshes[1]!.vertices[0], 9);
+    g.setAttribute("normal", new Float32BufferAttribute([0,0,1,0,0,1,0,0,1], 3));
+    draw();
+    assert.equal(api.meshes.length, 3);
+    g.getAttribute("normal").setXYZ(0,1,0,0).needsUpdate = true;
+    draw();
+    assert.equal(api.meshes.length, 4);
+    assert.equal(api.meshes[3]!.vertices[3], 1);
+    g.setIndex([2,1,0]);
+    draw();
+    assert.equal(api.meshes.length, 5);
+    g.index!.setX(0,0).needsUpdate = true;
+    draw();
+    assert.equal(api.meshes.length, 6);
+    g.setAttribute("uv", new Float32BufferAttribute([0,0,1,0,0,1], 2));
+    draw();
+    assert.equal(api.meshes.length, 7);
+    g.setAttribute("color", new Float32BufferAttribute([0,1,0,0,1,0,0,1,0], 3));
+    draw();
+    assert.equal(api.meshes.length, 8);
+    draw();
+    assert.equal(api.meshes.length, 8);
+  });
+
+  it("updates replaced dynamic position arrays and refreshes bounds before culling", () => {
+    const { scene, api, draw } = fixture();
+    const far = [100,0,0,101,0,0,100,1,0];
+    const near = [0,0,0,1,0,0,0,1,0];
+    const g = new BufferGeometry().setAttribute("position", new Float32BufferAttribute(far,3).setUsage(DynamicDrawUsage));
+    scene.add(new Mesh(g, new Material()));
+    assert.equal(draw(), 0);
+    const p = g.getAttribute("position");
+    p.array.set(near);
+    p.needsUpdate = true;
+    assert.equal(draw(), 1);
+    g.setAttribute("position", new Float32BufferAttribute([0.5,0,0,1,0,0,0,1,0],3).setUsage(DynamicDrawUsage));
+    assert.equal(draw(), 1);
+    assert.equal(api.meshes.length, 1);
+    assert.equal(api.updates.length, 1);
+    assert.equal(api.updates[0]![2], 0.5);
+  });
+
   it("packs world transforms, lens and light data, then clears the previous frame", () => {
     const { api, scene, draw } = fixture();
     const mesh = new Mesh(new PlaneGeometry(), new Material());

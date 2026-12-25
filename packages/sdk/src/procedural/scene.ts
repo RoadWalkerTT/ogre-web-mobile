@@ -2,6 +2,9 @@ import { Euler, Matrix4, Quaternion, Sphere, Vector3 } from "./math.js";
 import { BufferAttribute, BufferGeometry } from "./geometry.js";
 import { Color, type ColorValue, Material, SpriteMaterial } from "./surface.js";
 
+const MAX_SCENE_NODES = 65_536;
+const MAX_SCENE_DEPTH = 16_384;
+
 /** A pose in a parent-relative coordinate system. Hidden joints still contribute to skins. */
 export class Spatial {
   name = "";
@@ -39,8 +42,11 @@ export class Spatial {
 
   add(...items: Spatial[]): this {
     for (const item of items) {
-      for (let p: Spatial | null = this; p; p = p.parent)
+      let depth = 0;
+      for (let p: Spatial | null = this; p; p = p.parent) {
         if (p === item) throw new Error("Cyclic scene hierarchy");
+        if (++depth >= MAX_SCENE_DEPTH) throw new RangeError("Scene hierarchy depth limit");
+      }
       item.removeFromParent();
       item.parent = this;
       item.parentVersion = -1;
@@ -60,16 +66,32 @@ export class Spatial {
 
   removeFromParent(): this { this.parent?.remove(this); return this; }
 
-  traverse(visit: (node: Spatial) => void): void {
-    visit(this);
-    for (const child of this.children) child.traverse(visit);
+  private walk(visit: (node: Spatial) => void, visibleOnly = false): void {
+    // Iterator frames keep memory proportional to depth, not sibling count.
+    const seen = new Set<Spatial>();
+    const stack: { node: Spatial; next: number }[] = [{ node: this, next: -1 }];
+    while (stack.length) {
+      const frame = stack[stack.length - 1]!, node = frame.node;
+      if (frame.next === -1) {
+        if (seen.has(node)) throw new Error("Cyclic or shared scene hierarchy");
+        if (seen.size >= MAX_SCENE_NODES || stack.length > MAX_SCENE_DEPTH)
+          throw new RangeError("Scene hierarchy limit");
+        seen.add(node);
+        if (visibleOnly && !node.visible) { stack.pop(); continue; }
+        visit(node);
+        frame.next = 0;
+      }
+      if (frame.next === node.children.length) { stack.pop(); continue; }
+      // A visitor may remove children; do not access beyond the current length.
+      if (frame.next > node.children.length) { stack.pop(); continue; }
+      const child = node.children[frame.next++]!;
+      if (child.parent !== node) throw new Error("Invalid scene parent");
+      stack.push({ node: child, next: -1 });
+    }
   }
 
-  traverseVisible(visit: (node: Spatial) => void): void {
-    if (!this.visible) return;
-    visit(this);
-    for (const child of this.children) child.traverseVisible(visit);
-  }
+  traverse(visit: (node: Spatial) => void): void { this.walk(visit); }
+  traverseVisible(visit: (node: Spatial) => void): void { this.walk(visit, true); }
 
   updateMatrix(): void {
     this.matrix.compose(this.position, this.quaternion, this.scale);
@@ -79,6 +101,10 @@ export class Spatial {
   }
 
   updateMatrixWorld(force = false): void {
+    this.walk(node => node.updateOwnMatrixWorld(force));
+  }
+
+  protected updateOwnMatrixWorld(force: boolean): void {
     const e = this.matrix.elements, t = this.position, s = this.scale;
     if (this.dirty || e[12] !== t.x || e[13] !== t.y || e[14] !== t.z ||
         s.x !== this.sx || s.y !== this.sy || s.z !== this.sz) this.updateMatrix();
@@ -89,13 +115,12 @@ export class Spatial {
       else this.matrixWorld.copy(this.matrix);
       this.worldVersion++;
     }
-    for (const child of this.children) child.updateMatrixWorld(force);
   }
 
   protected duplicate(): Spatial { return new Spatial(); }
 
   /** Duplicate a rigid subtree. Mesh geometry and surface resources remain shared. */
-  clone(): this {
+  private cloneOwn(): Spatial {
     const copy = this.duplicate();
     copy.name = this.name;
     copy.position.copy(this.position);
@@ -107,8 +132,21 @@ export class Spatial {
     copy.receiveShadow = this.receiveShadow;
     copy.renderOrder = this.renderOrder;
     copy.userData = { ...this.userData };
-    for (const child of this.children) copy.add(child.clone());
-    return copy as this;
+    return copy;
+  }
+
+  clone(): this {
+    const copies = new Map<Spatial, Spatial>();
+    this.walk(node => {
+      const copy = node.cloneOwn();
+      copies.set(node, copy);
+      if (node !== this) {
+        const parent = copies.get(node.parent!)!;
+        copy.parent = parent;
+        parent.children.push(copy);
+      }
+    });
+    return copies.get(this) as this;
   }
 }
 
@@ -183,9 +221,9 @@ export class SkinnedMesh extends Mesh {
     this.bindMatrix.copy(rest);
     this.bindMatrixInverse.copy(rest).invert();
   }
-  override updateMatrixWorld(force = false): void {
+  protected override updateOwnMatrixWorld(force: boolean): void {
     const previous = this.worldVersion;
-    super.updateMatrixWorld(force);
+    super.updateOwnMatrixWorld(force);
     if (this.worldVersion !== previous) this.bindMatrixInverse.copy(this.matrixWorld).invert();
   }
   override getVertexPosition(index: number, out: Vector3): Vector3 {
@@ -285,9 +323,9 @@ export class PerspectiveCamera extends Spatial {
     this.basis.lookAt(this.position, this.target.set(x,y,z), this.up);
     this.quaternion.setFromRotationMatrix(this.basis);
   }
-  override updateMatrixWorld(force = false): void {
+  protected override updateOwnMatrixWorld(force: boolean): void {
     const previous = this.worldVersion;
-    super.updateMatrixWorld(force);
+    super.updateOwnMatrixWorld(force);
     if (previous !== this.worldVersion) this.matrixWorldInverse.copy(this.matrixWorld).invert();
   }
   getWorldDirection(out: Vector3): Vector3 {
@@ -324,7 +362,7 @@ export class Frustum {
   }
   intersectsObject(mesh: Mesh): boolean {
     const g = mesh.geometry;
-    if (!mesh.boundingSphere && !g.boundingSphere) g.computeBoundingSphere();
+    if (!mesh.boundingSphere) g.ensureBoundingSphere();
     return this.intersectsSphere(this.test.copy(mesh.boundingSphere ?? g.boundingSphere!).applyMatrix4(mesh.matrixWorld));
   }
   intersectsSprite(sprite: Sprite): boolean {

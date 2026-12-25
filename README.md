@@ -18,7 +18,7 @@ OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotl
 
 1. **對外開發介面**：沿用經典 OGRE 場景圖概念（`OgreRoot`、`SceneManager`、`SceneNode`、`Entity`、`Camera`、`Light`），面向 Web 開發者提供型別安全的 TypeScript SDK（`@ogre-wm/sdk`，內含 React / Vue 元件封裝、`OffscreenCanvas` Web Worker 與 WebXR 控制器），並向行動端提供原生 Swift（SPM `XCFramework`）與 Kotlin（多 ABI Android `.aar`）。
 2. **內部現代渲染管線**：借鏡 Ogre-Next 的資料導向設計（DOD，SoA 連續記憶體排版、64-bit 世代 Handle、視錐裁剪、距離 LOD 與 GPU Instancing）與 Cook-Torrance GGX PBR 管線，支援 4 分區陰影圖集（3 級聯方向光 CSM + 聚光燈透視陰影）、動態偏移多骨架 GPU 蒙皮、Split-Sum HDRI IBL + HDRI Skybox、Clearcoat / Unlit / Double-Sided / Morph Targets、可選 MSAA 4x（WebGL 2 自動降級 1x）、GPU 除錯線框疊層、跨平台 GPU `TIMESTAMP_QUERY` 耗時剖析與 Compositor 後處理（ACES / Dual Kawase Bloom / FXAA）。
-3. **資產相容策略**：以 glTF 2.0（含 `KHR_materials_clearcoat`、`KHR_materials_unlit`、四槽位 `KHR_texture_transform`、顯式頂點 `TANGENT`、多骨架動畫與零 WASM 解碼膨脹之平台原生貼圖橋接）與 KTX2 硬體壓縮紋理（另附可選 Feature `ktx2-transcode` 支援 Zstd 超壓縮）為一等公民，並透過統一大括號詞法器深度相容經典 OGRE `.material`、`.mesh.xml`、二進位 `.mesh`、`.scene`、`.skeleton.xml` / `.skeleton`、`.particle` 與 `.compositor`。
+3. **資產相容策略**：以 glTF 2.0（含 `KHR_materials_clearcoat`、`KHR_materials_unlit`、四槽位 `KHR_texture_transform`（有效座標集僅限 `TEXCOORD_0`，其他 UV 座標選擇會明確拒絕）、顯式頂點 `TANGENT`、多骨架動畫與零 WASM 解碼膨脹之平台原生貼圖橋接）與 KTX2 硬體壓縮紋理（另附可選 Feature `ktx2-transcode` 支援 Zstd 超壓縮）為一等公民，並透過統一大括號詞法器深度相容經典 OGRE `.material`、`.mesh.xml`、二進位 `.mesh`、`.scene`、`.skeleton.xml` / `.skeleton`、`.particle` 與 `.compositor`。
 
 ---
 

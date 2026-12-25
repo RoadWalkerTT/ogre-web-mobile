@@ -137,7 +137,7 @@ export class ProceduralRenderer {
     const mat = obj.material as Material;
     if (obj instanceof InstancedMesh) {
       const { id } = this.geometry.get(obj, mat);
-      if (!obj.geometry.boundingSphere) obj.geometry.computeBoundingSphere();
+      obj.geometry.ensureBoundingSphere();
       if (obj.instanceMatrix.usage !== DynamicDrawUsage && obj.instanceColor?.usage !== DynamicDrawUsage) {
         this.reserve(obj.count);
         this.used = this.instances.append(obj, id, this.materials, this.frustum, this.objects, this.used);

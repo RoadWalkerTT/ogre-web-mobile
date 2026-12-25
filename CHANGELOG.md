@@ -2,6 +2,14 @@
 
 [English](CHANGELOG.en.md) · **繁體中文** · [简体中文](CHANGELOG.zh-Hans.md)　|　[文件目錄](docs/README.md)
 
+## 尚未發佈（審查修正）
+
+- Procedural 場景走訪、變換及複製改用迭代方式，設有節點、深度及循環限制。
+- 幾何快取正確辨識屬性身分、版本、拓撲及包圍球變更；相容動態串流原位更新。已淘汰串流保留在資源預算內，於 renderer reset 時回收。
+- Rapier 射線排除獨立地面 collider；場景同步將世界位姿轉換為父節點相對 TRS 並保留局部縮放，遇奇異、反射或不可表示的剪切變換時不改動節點。
+- glTF 貼圖座標遵守 extension override；未支援的有效 UV 組明確拒絕，避免默默採樣 UV0。
+- Release 候選分支可執行既有 CI，毋須建立 PR，完整歷史私隱關卡保持不變。
+
 ## v1.3.0 (2026-12-26)
 
 ### 跨平台 GPU Pass 耗時剖析、SSIM 黃金影像回歸、獨立 Rapier 物理外掛與多框架啟動樣板

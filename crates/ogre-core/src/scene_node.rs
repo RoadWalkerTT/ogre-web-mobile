@@ -297,6 +297,12 @@ impl TransformStorage {
         Ok(self.local_positions[idx])
     }
 
+    /// Returns the live parent of a node, or `None` for the root.
+    pub fn parent(&self, handle: NodeHandle) -> Result<Option<NodeHandle>, CoreError> {
+        let idx = self.validate(handle)?;
+        Ok(self.parents[idx].map(|p| NodeHandle::new(p, self.generations[p as usize])))
+    }
+
     pub fn world_matrix(&self, handle: NodeHandle) -> Result<Mat4, CoreError> {
         let idx = self.validate(handle)?;
         Ok(self.world_matrices[idx])

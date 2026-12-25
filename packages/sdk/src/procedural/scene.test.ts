@@ -13,6 +13,36 @@ function checkVector(actual: Vector3, x: number, y: number, z: number): void {
 }
 
 describe("OgreWM procedural scene", () => {
+  it("walks and clones 8192 and 16384-deep hierarchies without recursion", () => {
+    for (const depth of [8192, 16384]) {
+      let root = new Group();
+      const leaf = root;
+      leaf.position.x = 2;
+      for (let i = 1; i < depth; i++) root = new Group().add(root);
+      root.position.x = 3;
+      root.updateMatrixWorld();
+      assert.equal(leaf.matrixWorld.elements[12], 5);
+      let count = 0;
+      root.traverse(() => count++);
+      assert.equal(count, depth);
+      count = 0;
+      root.traverseVisible(() => count++);
+      assert.equal(count, depth);
+      const copy = root.clone();
+      count = 0;
+      copy.traverse(() => count++);
+      assert.equal(count, depth);
+      copy.updateMatrixWorld();
+      leaf.visible = false;
+      count = 0;
+      root.traverseVisible(() => count++);
+      assert.equal(count, depth - 1);
+      assert.throws(() => root.add(root), /cyclic/i);
+      if (depth === 16384) assert.throws(() => new Group().add(root).updateMatrixWorld(), /limit/i);
+      // The previous expression only exceeds the limit for the maximum depth.
+    }
+  });
+
   it("projects the closest surface in world space from either side", () => {
     const geometry = new BufferGeometry();
     geometry.setAttribute("position", new Float32BufferAttribute([-1,-1,0, 1,-1,0, 0,1,0],3));

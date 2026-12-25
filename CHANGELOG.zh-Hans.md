@@ -2,6 +2,14 @@
 
 [English](CHANGELOG.en.md) · [繁體中文](CHANGELOG.md) · **简体中文**　|　[文档目录](docs/README.zh-Hans.md)
 
+## 尚未发布（审查修正）
+
+- Procedural 场景遍历、变换和复制采用迭代方式，并设置节点、深度及循环限制。
+- 几何缓存正确识别属性标识、版本、拓扑及包围球变化；兼容动态流原位更新。旧流保留于资源预算中，仅在 renderer reset 时回收。
+- Rapier 射线排除独立地面 collider；场景同步将世界位姿转为父节点相对 TRS 并保留局部缩放，遇奇异、反射或不可表示的剪切变换时不修改节点。
+- glTF 贴图坐标遵守 extension override；明确拒绝不支持的有效 UV 集，避免静默采样 UV0。
+- Release 候选分支可运行现有 CI，无需建立 PR，完整历史隐私关卡保持不变。
+
 ## v1.3.0 (2026-12-26)
 
 ### 跨平台 GPU Pass 耗时剖析、SSIM 黄金图像回归、独立 Rapier 物理插件与多框架启动样板

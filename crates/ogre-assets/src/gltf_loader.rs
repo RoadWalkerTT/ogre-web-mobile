@@ -218,7 +218,25 @@ pub fn load_gltf_from_slice(bytes: &[u8]) -> Result<LoadedSceneAsset, AssetError
 
 fn parse_khr_texture_transform(
     ext: Option<&gltf::json::Value>,
+    base_tex_coord: u32,
+    slot: &str,
 ) -> Result<TextureTransform, AssetError> {
+    // glTF's extension-level texCoord overrides the textureInfo value. Both
+    // rendering backends currently consume exactly one vertex UV set (UV0).
+    // Reject unsupported selections instead of silently sampling wrong UVs.
+    let tex_coord = match ext.and_then(|value| value.get("texCoord")) {
+        Some(value) => value.as_u64().ok_or_else(|| {
+            AssetError::GltfDecode(format!(
+                "KHR_texture_transform texCoord for {slot} must be a nonnegative integer"
+            ))
+        })?,
+        None => u64::from(base_tex_coord),
+    };
+    if tex_coord != 0 {
+        return Err(AssetError::GltfDecode(format!(
+            "glTF {slot} selects TEXCOORD_{tex_coord}; only TEXCOORD_0 is supported"
+        )));
+    }
     let Some(ext) = ext else {
         return Ok(TextureTransform::default());
     };
@@ -337,8 +355,11 @@ pub fn load_gltf_from_slice_with_budget(
         let mut base_color_uv_transform = TextureTransform::default();
         let base_color_texture = match pbr.base_color_texture() {
             Some(t) => {
-                base_color_uv_transform =
-                    parse_khr_texture_transform(t.extension_value("KHR_texture_transform"))?;
+                base_color_uv_transform = parse_khr_texture_transform(
+                    t.extension_value("KHR_texture_transform"),
+                    t.tex_coord(),
+                    "base color",
+                )?;
                 let idx = t.texture().source().index();
                 srgb_image_indices.insert(idx);
                 Some(idx as u32)
@@ -348,8 +369,11 @@ pub fn load_gltf_from_slice_with_budget(
         let mut normal_uv_transform = TextureTransform::default();
         let normal_texture = match mat.normal_texture() {
             Some(t) => {
-                normal_uv_transform =
-                    parse_khr_texture_transform(t.extension_value("KHR_texture_transform"))?;
+                normal_uv_transform = parse_khr_texture_transform(
+                    t.extension_value("KHR_texture_transform"),
+                    t.tex_coord(),
+                    "normal",
+                )?;
                 let idx = t.texture().source().index();
                 linear_image_indices.insert(idx);
                 Some(idx as u32)
@@ -359,8 +383,11 @@ pub fn load_gltf_from_slice_with_budget(
         let mut orm_uv_transform = TextureTransform::default();
         let metallic_roughness_texture = match pbr.metallic_roughness_texture() {
             Some(t) => {
-                orm_uv_transform =
-                    parse_khr_texture_transform(t.extension_value("KHR_texture_transform"))?;
+                orm_uv_transform = parse_khr_texture_transform(
+                    t.extension_value("KHR_texture_transform"),
+                    t.tex_coord(),
+                    "metallic-roughness",
+                )?;
                 let idx = t.texture().source().index();
                 linear_image_indices.insert(idx);
                 Some(idx as u32)
@@ -369,9 +396,15 @@ pub fn load_gltf_from_slice_with_budget(
         };
         let occlusion_texture = match mat.occlusion_texture() {
             Some(t) => {
+                // Validate occlusion's effective UV set even when a
+                // metallic-roughness texture supplies the shared ORM transform.
+                let occlusion_transform = parse_khr_texture_transform(
+                    t.extension_value("KHR_texture_transform"),
+                    t.tex_coord(),
+                    "occlusion",
+                )?;
                 if metallic_roughness_texture.is_none() {
-                    orm_uv_transform =
-                        parse_khr_texture_transform(t.extension_value("KHR_texture_transform"))?;
+                    orm_uv_transform = occlusion_transform;
                 }
                 let idx = t.texture().source().index();
                 linear_image_indices.insert(idx);
@@ -382,8 +415,11 @@ pub fn load_gltf_from_slice_with_budget(
         let mut emissive_uv_transform = TextureTransform::default();
         let emissive_texture = match mat.emissive_texture() {
             Some(t) => {
-                emissive_uv_transform =
-                    parse_khr_texture_transform(t.extension_value("KHR_texture_transform"))?;
+                emissive_uv_transform = parse_khr_texture_transform(
+                    t.extension_value("KHR_texture_transform"),
+                    t.tex_coord(),
+                    "emissive",
+                )?;
                 let idx = t.texture().source().index();
                 srgb_image_indices.insert(idx);
                 Some(idx as u32)
@@ -2084,6 +2120,61 @@ mod tests {
         assert!(load_gltf_from_slice_with_budget(&mat_only_glb, 1).is_err());
         let loaded_mat = load_gltf_from_slice(&mat_only_glb).unwrap();
         assert!(loaded_mat.estimated_decoded_bytes >= std::mem::size_of::<PbrMaterial>() + 9);
+    }
+
+    #[test]
+    fn rejects_unsupported_texture_coordinate_sets_for_all_material_slots() {
+        // Valid material-only GLB; selection validation happens before mesh
+        // or native image decoding, and cannot silently fall back to UV0.
+        let texture_info = r#"{"index":0,"texCoord":1}"#;
+        let overridden =
+            r#"{"index":0,"texCoord":0,"extensions":{"KHR_texture_transform":{"texCoord":1}}}"#;
+        let malformed = r#"{"index":0,"extensions":{"KHR_texture_transform":{"texCoord":0.5}}}"#;
+        for info in [texture_info, overridden, malformed] {
+            for material in [
+                format!(r#"{{"pbrMetallicRoughness":{{"baseColorTexture":{info}}}}}"#),
+                format!(r#"{{"normalTexture":{info}}}"#),
+                format!(r#"{{"pbrMetallicRoughness":{{"metallicRoughnessTexture":{info}}}}}"#),
+                format!(r#"{{"occlusionTexture":{info}}}"#),
+                format!(r#"{{"emissiveTexture":{info}}}"#),
+                format!(
+                    r#"{{"pbrMetallicRoughness":{{"metallicRoughnessTexture":{{"index":0}}}},"occlusionTexture":{info}}}"#
+                ),
+            ] {
+                let json = format!(
+                    r#"{{"asset":{{"version":"2.0"}},"extensionsUsed":["KHR_texture_transform"],"buffers":[{{"byteLength":8}}],"bufferViews":[{{"buffer":0,"byteLength":8}}],"images":[{{"bufferView":0,"mimeType":"image/png"}}],"textures":[{{"source":0}}],"materials":[{material}]}}"#
+                );
+                let glb = pack_glb(&json, &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+                let err = load_gltf_from_slice(&glb).expect_err("unsupported UV selection");
+                let message = err.to_string();
+                assert!(
+                    message.contains("only TEXCOORD_0 is supported")
+                        || message.contains("must be a nonnegative integer"),
+                    "unexpected error: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn texture_coordinate_override_to_zero_wins_over_base_set() {
+        let json = r#"{
+            "asset":{"version":"2.0"},
+            "extensionsUsed":["KHR_texture_transform"],
+            "buffers":[{"byteLength":8}],
+            "bufferViews":[{"buffer":0,"byteLength":8}],
+            "images":[{"bufferView":0,"mimeType":"image/png"}],
+            "textures":[{"source":0}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{
+                "index":0,"texCoord":1,
+                "extensions":{"KHR_texture_transform":{"texCoord":0,"offset":[0.25,0.5],"scale":[2.0,3.0]}}
+            }}}]
+        }"#;
+        let glb = pack_glb(json, &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let asset = load_gltf_from_slice(&glb).expect("override to supported UV0");
+        let transform = asset.materials[0].base_color_uv_transform;
+        assert_eq!(transform.offset, [0.25, 0.5]);
+        assert_eq!(transform.scale, [2.0, 3.0]);
     }
 
     #[test]

@@ -67,14 +67,14 @@
 3. **3D 射線拾取與解耦物理**：提供 `Camera::screen_point_to_ray` 與 AABB Slab 相交測試；`PhysicsWorld` Trait 允許外部替換任意物理引擎並透過 `sync_to_scene` 寫回節點轉換。
 
 ### 2. `ogre-assets`：統一資產中立表示與 OGRE 詞法器
-1. **零軟體影像解碼器設計**：`gltf_loader.rs` 提取 `KHR_materials_clearcoat`、`KHR_materials_unlit`、四槽位 `KHR_texture_transform`、顯式頂點 `TANGENT`、Morph Targets、多骨架與內嵌影像原始位元組，將 PNG / JPEG / WebP 解碼委派至平台原生介面（Web `createImageBitmap`、iOS `UIImage`、Android `BitmapFactory`），避免 WASM 體積膨脹；可選 Feature `ktx2-transcode`（預設關閉）額外提供純 Rust `ruzstd` KTX2 串流解壓。
+1. **零軟體影像解碼器設計**：`gltf_loader.rs` 提取 `KHR_materials_clearcoat`、`KHR_materials_unlit`、四槽位 `KHR_texture_transform`（有效座標集僅限 `TEXCOORD_0`，其他 UV 座標選擇會明確拒絕）、顯式頂點 `TANGENT`、Morph Targets、多骨架與內嵌影像原始位元組，將 PNG / JPEG / WebP 解碼委派至平台原生介面（Web `createImageBitmap`、iOS `UIImage`、Android `BitmapFactory`），避免 WASM 體積膨脹；可選 Feature `ktx2-transcode`（預設關閉）額外提供純 Rust `ruzstd` KTX2 串流解壓。
 2. **統一大括號詞法器（`ogre_lexer.rs`）**：以單一串流詞法器驅動 `.material`、`.particle` 與 `.compositor` 解析器，同時支援傳統多行與單行 `{ ... }` 語法。
 
 ### 3. `ogre-render`：多通道 PBR 與後處理管線
 1. **Pass 1：4 分區 CSM + 聚光燈陰影圖集（`2048 x 512` `Depth32Float`）**：於單一 `RenderPass` 內透過動態偏移 `ShadowCascadeUniform` 與 `set_viewport` 繪製方向光 3 級聯（分區 0..2）與首盞聚光燈透視陰影（分區 3），略過 `cast_shadows == false` 批次，並於片元著色器執行 3x3 PCF 與 15% 級聯邊界平滑混合。
 2. **Pass 2：Cook-Torrance GGX PBR、HDRI Skybox、可選 MSAA 4x 與除錯疊層**：
    * `u_skin` 採動態偏移多骨架調色盤緩衝（槽位 `0` 為單位矩陣，槽位 `1..N` 為獨立角色骨架，自動倍增擴容），批次器依 `(material_id, mesh_id, skin_index, cast_shadows)` 分群減少狀態切換。
-   * 支援非均勻縮放法線矩陣（`cofactor_mat3` Inverse-Transpose）、13-bit 八面體封裝顯式頂點 `TANGENT`（於 `@location(9) color_tangent: vec4<f32>` 維持 WebGL 2 16 屬性上限）、`KHR_materials_unlit`、四槽位 `KHR_texture_transform`、PBR Clearcoat、Double-Sided 專用管線、Split-Sum HDRI IBL + HDRI Skybox 背景（`skybox.wgsl`）、執行期可選 MSAA 4x（WebGL 2 自動降級 1x），以及透明物件由遠至近排序 Pass 與世界空間 `LineList` 除錯疊層。
+   * 支援非均勻縮放法線矩陣（`cofactor_mat3` Inverse-Transpose）、13-bit 八面體封裝顯式頂點 `TANGENT`（於 `@location(9) color_tangent: vec4<f32>` 維持 WebGL 2 16 屬性上限）、`KHR_materials_unlit`、四槽位 `KHR_texture_transform`（有效座標集僅限 `TEXCOORD_0`，其他 UV 座標選擇會明確拒絕）、PBR Clearcoat、Double-Sided 專用管線、Split-Sum HDRI IBL + HDRI Skybox 背景（`skybox.wgsl`）、執行期可選 MSAA 4x（WebGL 2 自動降級 1x），以及透明物件由遠至近排序 Pass 與世界空間 `LineList` 除錯疊層。
 3. **Pass 3：Compositor 與 Dual Kawase Bloom 後處理**：將 HDR 離屏紋理（`Rgba16Float`，WebGL 2 自動降級 `Rgba8Unorm`）經由多級 Dual Kawase Bloom（`bloom.wgsl`）、FXAA 與 ACES Filmic Tone Mapping 輸出至目標 Surface，並於支援 `TIMESTAMP_QUERY` 之後端（WebGPU / Metal / Vulkan）經由 `GpuTimer` 回報各通道毫秒耗時。
 4. **顯存生命週期管理**：提供 `unload_mesh`、`unload_texture` 與 `gc_unused_resources` 主動回收未引用 VRAM。
 
