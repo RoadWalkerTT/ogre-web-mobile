@@ -1,5 +1,7 @@
 # 從經典 OGRE 1.x / Ogre-Next 遷移至 OgreWM 指南
 
+[English](MIGRATION_FROM_OGRE.en.md) · **繁體中文** · [简体中文](MIGRATION_FROM_OGRE.zh-Hans.md)　|　[文件目錄](README.md)
+
 本指南為既有 OGRE（C++ `OGRECave/ogre` 或 `Ogre-Next`）開發者提供對照映射、資產相容範圍與跨平台生命週期注意事項，協助快速將既有場景與工作流遷移至 OgreWM（Rust `wgpu` 核心 + TypeScript / Swift / Kotlin 介面）。
 
 ---

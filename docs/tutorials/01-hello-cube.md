@@ -1,5 +1,7 @@
 # 教學 01：建立第一個 OgreWM 3D 場景（Hello Cube）
 
+[English](01-hello-cube.en.md) · **繁體中文** · [简体中文](01-hello-cube.zh-Hans.md)　|　[文件目錄](../README.md)
+
 ## 1. 建立 Canvas 與初始化引擎
 
 ```ts
@@ -32,3 +34,7 @@ root.startRenderingLoop((_stats, dt) => {
   cubeNode.setRotationEuler(0.2, t * 0.8, 0);
 });
 ```
+
+---
+
+[教學 02 →](02-gltf-pbr-textures.md)

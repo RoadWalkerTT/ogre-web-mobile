@@ -1,5 +1,7 @@
 # Security Policy
 
+**English** · [繁體中文](SECURITY.zh-Hant.md) · [简体中文](SECURITY.zh-Hans.md)　|　[Documentation](docs/README.en.md)
+
 ## Supported Versions
 
 | Version | Supported |

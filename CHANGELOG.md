@@ -1,4 +1,6 @@
-# Changelog
+# 變更紀錄
+
+[English](CHANGELOG.en.md) · **繁體中文** · [简体中文](CHANGELOG.zh-Hans.md)　|　[文件目錄](docs/README.md)
 
 ## v1.0.6 (2026-12-24)
 
@@ -75,7 +77,7 @@
   * [ogre-sdk/build.gradle.kts](apps/mobile-shell/android/ogre-sdk/build.gradle.kts) 新增 `maven-publish` 外掛、`singleVariant("release") { withSourcesJar() }`、MIT POM 中繼資料與 GitHub Packages Maven Registry 目標（`org.ogrewm:ogre-sdk:1.0.2`），並由 [sync-version.sh](scripts/sync-version.sh) 自動同步版號。
   * [release.yml](.github/workflows/release.yml) 加入 `packages: write` 權限，於 Tag 發佈時自動將 `:ogre-sdk` 推送至 GitHub Packages、執行 `crates.io` 打包預演，並保留與 `Package.swift` SHA-256 一致之 `OgreMobile.xcframework.zip`。
 * **Web npm 封裝完善與文件升級**：
-  * 新增 [packages/sdk/README.md](packages/sdk/README.md) 並納入 `@ogre-wm/sdk` tarball；更新 [README.md](README.md) 加入 CI / Pages / Release / MIT 徽章與四端一鍵安裝指南，同步更新 [ROADMAP.md](docs/ROADMAP.md) 後 `v1.0` 演進藍圖。
+  * 新增 [packages/sdk/README.md](packages/sdk/README.zh-Hant.md) 並納入 `@ogre-wm/sdk` tarball；更新 [README.md](README.md) 加入 CI / Pages / Release / MIT 徽章與四端一鍵安裝指南，同步更新 [ROADMAP.md](docs/ROADMAP.md) 後 `v1.0` 演進藍圖。
 
 ## v1.0.1 (2026-12-23)
 
@@ -100,7 +102,7 @@
 ### SemVer 1.0.0 公開 API 凍結與開源發佈標準化
 * 凍結 Rust 核心（`ogre-core`、`ogre-assets`、`ogre-render`）、Web SDK（`@ogre-wm/sdk`）與行動端原生橋接（`OgreMobile` Swift / `:ogre-sdk` Android `.aar`）之 SemVer `1.0.0` 公開介面，全工作區同步至 `1.0.0`（Android `versionCode = 10000`）。
 * 升級 [release.yml](.github/workflows/release.yml) 新增 `create-github-release` 工作流，於 Tag 發佈時自動掛載永久可下載之 `OgreMobile.xcframework.zip`、`ogre-sdk-release.aar` 與 `ogre-wm-sdk-1.0.0.tgz`。
-* 補齊 [SECURITY.md](SECURITY.md)、Issue / PR 範本、crates.io 中繼資料（`readme`、`keywords`、`categories`），並將全專案文件連結正規化為 GitHub 相對路徑。
+* 補齊 [SECURITY.md](SECURITY.zh-Hant.md)、Issue / PR 範本、crates.io 中繼資料（`readme`、`keywords`、`categories`），並將全專案文件連結正規化為 GitHub 相對路徑。
 * 完成全平台（WebGPU / WebGL 2 / iOS Metal / Android Vulkan）最終實機稽核與首次 GitHub 公開推送。
 
 ## v0.9.0 (2026-12-23)

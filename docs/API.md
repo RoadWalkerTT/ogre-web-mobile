@@ -1,4 +1,6 @@
-# OgreWM API 參考手冊（v1.0.0）
+# OgreWM API 參考手冊
+
+[English](API.en.md) · **繁體中文** · [简体中文](API.zh-Hans.md)　|　[文件目錄](README.md)
 
 本文件彙整 Web TypeScript SDK（`@ogre-wm/sdk`）、框架封裝 / Web Worker / WebXR 模組，以及行動端原生 FFI（iOS Swift / Android Kotlin）的公開介面。
 
@@ -55,6 +57,12 @@
 ### 2. Android（Kotlin / JNI `:ogre-sdk` 多 ABI `.aar`）
 透過 `org.ogrewm.mobile.OgreSurfaceView`（[OgreSurfaceView.kt](../apps/mobile-shell/android/ogre-sdk/src/main/java/org/ogrewm/mobile/OgreSurfaceView.kt)）經由 [android_jni.rs](../crates/ogre-mobile/src/android_jni.rs) 綁定 `ANativeWindow*` 與單一後端順序探測（Vulkan 優先、OpenGL ES 3.0 降級）：
 * 完整對齊上述生命週期（`onActivityPause` / `onActivityResume` / `releaseEngine`）、觸控與拾取（`onEntityPicked` / `pickScreenPoint`）、環境與動畫（`setEnvironmentPreset` / `playAnimation` / `playSkeletonAnimation`）、glTF 與貼圖替換（`loadGltf` / `loadGltfWithTextures` / `pendingImageCount` / `replaceTextureRgba` / `loadHdrEnvironment` / `loadKtx2Texture`）、OGRE 腳本（`loadOgreMaterial` / `loadOgreCompositor` / `loadOgreParticle`），以及 `setDebugDraw` 與 `gcGpuResources`。
+
+---
+
+## 三、 `main` 分支的程序化渲染
+
+請參閱 [TypeScript SDK 指南](../packages/sdk/README.zh-Hant.md)中的 `MeshRenderer`、`FramePacer`、`CharacterAppearance`、`EquipmentSlots` 和 `ParadeRing`。這些新功能需要從原始碼建置。
 
 ---
 

@@ -1,5 +1,7 @@
 # OgreWM 專案 Roadmap 與執行計畫
 
+[English](ROADMAP.en.md) · **繁體中文** · [简体中文](ROADMAP.zh-Hans.md)　|　[文件目錄](README.md)
+
 本文件記錄 OgreWM（Rust `wgpu` 核心 + TypeScript SDK）從架構骨架至 v1.0 完整交付的里程碑狀態、交付項目與驗證紀錄。
 
 ---
@@ -117,7 +119,7 @@
 
 ### v1.0.2：階段 A 生態分發閉環（已完成）
 1. 新增 [package-ios-xcframework.sh](../scripts/package-ios-xcframework.sh) 修正 `OgreMobile.xcframework.zip` 頂層目錄結構（使 `OgreMobile.xcframework/Info.plist` 位於壓縮檔根目錄），並將 [Package.swift](../Package.swift) 切換為遠端 `.binaryTarget(url:checksum:)` 通過真實 `swift package resolve` 驗證。
-2. 為 Android `:ogre-sdk` 補齊 `maven-publish`（含 `sourcesJar`、MIT POM 與 GitHub Packages Maven Registry 自動發佈），並為 `@ogre-wm/sdk` 新增專用 [packages/sdk/README.md](../packages/sdk/README.md)。
+2. 為 Android `:ogre-sdk` 補齊 `maven-publish`（含 `sourcesJar`、MIT POM 與 GitHub Packages Maven Registry 自動發佈），並為 `@ogre-wm/sdk` 新增專用 [packages/sdk/README.md](../packages/sdk/README.zh-Hant.md)。
 3. 驗證 `ogre-core`、`ogre-assets` 與 `ogre-render` crates.io 封裝預演，並於 `README.md` 補齊 CI / Pages / Release 狀態徽章與四端標準安裝指南。
 
 ### v1.0.3：安全硬化、glTF / Worker 正確性與可重現發佈（已完成）

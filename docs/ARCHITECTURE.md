@@ -1,5 +1,7 @@
 # OgreWM 系統架構設計書（v1.0.0）
 
+[English](ARCHITECTURE.en.md) · **繁體中文** · [简体中文](ARCHITECTURE.zh-Hans.md)　|　[文件目錄](README.md)
+
 ## 一、 設計目標與邊界
 
 ### 1. 核心目標

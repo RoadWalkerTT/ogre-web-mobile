@@ -1,5 +1,7 @@
 # OgreWM（OGRE for Web & Mobile）
 
+[English](README.en.md) · **繁體中文** · [简体中文](README.zh-Hans.md)　|　[文件目錄](docs/README.md)
+
 [![CI](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/ci.yml/badge.svg)](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/ci.yml)
 [![Deploy Playground](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/pages.yml/badge.svg)](https://roadwalkertt.github.io/ogre-web-mobile/)
 [![Release](https://img.shields.io/github/v/release/RoadWalkerTT/ogre-web-mobile)](https://github.com/RoadWalkerTT/ogre-web-mobile/releases)
@@ -7,10 +9,13 @@
 
 OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotlin 高階封裝的開源跨平台 3D 渲染引擎（目前正式版本：`v1.0.6`）。
 
+[第一個 3D 場景](docs/tutorials/01-hello-cube.md) · [TypeScript SDK](packages/sdk/README.zh-Hant.md) · [iOS 與 Android](apps/mobile-shell/README.md) · [API 參考](docs/API.md)
+
 * **線上互動 WebGPU / WebGL 2 Playground**：https://roadwalkertt.github.io/ogre-web-mobile/
 * **跨平台正式發行版資產**：https://github.com/RoadWalkerTT/ogre-web-mobile/releases
 
-專案採取混合架構定位：
+## 運作方式
+
 1. **對外開發介面**：沿用經典 OGRE 場景圖概念（`OgreRoot`、`SceneManager`、`SceneNode`、`Entity`、`Camera`、`Light`），面向 Web 開發者提供型別安全的 TypeScript SDK（`@ogre-wm/sdk`，內含 React / Vue 元件封裝、`OffscreenCanvas` Web Worker 與 WebXR 控制器），並向行動端提供原生 Swift（SPM `XCFramework`）與 Kotlin（多 ABI Android `.aar`）。
 2. **內部現代渲染管線**：借鏡 Ogre-Next 的資料導向設計（DOD，SoA 連續記憶體排版、64-bit 世代 Handle、視錐裁剪、距離 LOD 與 GPU Instancing）與 Cook-Torrance GGX PBR 管線，支援 3 級聯 CSM 陰影（含 15% 級聯邊界平滑混合）、動態偏移多骨架 GPU 蒙皮、Split-Sum HDRI IBL + GGX BRDF LUT、Clearcoat / Double-Sided / Morph Targets、GPU 除錯線框疊層與 Compositor 後處理（ACES / Bloom / FXAA）。
 3. **資產相容策略**：以 glTF 2.0（含 `KHR_materials_clearcoat`、多骨架動畫與零 WASM 解碼膨脹之平台原生貼圖橋接）與 KTX2 硬體壓縮紋理為一等公民，並透過統一大括號詞法器深度相容經典 OGRE `.material`、`.mesh.xml`、二進位 `.mesh`、`.scene`、`.skeleton.xml` / `.skeleton`、`.particle` 與 `.compositor`。
@@ -141,13 +146,15 @@ npm run dev:web
 
 ## 架構文件索引
 
+* [TypeScript SDK 與 3D 沙圈](packages/sdk/README.zh-Hant.md)
+* [行動端原生範例](apps/mobile-shell/README.md)
 * [系統架構設計書](docs/ARCHITECTURE.md)
 * [API 參考手冊](docs/API.md)
 * [從 OGRE 1.x / Ogre-Next 遷移指南](docs/MIGRATION_FROM_OGRE.md)
 * [效能與產物體積基準報告](docs/BENCHMARKS.md)
 * [專案 Roadmap 與執行計畫](docs/ROADMAP.md)
 * 教學文件：[01 Hello Cube](docs/tutorials/01-hello-cube.md) / [02 glTF PBR 貼圖](docs/tutorials/02-gltf-pbr-textures.md) / [03 遷移 OGRE 資產](docs/tutorials/03-migrating-ogre-assets.md) / [04 React / Vue 與行動端 HUD](docs/tutorials/04-react-vue-mobile-hud.md)
-* [安全性政策（SECURITY）](SECURITY.md)
+* [安全性政策（SECURITY）](SECURITY.zh-Hant.md)
 * [變更紀錄（CHANGELOG）](CHANGELOG.md)
 * [ADR-0001：採用 Rust 與 wgpu 作為單一跨平台渲染核心](docs/adr/0001-rust-wgpu-core.md)
 * [ADR-0002：對外經典 OGRE 場景圖 API 與內部 DOD PBR 管線分離](docs/adr/0002-hybrid-ogre-api.md)

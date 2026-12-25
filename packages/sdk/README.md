@@ -1,11 +1,15 @@
 # @ogre-wm/sdk
 
+**English** · [繁體中文](https://github.com/RoadWalkerTT/ogre-web-mobile/blob/main/packages/sdk/README.zh-Hant.md) · [简体中文](https://github.com/RoadWalkerTT/ogre-web-mobile/blob/main/packages/sdk/README.zh-Hans.md)　|　[Documentation](https://github.com/RoadWalkerTT/ogre-web-mobile/blob/main/docs/README.en.md)
+
 Cross-platform OGRE-style 3D rendering SDK powered by a single Rust `wgpu` WebAssembly core (WebGPU with a 400 KiB gzip budget and automatic WebGL 2 fallback).
 
 - **Live WebGPU Playground**: https://roadwalkertt.github.io/ogre-web-mobile/
 - **Repository & Full Documentation**: https://github.com/RoadWalkerTT/ogre-web-mobile
 
 ## Installation
+
+> This guide tracks `main`. For the procedural API and parade ring, [build the SDK from source](https://github.com/RoadWalkerTT/ogre-web-mobile/blob/main/README.en.md). The v1.0.6 archive predates those features.
 
 ```bash
 npm install @ogre-wm/sdk
