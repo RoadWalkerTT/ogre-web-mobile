@@ -339,6 +339,8 @@ pub fn load_gltf_from_slice_with_budget(
             metallic_roughness_texture,
             occlusion_texture,
             emissive_texture,
+            regions: None,
+            layers: None,
             source_texture_uri: None,
         });
     }

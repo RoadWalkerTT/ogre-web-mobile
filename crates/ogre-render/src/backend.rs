@@ -64,7 +64,12 @@ impl BackendPreference {
 
     pub fn required_limits(self, adapter_backend: BackendKind) -> Limits {
         match adapter_backend {
-            BackendKind::WebGl2 => Limits::downlevel_webgl2_defaults(),
+            // Each pass targets at most one color buffer. Some GLES adapters expose
+            // fewer attachments than wgpu's default WebGL 2 limit of eight.
+            BackendKind::WebGl2 => Limits {
+                max_color_attachments: 1,
+                ..Limits::downlevel_webgl2_defaults()
+            },
             _ => Limits::downlevel_defaults(),
         }
     }
@@ -85,6 +90,23 @@ impl Default for RenderConfig {
             height: 720,
             clear_color: [0.012, 0.02, 0.042, 1.0],
             preference: BackendPreference::Auto,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn webgl_passes_fit_a_six_attachment_adapter() {
+        let available = Limits {
+            max_color_attachments: 6,
+            ..Limits::downlevel_webgl2_defaults()
+        };
+        for preference in [BackendPreference::Auto, BackendPreference::WebGl2Fallback] {
+            let required = preference.required_limits(BackendKind::WebGl2);
+            assert!(required.check_limits(&available));
+            assert_eq!(required.max_color_attachments, 1);
         }
     }
 }

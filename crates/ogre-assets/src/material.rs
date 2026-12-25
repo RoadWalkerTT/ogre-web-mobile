@@ -25,6 +25,11 @@ pub struct PbrMaterial {
     pub metallic_roughness_texture: Option<u32>,
     pub occlusion_texture: Option<u32>,
     pub emissive_texture: Option<u32>,
+    /// Optional linear RGB tints and cutoffs. With these enabled, vertex RGB
+    /// encodes neutral shade, region (0 = none, 1..=4) and gradient coordinate.
+    pub regions: Option<[[f32; 4]; 4]>,
+    /// Optional masks 5..8 followed by their four independent opacities.
+    pub layers: Option<[[f32; 4]; 5]>,
     /// Optional source texture filename extracted from OGRE `.material` scripts.
     pub source_texture_uri: Option<String>,
 }
@@ -49,6 +54,8 @@ impl Default for PbrMaterial {
             metallic_roughness_texture: None,
             occlusion_texture: None,
             emissive_texture: None,
+            regions: None,
+            layers: None,
             source_texture_uri: None,
         }
     }

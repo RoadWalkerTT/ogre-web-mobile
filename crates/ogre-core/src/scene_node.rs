@@ -8,6 +8,17 @@ pub struct SceneNodeTag;
 /// Opaque generational handle referencing a node in [`TransformStorage`].
 pub type NodeHandle = Handle<SceneNodeTag>;
 
+/// Validation failures for an atomic transform batch.
+#[derive(Debug, thiserror::Error)]
+pub enum TransformBatchError {
+    #[error("expected ten TRS floats per node handle")]
+    InvalidLength,
+    #[error("invalid transform in row {0}: expected finite values and a normalizable quaternion")]
+    InvalidTransform(usize),
+    #[error(transparent)]
+    InvalidHandle(#[from] CoreError),
+}
+
 /// Structure-of-Arrays (SoA) transform storage inspired by Ogre-Next DOD architecture.
 ///
 /// Index `0` is permanently reserved as the root scene node.
@@ -17,11 +28,16 @@ pub struct TransformStorage {
     generations: Vec<u32>,
     alive: Vec<bool>,
     parents: Vec<Option<u32>>,
+    children: Vec<Vec<u32>>,
+    // Each non-root slot knows its offset in the parent's child list for O(1) unlink.
+    sibling_offsets: Vec<usize>,
     local_positions: Vec<Vec3>,
     local_rotations: Vec<Quat>,
     local_scales: Vec<Vec3>,
     world_matrices: Vec<Mat4>,
     dirty: Vec<bool>,
+    dirty_queue: Vec<u32>,
+    ancestor_chain: Vec<usize>,
     free_list: Vec<u32>,
 }
 
@@ -38,11 +54,15 @@ impl TransformStorage {
             generations: Vec::with_capacity(64),
             alive: Vec::with_capacity(64),
             parents: Vec::with_capacity(64),
+            children: Vec::with_capacity(64),
+            sibling_offsets: Vec::with_capacity(64),
             local_positions: Vec::with_capacity(64),
             local_rotations: Vec::with_capacity(64),
             local_scales: Vec::with_capacity(64),
             world_matrices: Vec::with_capacity(64),
             dirty: Vec::with_capacity(64),
+            dirty_queue: Vec::with_capacity(64),
+            ancestor_chain: Vec::new(),
             free_list: Vec::new(),
         };
         storage.push_slot("RootSceneNode".to_string(), None);
@@ -74,13 +94,45 @@ impl TransformStorage {
         self.names.push(name);
         self.generations.push(0);
         self.alive.push(true);
-        self.parents.push(parent);
+        self.parents.push(None);
+        self.children.push(Vec::new());
+        self.sibling_offsets.push(0);
+        if let Some(parent) = parent {
+            self.link(index, parent);
+        }
         self.local_positions.push(Vec3::ZERO);
         self.local_rotations.push(Quat::IDENTITY);
         self.local_scales.push(Vec3::ONE);
         self.world_matrices.push(Mat4::IDENTITY);
         self.dirty.push(true);
+        self.dirty_queue.push(index);
         NodeHandle::new(index, 0)
+    }
+
+    fn link(&mut self, child: u32, parent: u32) {
+        self.parents[child as usize] = Some(parent);
+        let siblings = &mut self.children[parent as usize];
+        self.sibling_offsets[child as usize] = siblings.len();
+        siblings.push(child);
+    }
+
+    fn unlink(&mut self, child: usize) {
+        let parent = self.parents[child].take().expect("non-root node");
+        let siblings = &mut self.children[parent as usize];
+        let offset = self.sibling_offsets[child];
+        siblings.swap_remove(offset);
+        if let Some(&moved) = siblings.get(offset) {
+            self.sibling_offsets[moved as usize] = offset;
+        }
+    }
+
+    fn retire(&mut self, idx: usize) {
+        self.alive[idx] = false;
+        self.parents[idx] = None;
+        self.generations[idx] = self.generations[idx].wrapping_add(1);
+        self.free_list.push(idx as u32);
+        // Keep a queued slot's dirty bit until the next flush. Reusing a slot
+        // before then reuses its existing entry, even across many generations.
     }
 
     pub fn create_child(
@@ -96,12 +148,12 @@ impl TransformStorage {
             let gen = self.generations[idx];
             self.names[idx] = name;
             self.alive[idx] = true;
-            self.parents[idx] = Some(parent_idx);
+            self.link(reused_idx, parent_idx);
             self.local_positions[idx] = Vec3::ZERO;
             self.local_rotations[idx] = Quat::IDENTITY;
             self.local_scales[idx] = Vec3::ONE;
             self.world_matrices[idx] = Mat4::IDENTITY;
-            self.dirty[idx] = true;
+            self.mark_subtree_dirty(reused_idx);
             Ok(NodeHandle::new(reused_idx, gen))
         } else {
             Ok(self.push_slot(name, Some(parent_idx)))
@@ -114,23 +166,12 @@ impl TransformStorage {
             return Err(CoreError::RootNodeImmutable);
         }
 
-        // Re-parent direct children to root and mark their entire subtrees dirty.
-        let target = idx as u32;
-        let mut reparented = Vec::new();
-        for (child_idx, parent) in self.parents.iter_mut().enumerate() {
-            if self.alive[child_idx] && *parent == Some(target) {
-                *parent = Some(0);
-                reparented.push(child_idx as u32);
-            }
+        self.unlink(idx);
+        while let Some(child) = self.children[idx].pop() {
+            self.link(child, 0);
+            self.mark_subtree_dirty(child);
         }
-        for child_idx in reparented {
-            self.mark_subtree_dirty(child_idx);
-        }
-
-        self.alive[idx] = false;
-        self.parents[idx] = None;
-        self.generations[idx] = self.generations[idx].wrapping_add(1);
-        self.free_list.push(target);
+        self.retire(idx);
         Ok(())
     }
 
@@ -142,33 +183,14 @@ impl TransformStorage {
             return Err(CoreError::RootNodeImmutable);
         }
 
-        let mut children: Vec<Vec<usize>> = vec![Vec::new(); self.alive.len()];
-        for (idx, parent) in self.parents.iter().enumerate() {
-            if self.alive[idx] {
-                if let Some(p) = *parent {
-                    let p_usize = p as usize;
-                    if p_usize < children.len() {
-                        children[p_usize].push(idx);
-                    }
-                }
-            }
-        }
-
-        let mut stack = vec![root_idx];
+        self.unlink(root_idx);
+        let mut stack = vec![root_idx as u32];
         let mut destroyed = Vec::new();
         while let Some(curr) = stack.pop() {
-            if !self.alive[curr] {
-                continue;
-            }
-            let h = NodeHandle::new(curr as u32, self.generations[curr]);
-            destroyed.push(h);
-            for &child in &children[curr] {
-                stack.push(child);
-            }
-            self.alive[curr] = false;
-            self.parents[curr] = None;
-            self.generations[curr] = self.generations[curr].wrapping_add(1);
-            self.free_list.push(curr as u32);
+            let idx = curr as usize;
+            destroyed.push(NodeHandle::new(curr, self.generations[idx]));
+            stack.append(&mut self.children[idx]);
+            self.retire(idx);
         }
         Ok(destroyed)
     }
@@ -184,6 +206,10 @@ impl TransformStorage {
             return Err(CoreError::RootNodeImmutable);
         }
 
+        if self.parents[child_idx] == Some(parent_idx as u32) {
+            return Ok(());
+        }
+
         // Cycle check by walking ancestor chain of new_parent.
         let mut cursor = Some(parent_idx as u32);
         while let Some(curr) = cursor {
@@ -196,8 +222,38 @@ impl TransformStorage {
             cursor = self.parents[curr as usize];
         }
 
-        self.parents[child_idx] = Some(parent_idx as u32);
+        self.unlink(child_idx);
+        self.link(child_idx as u32, parent_idx as u32);
         self.mark_subtree_dirty(child_idx as u32);
+        Ok(())
+    }
+
+    /// Set packed local positions, XYZW quaternions and scales in one batch.
+    /// Handles include the generation in their high 32 bits. All rows are
+    /// validated before any write. The last row wins for duplicate handles.
+    pub fn set_transforms(
+        &mut self,
+        handles: &[u64],
+        transforms: &[f32],
+    ) -> Result<(), TransformBatchError> {
+        if handles.len().checked_mul(10) != Some(transforms.len()) {
+            return Err(TransformBatchError::InvalidLength);
+        }
+        let rows = handles.iter().zip(transforms.chunks_exact(10));
+        for (i, (&raw, row)) in rows.clone().enumerate() {
+            self.validate(NodeHandle::from_u64(raw))?;
+            let norm2 = Quat::from_slice(&row[3..7]).length_squared();
+            if !row.iter().all(|v| v.is_finite()) || !norm2.is_normal() {
+                return Err(TransformBatchError::InvalidTransform(i));
+            }
+        }
+        for (&raw, row) in rows {
+            let idx = NodeHandle::from_u64(raw).index() as usize;
+            self.local_positions[idx] = Vec3::from_slice(row);
+            self.local_rotations[idx] = Quat::from_slice(&row[3..7]).normalize();
+            self.local_scales[idx] = Vec3::from_slice(&row[7..]);
+            self.mark_subtree_dirty(idx as u32);
+        }
         Ok(())
     }
 
@@ -252,7 +308,7 @@ impl TransformStorage {
     }
 
     pub fn active_node_count(&self) -> usize {
-        self.alive.iter().filter(|&&is_alive| is_alive).count()
+        self.alive.len() - self.free_list.len()
     }
 
     /// Formats a compact human-readable tree summary of active nodes for Scene Inspectors.
@@ -271,20 +327,6 @@ impl TransformStorage {
         if self.alive.is_empty() || !self.alive[0] {
             return;
         }
-        // Build O(N) children adjacency list so formatting deep/large hierarchies never overflows
-        // the call stack and runs in linear time.
-        let mut children: Vec<Vec<usize>> = vec![Vec::new(); self.alive.len()];
-        for (idx, parent) in self.parents.iter().enumerate() {
-            if self.alive[idx] {
-                if let Some(p) = *parent {
-                    let p_usize = p as usize;
-                    if p_usize < children.len() {
-                        children[p_usize].push(idx);
-                    }
-                }
-            }
-        }
-
         let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
         while let Some((idx, depth)) = stack.pop() {
             if out.len() >= limit {
@@ -296,61 +338,62 @@ impl TransformStorage {
                 format!("{}|- ", "  ".repeat(depth - 1))
             };
             out.push(format!("{}{} (#{})", prefix, self.names[idx], idx));
-            for &child_idx in children[idx].iter().rev() {
-                stack.push((child_idx, depth + 1));
+            for &child_idx in self.children[idx].iter().rev() {
+                stack.push((child_idx as usize, depth + 1));
             }
         }
     }
 
     fn mark_subtree_dirty(&mut self, root_idx: u32) {
-        let mut stack = vec![root_idx];
-        while let Some(curr) = stack.pop() {
-            let curr_usize = curr as usize;
-            if self.dirty[curr_usize] {
-                continue;
-            }
-            self.dirty[curr_usize] = true;
-            for (idx, parent) in self.parents.iter().enumerate() {
-                if self.alive[idx] && *parent == Some(curr) {
-                    stack.push(idx as u32);
+        if self.dirty[root_idx as usize] {
+            return;
+        }
+        // The newly queued suffix doubles as a breadth-first traversal.
+        // Every dirty slot already has all its descendants queued.
+        let mut cursor = self.dirty_queue.len();
+        self.dirty[root_idx as usize] = true;
+        self.dirty_queue.push(root_idx);
+        while cursor < self.dirty_queue.len() {
+            let parent = self.dirty_queue[cursor] as usize;
+            cursor += 1;
+            for &child in &self.children[parent] {
+                if !self.dirty[child as usize] {
+                    self.dirty[child as usize] = true;
+                    self.dirty_queue.push(child);
                 }
             }
         }
     }
 
-    /// Batch updates all dirty nodes in SoA memory and returns the number of updated nodes.
+    /// Resolve only queued nodes. Each live dirty node is evaluated once,
+    /// including when a child was edited before its parent.
     pub fn update_world_transforms(&mut self) -> usize {
-        let len = self.alive.len();
-        let mut updated = 0usize;
-
-        for idx in 0..len {
-            if self.alive[idx] && self.dirty[idx] {
+        let mut updated = 0;
+        for i in 0..self.dirty_queue.len() {
+            let idx = self.dirty_queue[i] as usize;
+            if !self.alive[idx] {
+                self.dirty[idx] = false;
+            } else if self.dirty[idx] {
                 updated += self.resolve_node_world(idx);
             }
         }
-
+        self.dirty_queue.clear();
         updated
     }
 
     fn resolve_node_world(&mut self, idx: usize) -> usize {
-        if !self.dirty[idx] {
-            return 0;
-        }
-
-        // Collect dirty ancestor chain iteratively and evaluate top-down so arbitrarily deep
-        // hierarchies (e.g. 8,192+ chained nodes in WASM) never overflow the call stack.
-        let mut chain = Vec::new();
+        // Reuse the iterative ancestor stack even for a reverse-ordered deep chain.
         let mut cursor = Some(idx);
         while let Some(c) = cursor {
             if !self.dirty[c] {
                 break;
             }
-            chain.push(c);
+            self.ancestor_chain.push(c);
             cursor = self.parents[c].map(|p| p as usize);
         }
 
-        let updated = chain.len();
-        for node_idx in chain.into_iter().rev() {
+        let updated = self.ancestor_chain.len();
+        while let Some(node_idx) = self.ancestor_chain.pop() {
             let parent_world = self.parents[node_idx]
                 .map(|p| self.world_matrices[p as usize])
                 .unwrap_or(Mat4::IDENTITY);
@@ -393,6 +436,95 @@ mod tests {
 
         // Subsequent update with no dirty nodes does zero work.
         assert_eq!(storage.update_world_transforms(), 0);
+    }
+
+    #[test]
+    fn reparents_before_flush_and_coalesces_dirty_descendants() {
+        let mut nodes = TransformStorage::new();
+        let root = nodes.root_handle();
+        let a = nodes.create_child(root, "A").unwrap();
+        let b = nodes.create_child(root, "B").unwrap();
+        let c = nodes.create_child(a, "C").unwrap();
+        let d = nodes.create_child(c, "D").unwrap();
+        nodes.update_world_transforms();
+
+        nodes.set_position(d, Vec3::Z).unwrap();
+        nodes.set_parent(c, b).unwrap();
+        nodes.set_position(b, Vec3::X).unwrap();
+        nodes.set_position(b, Vec3::Y).unwrap();
+        assert_eq!(nodes.dirty_queue.len(), 3);
+        assert_eq!(nodes.update_world_transforms(), 3);
+        assert_eq!(
+            nodes.world_matrix(d).unwrap().transform_point3(Vec3::ZERO),
+            Vec3::Y + Vec3::Z
+        );
+
+        nodes.translate(a, Vec3::ONE).unwrap();
+        assert_eq!(nodes.update_world_transforms(), 1);
+        assert_eq!(nodes.destroy_subtree(a).unwrap(), vec![a]);
+        assert_eq!(nodes.destroy_subtree(b).unwrap(), vec![b, c, d]);
+        assert_eq!(nodes.active_node_count(), 1);
+    }
+
+    #[test]
+    fn reused_queued_slots_do_not_leak_links_or_grow_the_worklist() {
+        let mut nodes = TransformStorage::new();
+        let root = nodes.root_handle();
+        let p = nodes.create_child(root, "Parent").unwrap();
+        nodes.update_world_transforms();
+        for _ in 0..100 {
+            let a = nodes.create_child(root, "A").unwrap();
+            let b = nodes.create_child(a, "B").unwrap();
+            nodes.destroy_subtree(a).unwrap();
+            assert!(!nodes.is_valid(b));
+        }
+        let replacement = nodes.create_child(p, "New").unwrap();
+        assert_eq!(nodes.dirty_queue.len(), 2);
+        assert_eq!(nodes.update_world_transforms(), 1);
+        nodes.set_position(p, Vec3::X).unwrap();
+        assert_eq!(nodes.update_world_transforms(), 2);
+        assert_eq!(nodes.destroy_subtree(p).unwrap(), vec![p, replacement]);
+        assert!(nodes.children[0].is_empty());
+    }
+
+    #[test]
+    fn transform_batch_validates_every_row_before_writing() {
+        let mut nodes = TransformStorage::new();
+        let root = nodes.root_handle();
+        let a = nodes.create_child(root, "A").unwrap();
+        let stale = nodes.create_child(a, "B").unwrap();
+        nodes.destroy_node(stale).unwrap();
+        let b = nodes.create_child(a, "B").unwrap();
+        nodes.update_world_transforms();
+        let mut rows = [
+            1., 2., 3., 0., 0., 2., 0., 2., 1., 1., 1., 0., 0., 0., 0., 0., 1., 1., 1., 1.,
+        ];
+        let handles = [a.to_u64(), b.to_u64()];
+        assert!(nodes
+            .set_transforms(&[a.to_u64(), stale.to_u64()], &rows)
+            .is_err());
+        assert!(nodes.set_transforms(&handles, &rows[..19]).is_err());
+        for invalid in [f32::NAN, f32::INFINITY, f32::MAX, 0.] {
+            rows[16] = invalid;
+            assert!(nodes.set_transforms(&handles, &rows).is_err());
+        }
+        assert_eq!(nodes.local_position(a).unwrap(), Vec3::ZERO);
+        assert_eq!(nodes.update_world_transforms(), 0);
+
+        rows[16] = 1.;
+        nodes.set_transforms(&handles, &rows).unwrap();
+        assert_eq!(nodes.update_world_transforms(), 2);
+        assert_eq!(
+            nodes.world_matrix(b).unwrap().transform_point3(Vec3::ZERO),
+            Vec3::new(-1., 2., 3.)
+        );
+        nodes
+            .set_transforms(&[a.to_u64(), a.to_u64()], &rows)
+            .unwrap();
+        assert_eq!(nodes.local_position(a).unwrap(), Vec3::X);
+        assert_eq!(nodes.update_world_transforms(), 2);
+        nodes.set_transforms(&[], &[]).unwrap();
+        assert_eq!(nodes.update_world_transforms(), 0);
     }
 
     #[test]
@@ -474,6 +606,16 @@ mod tests {
             .unwrap()
             .transform_point3(Vec3::ZERO);
         assert!((tip.x - 8_192.0).abs() < 1e-2);
+        // Queue the deepest child first so the next flush must walk and
+        // resolve a full chain of dirty ancestors in reverse.
+        storage.translate(parent, Vec3::X).unwrap();
+        storage.translate(storage.root_handle(), Vec3::Y).unwrap();
+        assert_eq!(storage.update_world_transforms(), 8_193);
+        let tip = storage
+            .world_matrix(parent)
+            .unwrap()
+            .transform_point3(Vec3::ZERO);
+        assert_eq!(tip, Vec3::new(8_193.0, 1.0, 0.0));
         let summary = storage.format_tree_summary(16);
         assert!(summary.contains("RootSceneNode"));
         assert!(summary.contains("more nodes"));

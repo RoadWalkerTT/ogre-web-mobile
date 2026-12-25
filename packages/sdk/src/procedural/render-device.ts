@@ -1,0 +1,250 @@
+import {
+  Color,
+  Material,
+  Texture,
+  SRGBColorSpace,
+  MirroredRepeatWrapping,
+  packPbrMaterial,
+  preparePbrPixels,
+  type PbrTextureUsage,
+} from "./surface.js";
+
+/** Structural subset shared by both WASM entry points. No WASM or DOM is loaded at import. */
+export interface RenderDevice {
+  mesh(
+    vertices: Float32Array,
+    indices: Uint32Array,
+    skinned: boolean,
+    dynamic: boolean,
+    colored: boolean,
+  ): number;
+  instance(source: number): number;
+  shape(id: number, position: Float32Array, normal: Float32Array): void;
+  update(id: number, first: number, position: Float32Array, normal: Float32Array): void;
+  skin(slot: number, palette: Float32Array): void;
+  morph(id: number, weights: number[]): void;
+  material(params: Float32Array): number;
+  update_material?(id: number, params: Float32Array): void;
+  animated_stats?(): Uint32Array;
+  texture(width: number, height: number, rgba: Uint8Array, srgb: boolean): number;
+  draw(camera: Float32Array, lights: Float32Array, draws: Float32Array): number;
+  last_upload_bytes(): number;
+  last_vertex_allocations(): number;
+  last_index_allocations(): number;
+  resource_stats(): Uint32Array;
+  reset_resources(): void;
+  profile(enabled: boolean): boolean;
+  gpu_times(): Float64Array;
+  free(): void;
+}
+
+export interface MaterialResolver {
+  id(material: Material, tint?: Color): number;
+}
+
+/** @internal Capture the dependencies shared by cached surfaces and instance rows. */
+export function watchSurface(m: Material) {
+  const slots = ["map", "normalMap", "ormMap", "roughnessMap", "emissiveMap"] as const;
+  const maps = slots.map((k) => m[k]);
+  const versions = maps.map((t) => t?.version);
+  const images = maps.map((t) => t?.image);
+  const { r, g, b } = m.color;
+  return () => {
+    if (m.color.r !== r || m.color.g !== g || m.color.b !== b) return false;
+    for (let i = 0; i < slots.length; i++) {
+      const t = m[slots[i]!];
+      if (t !== maps[i] || t?.version !== versions[i] || t?.image !== images[i]) return false;
+    }
+    return true;
+  };
+}
+
+/** Device-scoped mutable slots for independently dressed characters. A reset
+ * creates a fresh resolver, so handles never survive the device they belong to. */
+export class MaterialSlots {
+  private rows = new WeakMap<Material, { version: number; id: number; current: () => boolean }>();
+  resolve(api: Pick<RenderDevice, "material" | "update_material">, m: Material, pack: () => Float32Array) {
+    const row = this.rows.get(m);
+    if (row && row.version === m.version && row.current()) return row.id;
+    const record = pack();
+    let id: number;
+    if (row && api.update_material) {
+      api.update_material(row.id, record);
+      id = row.id;
+    } else {
+      id = api.material(record);
+    }
+    this.rows.set(m, { version: m.version, id, current: watchSurface(m) });
+    return id;
+  }
+}
+
+/** Cache the default PBR stream by material revision, per-instance tint and image usage. */
+export class SurfaceCache implements MaterialResolver {
+  private readonly slots = new MaterialSlots();
+  private readonly surfaces = new WeakMap<
+    Material,
+    { version: number; variants: Map<number, number>; current: () => boolean }
+  >();
+  private readonly textures = new WeakMap<Texture, Map<PbrTextureUsage, { version: number; id: number }>>();
+  private paint?: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+  constructor(private readonly api: RenderDevice) {}
+
+  private readonly upload = (texture: Texture, usage: PbrTextureUsage): number => {
+    const image = texture.image;
+    if (!image) return -1;
+    let group = this.textures.get(texture);
+    if (!group) this.textures.set(texture, (group = new Map()));
+    const entry = group.get(usage);
+    if (entry && entry.version === texture.version) return entry.id;
+    const cols = texture.wrapS === MirroredRepeatWrapping ? 2 : 1,
+      rows = texture.wrapT === MirroredRepeatWrapping ? 2 : 1;
+    const w = image.width,
+      h = image.height;
+    let bytes: Uint8Array;
+    if ("data" in image) {
+      bytes = image.data;
+      if (cols * rows !== 1) {
+        bytes = new Uint8Array(w * cols * h * rows * 4);
+        for (let y = 0; y < h * rows; y++) {
+          const row = (y < h ? y : 2 * h - y - 1) * w;
+          for (let x = 0; x < w * cols; x++) {
+            const src = (row + (x < w ? x : 2 * w - x - 1)) * 4;
+            const dst = (y * w * cols + x) * 4;
+            for (let c = 0; c < 4; c++) bytes[dst + c] = image.data[src + c]!;
+          }
+        }
+      }
+    } else {
+      const c = (this.paint ??= (
+        typeof OffscreenCanvas !== "undefined"
+          ? new OffscreenCanvas(w, h).getContext("2d", { willReadFrequently: true })
+          : document.createElement("canvas").getContext("2d", { willReadFrequently: true })
+      )!);
+      c.canvas.width = w * cols;
+      c.canvas.height = h * rows;
+      for (let y = 0; y < rows; y++)
+        for (let x = 0; x < cols; x++) {
+          c.setTransform(x ? -1 : 1, 0, 0, y ? -1 : 1, 2 * x * w, 2 * y * h);
+          c.drawImage(image, 0, 0, w, h);
+        }
+      bytes = new Uint8Array(c.getImageData(0, 0, w * cols, h * rows).data.buffer);
+    }
+    const srgb = (usage === "color" || usage === "emissive") && texture.colorSpace === SRGBColorSpace;
+    const id = this.api.texture(w * cols, h * rows, preparePbrPixels(bytes, usage), srgb);
+    group.set(usage, { version: texture.version, id });
+    return id;
+  };
+
+  id(material: Material, tint?: Color): number {
+    if (material.paint && !tint)
+      return this.slots.resolve(this.api, material, () => packPbrMaterial(material, this.upload));
+    let state = this.surfaces.get(material);
+    if (!state || state.version !== material.version || !state.current()) {
+      const current = watchSurface(material);
+      this.surfaces.set(material, (state = { version: material.version, variants: new Map(), current }));
+    }
+    const key = tint ? tint.getHex() : -1;
+    let id = state.variants.get(key);
+    if (id === undefined) {
+      const base = tint ? material.color.clone().multiply(tint) : material.color;
+      id = this.api.material(packPbrMaterial(material, this.upload, { base }));
+      state.variants.set(key, id);
+    }
+    return id;
+  }
+}
+
+export interface FrameProfile {
+  frame: number;
+  draws: number;
+  instances: number;
+  collectMs: number;
+  submitMs: number;
+  uploadBytes: number;
+  newVertexBuffers: number;
+  newIndexBuffers: number;
+  /** Most recently completed GPU sample. May lag the CPU or be unavailable. */
+  gpu: { sequence: number; preSkinMs: number; shadowsMs: number; sceneMs: number; postMs: number } | null;
+}
+
+/** Opt-in, no synchronous device readback. Timings cover the renderer, excluding game simulation. */
+export class FrameProfiler {
+  private enabled = false;
+  private sequence = 0;
+  private current: FrameProfile | null = null;
+  constructor(private readonly api: RenderDevice) {}
+  get active() {
+    return this.enabled;
+  }
+  get latest() {
+    return this.current;
+  }
+  enable(enabled = true) {
+    this.enabled = enabled;
+    this.current = null;
+    this.sequence = 0;
+    return this.api.profile(enabled);
+  }
+  /** @internal */
+  record(start: number, submit: number, draws: number, instances: number) {
+    const end = performance.now();
+    const sample = this.api.gpu_times();
+    this.current = {
+      frame: ++this.sequence,
+      draws,
+      instances,
+      collectMs: submit - start,
+      submitMs: end - submit,
+      uploadBytes: this.api.last_upload_bytes(),
+      newVertexBuffers: this.api.last_vertex_allocations(),
+      newIndexBuffers: this.api.last_index_allocations(),
+      gpu:
+        sample.length === 5
+          ? {
+              sequence: sample[0]!,
+              preSkinMs: sample[1]!,
+              shadowsMs: sample[2]!,
+              sceneMs: sample[3]!,
+              postMs: sample[4]!,
+            }
+          : null,
+    };
+  }
+}
+
+/** Watch only the current device. Unsubscribe before replacing a renderer.
+ * WebGL cannot be recreated until the browser restores its context. */
+export function observeSurface(
+  canvas: HTMLCanvasElement,
+  backend: "webgpu" | "webgl2",
+  lost: () => void,
+  recreate: () => void,
+): () => void {
+  let listening = true;
+  if (backend === "webgpu") {
+    const surface = canvas.getContext("webgpu") as unknown as {
+      getConfiguration?(): { device?: { lost?: Promise<unknown> } } | null;
+    } | null;
+    const notify = () => {
+      if (!listening) return;
+      lost();
+      if (listening) recreate();
+    };
+    void surface?.getConfiguration?.()?.device?.lost?.then(notify, notify);
+    return () => {
+      listening = false;
+    };
+  }
+  const interrupt = (event: Event) => {
+    event.preventDefault();
+    lost();
+  };
+  canvas.addEventListener("webglcontextlost", interrupt);
+  canvas.addEventListener("webglcontextrestored", recreate);
+  return () => {
+    canvas.removeEventListener("webglcontextlost", interrupt);
+    canvas.removeEventListener("webglcontextrestored", recreate);
+  };
+}

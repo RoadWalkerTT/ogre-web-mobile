@@ -1,12 +1,15 @@
+mod animated;
 use crate::backend::{BackendKind, RenderConfig};
 use crate::compositor::CompositorConfig;
 use crate::debug_draw::{DebugDrawFlags, DebugLineBatch, DebugVertex};
 use crate::error::RenderError;
+use crate::gpu_timer::{GpuTimer, GpuTimings, RenderStage};
 use crate::ibl::{parse_radiance_hdr, GpuIblResources};
 use crate::renderer::{
     FrameRenderStats, InstanceData, InstancedBatch, DEBUG_WGSL_SOURCE, PBR_WGSL_SOURCE,
     POSTPROCESS_WGSL_SOURCE, SHADOW_WGSL_SOURCE,
 };
+use crate::shadow_cache::{self, ShadowCache};
 use crate::uniforms::{
     compute_csm_light_vps, CameraUniform, CompositorUniform, LightArrayUniform, MaterialUniform,
     ShadowCascadeUniform, SkinUniform, SHADOW_ATLAS_HEIGHT, SHADOW_ATLAS_WIDTH,
@@ -15,7 +18,7 @@ use crate::uniforms::{
 use ogre_assets::{AlphaMode, MeshData, PbrMaterial, TextureData, TextureFormat, Vertex};
 use ogre_core::{Camera, Mat4, SceneManager};
 use std::collections::{HashMap, HashSet};
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 use std::num::NonZeroU64;
 use wgpu::util::DeviceExt;
 
@@ -35,12 +38,165 @@ pub struct GpuResourceStats {
 
 type MaterialTextureKey = (Option<u32>, Option<u32>, Option<u32>, Option<u32>);
 
+/// Bits follow the four texture bindings in pbr.wgsl. Only skip samples whose
+/// result is known exactly. The default XY normal is 128/255, so even a missing
+/// normal texture can perturb the surface when the scale is nonzero.
+fn material_fallback_mask(mat: &PbrMaterial) -> f32 {
+    let white_albedo = mat.base_color_texture.is_none();
+    let flat_normal = mat.normal_texture.is_none() && mat.normal_scale == 0.0;
+    let white_orm = mat.metallic_roughness_texture.is_none() && mat.occlusion_texture.is_none();
+    let white_emissive = mat.emissive_texture.is_none();
+    let shared_emissive = !white_albedo && mat.emissive_texture == mat.base_color_texture;
+    let default_normal = mat.normal_texture.is_none() && !flat_normal;
+    (u8::from(white_albedo)
+        | (u8::from(flat_normal) << 1)
+        | (u8::from(white_orm) << 2)
+        | (u8::from(white_emissive) << 3)
+        | (u8::from(shared_emissive) << 4)
+        | (u8::from(default_normal) << 5)) as f32
+}
+
+/// Retain allocation capacity across frames. Batch order and uniform offsets are
+/// independent: any number of draws can point at the same aligned material slot.
+#[derive(Default)]
+struct MaterialFrame {
+    default_mat: PbrMaterial,
+    slots: HashMap<usize, usize>,
+    batch_slot: Vec<usize>,
+    keys: Vec<MaterialTextureKey>,
+    uniforms: Vec<u8>,
+    opaque: Vec<usize>,
+    double_sided: Vec<usize>,
+    transparent: Vec<(usize, f32)>,
+}
+
+impl MaterialFrame {
+    /// Return one coalesced range, empty if the resident bytes already match.
+    /// Re-evaluate each visible material so edits to existing IDs take effect.
+    fn prepare(
+        &mut self,
+        batches: &[InstancedBatch],
+        materials: &[PbrMaterial],
+        instances: &[InstanceData],
+        camera: ogre_core::Vec3,
+        stride: usize,
+    ) -> std::ops::Range<usize> {
+        self.slots.clear();
+        self.batch_slot.clear();
+        self.keys.clear();
+        self.opaque.clear();
+        self.double_sided.clear();
+        self.transparent.clear();
+
+        let mut first = usize::MAX;
+        let mut end = 0;
+        for (index, batch) in batches.iter().enumerate() {
+            // Out-of-range material handles all resolve to the same default.
+            let id = (batch.material_id.0 as usize).min(materials.len());
+            let mat = materials.get(id).unwrap_or(&self.default_mat);
+            let slot = *self.slots.entry(id).or_insert(self.keys.len());
+            self.batch_slot.push(slot);
+            if slot == self.keys.len() {
+                self.keys.push((
+                    mat.base_color_texture,
+                    mat.normal_texture,
+                    mat.metallic_roughness_texture.or(mat.occlusion_texture),
+                    mat.emissive_texture,
+                ));
+                let mut data = MaterialUniform::from_pbr(mat);
+                // Only bits 0..5 describe textures. Keep the region flag in bit 6.
+                data.clearcoat_params[3] += material_fallback_mask(mat);
+                let bytes = bytemuck::bytes_of(&data);
+                let start = slot * stride;
+                let stop = start + bytes.len();
+                if self.uniforms.get(start..stop) != Some(bytes) {
+                    if self.uniforms.len() < stop {
+                        self.uniforms.resize(stop, 0);
+                    }
+                    self.uniforms[start..stop].copy_from_slice(bytes);
+                    first = first.min(start);
+                    end = stop;
+                }
+            }
+
+            if matches!(mat.alpha_mode, AlphaMode::Blend) {
+                let pos = instances
+                    .get(batch.first_instance as usize)
+                    .map_or(ogre_core::Vec3::ZERO, |inst| {
+                        ogre_core::Vec3::from_slice(&inst.model_col3)
+                    });
+                self.transparent.push((index, camera.distance_squared(pos)));
+            } else if mat.double_sided {
+                self.double_sided.push(index);
+            } else {
+                self.opaque.push(index);
+            }
+        }
+        self.transparent
+            .sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        first.min(end)..end
+    }
+}
+
 /// Rounds `value` up to the nearest multiple of `alignment`.
 pub const fn align_up(value: u64, alignment: u64) -> u64 {
     if alignment == 0 {
         return value;
     }
     value.div_ceil(alignment) * alignment
+}
+
+/// Rendering layout. The public asset Vertex remains 56 bytes for existing importers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct StreamVertex {
+    pub vertex: Vertex,
+    pub color: [f32; 3],
+    /// Three per-vertex sparse deltas. XYZ are full precision position bits.
+    /// W carries three signed 1/256 normal changes and the 1-based weight slot.
+    pub displacements: [[u32; 4]; 3],
+}
+
+impl From<Vertex> for StreamVertex {
+    fn from(vertex: Vertex) -> Self {
+        Self {
+            vertex,
+            color: [1.; 3],
+            displacements: [[0; 4]; 3],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct StreamInstance {
+    pub transform: InstanceData,
+    pub blend: [f32; 12],
+}
+
+pub(crate) fn stream_layouts() -> (
+    wgpu::VertexBufferLayout<'static>,
+    wgpu::VertexBufferLayout<'static>,
+) {
+    const VERTEX: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
+        0=>Float32x3, 1=>Float32x3, 2=>Float32x2, 3=>Uint16x4,
+        4=>Float32x4, 9=>Float32x3, 10=>Uint32x4, 11=>Uint32x4, 15=>Uint32x4
+    ];
+    const INSTANCE: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
+        5=>Float32x4, 6=>Float32x4, 7=>Float32x4, 8=>Float32x4, 12=>Float32x4, 13=>Float32x4, 14=>Float32x4
+    ];
+    (
+        wgpu::VertexBufferLayout {
+            array_stride: size_of::<StreamVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &VERTEX,
+        },
+        wgpu::VertexBufferLayout {
+            array_stride: size_of::<StreamInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &INSTANCE,
+        },
+    )
 }
 
 /// Uploaded GPU vertex and index buffers for a single [`MeshData`].
@@ -52,24 +208,100 @@ pub struct GpuMesh {
 
 impl GpuMesh {
     pub fn from_mesh_data(device: &wgpu::Device, mesh: &MeshData) -> Self {
+        let vertices: Vec<_> = mesh
+            .vertices
+            .iter()
+            .copied()
+            .map(StreamVertex::from)
+            .collect();
+        Self::from_stream(device, &vertices, &mesh.indices, false)
+    }
+
+    fn from_stream(
+        device: &wgpu::Device,
+        vertices: &[StreamVertex],
+        indices: &[u32],
+        cache: bool,
+    ) -> Self {
+        let mut usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        if cache && shadow_cache::eligible(vertices) {
+            usage |= wgpu::BufferUsages::STORAGE;
+        }
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(&format!("OgreWM VertexBuffer {}", mesh.name)),
-            contents: bytemuck::cast_slice(&mesh.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
+            label: Some("OgreWM VertexBuffer"),
+            contents: bytemuck::cast_slice(vertices),
+            usage,
         });
 
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(&format!("OgreWM IndexBuffer {}", mesh.name)),
-            contents: bytemuck::cast_slice(&mesh.indices),
-            usage: wgpu::BufferUsages::INDEX,
+            label: Some("OgreWM IndexBuffer"),
+            contents: bytemuck::cast_slice(indices),
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
         });
 
         Self {
             vertex_buffer,
             index_buffer,
-            index_count: mesh.indices.len() as u32,
+            index_count: indices.len() as u32,
         }
     }
+}
+
+/// Box-filter one RGBA8 mip in linear light. Amortize sRGB conversion over all
+/// uploads with 14-bit intermediate precision. Alpha and data maps stay linear.
+fn mip_rgba8(src: &[u8], w: usize, h: usize, srgb: bool) -> Vec<u8> {
+    static TABLES: std::sync::LazyLock<([u32; 256], [u8; 16384])> =
+        std::sync::LazyLock::new(|| {
+            let decode = std::array::from_fn(|i| {
+                let c = i as f32 / 255.;
+                let v = if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                };
+                (v * 16383.).round() as u32
+            });
+            let encode = std::array::from_fn(|i| {
+                let v = i as f32 / 16383.;
+                let c = if v <= 0.0031308 {
+                    12.92 * v
+                } else {
+                    1.055 * v.powf(1. / 2.4) - 0.055
+                };
+                (c * 255.).round() as u8
+            });
+            (decode, encode)
+        });
+    let (decode, encode) = &*TABLES;
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut dst = Vec::with_capacity(nw * nh * 4);
+    for y in 0..nh {
+        // Fold any unpaired edge into the last box on odd-sized images.
+        let bottom = if y + 1 == nh { h } else { y * 2 + 2 };
+        for x in 0..nw {
+            let right = if x + 1 == nw { w } else { x * 2 + 2 };
+            let n = ((bottom - y * 2) * (right - x * 2)) as u32;
+            let mut sum = [0u32; 4];
+            for row in y * 2..bottom {
+                let pixels = &src[(row * w + x * 2) * 4..(row * w + right) * 4];
+                for pix in pixels.chunks_exact(4) {
+                    for c in 0..3 {
+                        sum[c] += if srgb {
+                            decode[pix[c] as usize]
+                        } else {
+                            pix[c] as u32
+                        };
+                    }
+                    sum[3] += pix[3] as u32;
+                }
+            }
+            let [r, g, b, a] = sum.map(|v| (v + n / 2) / n);
+            let rgb = [r, g, b].map(|v| if srgb { encode[v as usize] } else { v as u8 });
+            dst.extend_from_slice(&rgb);
+            dst.push(a as u8);
+        }
+    }
+    dst
 }
 
 /// Uploaded GPU 2D texture and view.
@@ -225,7 +457,7 @@ impl GpuTexture {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(&format!("OgreWM Texture {}", data.name)),
             size,
-            mip_level_count: 1,
+            mip_level_count: size.max_mips(wgpu::TextureDimension::D2),
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
@@ -233,21 +465,33 @@ impl GpuTexture {
             view_formats: &[],
         });
 
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &data.bytes[..expected],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * width),
-                rows_per_image: Some(height),
-            },
-            size,
-        );
+        let mut level = std::borrow::Cow::Borrowed(&data.bytes[..expected]);
+        for mip_level in 0..texture.mip_level_count() {
+            let extent = size.mip_level_size(mip_level, wgpu::TextureDimension::D2);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &level,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * extent.width),
+                    rows_per_image: Some(extent.height),
+                },
+                extent,
+            );
+            if mip_level + 1 < texture.mip_level_count() {
+                level = std::borrow::Cow::Owned(mip_rgba8(
+                    &level,
+                    extent.width as usize,
+                    extent.height as usize,
+                    format.is_srgb(),
+                ));
+            }
+        }
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
@@ -310,6 +554,7 @@ pub struct PbrRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     backend: BackendKind,
+    timer: Option<GpuTimer>,
     clear_color: wgpu::Color,
     compositor: CompositorConfig,
 
@@ -324,7 +569,12 @@ pub struct PbrRenderer {
 
     // Pipelines
     shadow_pipeline: wgpu::RenderPipeline,
+    shadow_cache: Option<ShadowCache>,
+    animated: Option<animated::Animated>,
+    shadow_extent: Option<[f32; 2]>,
     pbr_pipeline: wgpu::RenderPipeline,
+    masked_pipelines: [wgpu::RenderPipeline; 2],
+    pose_pipelines: Option<[wgpu::RenderPipeline; 2]>,
     pbr_double_sided_pipeline: wgpu::RenderPipeline,
     pbr_transparent_pipeline: wgpu::RenderPipeline,
     debug_pipeline: wgpu::RenderPipeline,
@@ -357,7 +607,9 @@ pub struct PbrRenderer {
     material_buffer: wgpu::Buffer,
     material_stride: u64,
     material_capacity: usize,
-    material_staging: Vec<u8>,
+    material_frame: MaterialFrame,
+    cascade_staging: Vec<u8>,
+    last_post: Option<CompositorUniform>,
     material_sampler: wgpu::Sampler,
     default_white_tex: GpuTexture,
     default_normal_tex: GpuTexture,
@@ -367,6 +619,8 @@ pub struct PbrRenderer {
 
     // Instanced vertex buffer
     instance_buffer: wgpu::Buffer,
+    stream_instances: Vec<StreamInstance>,
+    blend_weights: HashMap<u32, [f32; 12]>,
     instance_capacity: usize,
 
     // Compositor post-process resources
@@ -522,7 +776,15 @@ impl PbrRenderer {
             .required_limits(backend)
             .using_resolution(adapter.limits());
 
-        let optional_compression = (wgpu::Features::TEXTURE_COMPRESSION_BC
+        // Only enable portable pass timestamps when advertised. No query
+        // resources are allocated until the application opts in.
+        let timing = if backend == BackendKind::WebGpu {
+            wgpu::Features::TIMESTAMP_QUERY
+        } else {
+            wgpu::Features::empty()
+        };
+        let optional_features = (timing
+            | wgpu::Features::TEXTURE_COMPRESSION_BC
             | wgpu::Features::TEXTURE_COMPRESSION_ETC2
             | wgpu::Features::TEXTURE_COMPRESSION_ASTC)
             & adapter.features();
@@ -531,7 +793,7 @@ impl PbrRenderer {
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("OgreWM Device"),
-                    required_features: optional_compression,
+                    required_features: optional_features,
                     required_limits: limits,
                     memory_hints: wgpu::MemoryHints::Performance,
                 },
@@ -915,65 +1177,8 @@ impl PbrRenderer {
             create_material_buffer(&device, material_stride, INITIAL_BATCH_CAPACITY);
         let instance_buffer = create_instance_buffer(&device, INITIAL_INSTANCE_CAPACITY);
 
-        // Shared vertex (56 bytes with skinning attributes) + instance buffer layouts
-        let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 24,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Uint16x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 40,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
-        };
-
-        let instance_layout = wgpu::VertexBufferLayout {
-            array_stride: size_of::<InstanceData>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 5,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 6,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 7,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 48,
-                    shader_location: 8,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
-        };
+        // Shared vertex (with skinning attributes and RGB) + instance buffer layouts
+        let (vertex_layout, instance_layout) = stream_layouts();
 
         // 1. Shadow Pipeline
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -986,7 +1191,7 @@ impl PbrRenderer {
                 bind_group_layouts: &[&shadow_bind_group_layout],
                 push_constant_ranges: &[],
             });
-        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let mut shadow_desc = wgpu::RenderPipelineDescriptor {
             label: Some("OgreWM Shadow Pipeline"),
             layout: Some(&shadow_pipeline_layout),
             vertex: wgpu::VertexState {
@@ -1016,9 +1221,35 @@ impl PbrRenderer {
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
-        });
+        };
+        let shadow_pipeline = device.create_render_pipeline(&shadow_desc);
+        let position = wgpu::vertex_attr_array![0 => Float32x4];
+        let cached_layout = [wgpu::VertexBufferLayout {
+            array_stride: 16,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &position,
+        }];
+        let shadow_cache = if backend == BackendKind::WebGpu && shadow_cache::supported(&device) {
+            shadow_desc.label = Some("OgreWM projected shadow pipeline");
+            shadow_desc.vertex.entry_point = Some("vs_prepared");
+            shadow_desc.vertex.buffers = &cached_layout;
+            Some(ShadowCache::new(
+                &device,
+                device.create_render_pipeline(&shadow_desc),
+            ))
+        } else {
+            None
+        };
 
         // 2. Main PBR Pipeline
+        let animated = shadow_cache.as_ref().map(|_| {
+            animated::Animated::new(
+                &device,
+                &frame_bind_group_layout,
+                &material_bind_group_layout,
+                scene_color_format,
+            )
+        });
         let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("OgreWM PBR Shader"),
             source: wgpu::ShaderSource::Wgsl(PBR_WGSL_SOURCE.into()),
@@ -1028,118 +1259,96 @@ impl PbrRenderer {
             bind_group_layouts: &[&frame_bind_group_layout, &material_bind_group_layout],
             push_constant_ranges: &[],
         });
-        let pbr_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("OgreWM PBR Opaque Pipeline"),
-            layout: Some(&pbr_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &pbr_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[vertex_layout.clone(), instance_layout.clone()],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &pbr_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: scene_color_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
+        let pose_attributes = wgpu::vertex_attr_array![
+            0=>Float32x4, 1=>Float32x3, 2=>Float32x2, 9=>Float32x3
+        ];
+        let pose_layout = wgpu::VertexBufferLayout {
+            array_stride: shadow_cache::POSE_STRIDE,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &pose_attributes,
+        };
+        let make_pbr = |label, prepared: bool, cull_mode, transparent: bool, masked: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pbr_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &pbr_shader,
+                    entry_point: Some(if prepared {
+                        "vs_prepared_pose"
+                    } else {
+                        "vs_main"
+                    }),
+                    buffers: &[
+                        if prepared {
+                            pose_layout.clone()
+                        } else {
+                            vertex_layout.clone()
+                        },
+                        instance_layout.clone(),
+                    ],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &pbr_shader,
+                    entry_point: Some(if masked { "fs_main" } else { "fs_unmasked" }),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: scene_color_format,
+                        blend: Some(if transparent {
+                            wgpu::BlendState::ALPHA_BLENDING
+                        } else {
+                            wgpu::BlendState::REPLACE
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: !transparent,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+
+        let back = Some(wgpu::Face::Back);
+        let pbr_pipeline = make_pbr("OgreWM PBR Opaque Pipeline", false, back, false, false);
+        let pbr_double_sided_pipeline = make_pbr(
+            "OgreWM PBR Double-Sided Pipeline",
+            false,
+            None,
+            false,
+            false,
+        );
+        let pbr_transparent_pipeline =
+            make_pbr("OgreWM PBR Transparent Pipeline", false, None, true, false);
+        let pose_pipelines = shadow_cache.as_ref().map(|_| {
+            [
+                make_pbr("OgreWM PBR Reused Pose", true, back, false, false),
+                make_pbr(
+                    "OgreWM PBR Reused Double-Sided Pose",
+                    true,
+                    None,
+                    false,
+                    false,
+                ),
+            ]
         });
 
-        let pbr_double_sided_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("OgreWM PBR Double-Sided Pipeline"),
-                layout: Some(&pbr_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &pbr_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[vertex_layout.clone(), instance_layout.clone()],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &pbr_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: scene_color_format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            });
-
-        let pbr_transparent_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("OgreWM PBR Transparent Pipeline"),
-                layout: Some(&pbr_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &pbr_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[vertex_layout, instance_layout],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &pbr_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: scene_color_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: false,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            });
+        let masked_pipelines = [
+            make_pbr("OgreWM PBR Mask", false, back, false, true),
+            make_pbr("OgreWM PBR Double-Sided Mask", false, None, false, true),
+        ];
 
         // 2c. World-Space Debug Draw LineList Pipeline (AABB wireframes & light gizmos)
         let debug_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1302,6 +1511,7 @@ impl PbrRenderer {
             device,
             queue,
             backend,
+            timer: None,
             clear_color,
             compositor: default_compositor,
             scene_color_format,
@@ -1312,7 +1522,12 @@ impl PbrRenderer {
             _shadow_texture: shadow_texture,
             shadow_view,
             shadow_pipeline,
+            shadow_cache,
+            animated,
+            shadow_extent: None,
             pbr_pipeline,
+            masked_pipelines,
+            pose_pipelines,
             pbr_double_sided_pipeline,
             pbr_transparent_pipeline,
             debug_pipeline,
@@ -1339,7 +1554,9 @@ impl PbrRenderer {
             material_buffer,
             material_stride,
             material_capacity: INITIAL_BATCH_CAPACITY,
-            material_staging: vec![0u8; INITIAL_BATCH_CAPACITY * material_stride as usize],
+            material_frame: MaterialFrame::default(),
+            cascade_staging: vec![0; shadow_cascade_stride as usize * SHADOW_CASCADE_COUNT],
+            last_post: None,
             material_sampler,
             default_white_tex,
             default_normal_tex,
@@ -1347,6 +1564,8 @@ impl PbrRenderer {
             gpu_textures: HashMap::new(),
             material_bind_group_cache: HashMap::new(),
             instance_buffer,
+            stream_instances: vec![],
+            blend_weights: HashMap::new(),
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
             post_bind_group_layout,
             post_uniform_buffer,
@@ -1354,6 +1573,59 @@ impl PbrRenderer {
             post_bind_group,
             gpu_meshes: HashMap::new(),
         })
+    }
+
+    /// Opt into conservative per-caster depth culling. Distances in view-space
+    /// metres from the model origin towards/away from the camera must include
+    /// deformation, the shadow projected onto every receiver and the PCF border.
+    /// Clear this hint on camera, light or layout changes that invalidate it.
+    pub fn set_shadow_extent(&mut self, towards: f32, away: f32) {
+        self.shadow_extent =
+            (towards.is_finite() && away.is_finite() && towards > 0.0 && away > 0.0)
+                .then_some([towards, away]);
+    }
+
+    /// Share local deformation with matching non-casting copies on WebGPU.
+    /// Enabled by default where supported. Single draws keep position-only
+    /// shadow preparation regardless of this setting.
+    pub fn set_pose_reuse(&mut self, enabled: bool) -> bool {
+        if let Some(cache) = &mut self.shadow_cache {
+            cache.reuse = enabled;
+            enabled
+        } else {
+            false
+        }
+    }
+
+    /// Allocated scratch for shadow positions and prepared poses. Excludes
+    /// resident assets, targets and uniforms. Zero for unsupported backends.
+    pub fn pose_buffer_bytes(&self) -> u32 {
+        self.shadow_cache
+            .as_ref()
+            .and_then(ShadowCache::output)
+            .map_or(0, |buffer| buffer.size() as u32)
+    }
+
+    pub fn animated_stats(&self) -> [u32; 2] {
+        self.animated
+            .as_ref()
+            .map_or([0, 0], animated::Animated::stats)
+    }
+
+    /// Enables asynchronous WebGPU timing when available. Returns the active
+    /// state. Disabling releases the query set and staging buffers.
+    pub fn profile(&mut self, enabled: bool) -> bool {
+        if !enabled {
+            self.timer = None;
+        } else if self.timer.is_none() && self.backend == BackendKind::WebGpu {
+            self.timer = GpuTimer::new(&self.device, &self.queue);
+        }
+        self.timer.is_some()
+    }
+
+    /// Returns the most recently completed sample without waiting on the queue.
+    pub fn gpu_times(&mut self) -> Option<GpuTimings> {
+        self.timer.as_mut()?.collect()
     }
 
     pub const fn backend(&self) -> BackendKind {
@@ -1419,6 +1691,9 @@ impl PbrRenderer {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
         self.skin_capacity = next_cap;
+        if let Some(cache) = &mut self.shadow_cache {
+            cache.invalidate()
+        }
         self.shadow_bind_group = create_shadow_bind_group(
             &self.device,
             &self.shadow_bind_group_layout,
@@ -1478,14 +1753,118 @@ impl PbrRenderer {
     }
 
     pub fn upload_mesh(&mut self, mesh_id: u32, mesh: &MeshData) {
+        if let Some(cache) = &mut self.shadow_cache {
+            cache.invalidate()
+        }
         let gpu_mesh = GpuMesh::from_mesh_data(&self.device, mesh);
         self.gpu_meshes.insert(mesh_id, gpu_mesh);
     }
 
-    /// Evaluates weighted morph targets on `base` and re-uploads the deformed mesh to `mesh_id`.
+    /// Upload a mesh with optional per-vertex linear tint, sharing no mutable state.
+    pub fn upload_stream(&mut self, id: u32, vertices: &[StreamVertex], indices: &[u32]) {
+        if let Some(cache) = &mut self.shadow_cache {
+            cache.invalidate()
+        }
+        self.gpu_meshes.insert(
+            id,
+            GpuMesh::from_stream(&self.device, vertices, indices, self.shadow_cache.is_some()),
+        );
+    }
+
+    /// Share both handles for immutable bind poses. The caller owns the
+    /// invariant that no CPU vertex or topology writes follow this operation.
+    pub fn share_stream(&mut self, id: u32, base: u32) -> bool {
+        let Some(source) = self.gpu_meshes.get(&base) else {
+            return false;
+        };
+        let view = GpuMesh {
+            vertex_buffer: source.vertex_buffer.clone(),
+            index_buffer: source.index_buffer.clone(),
+            index_count: source.index_count,
+        };
+        if let Some(cache) = &mut self.shadow_cache {
+            cache.invalidate()
+        }
+        self.gpu_meshes.insert(id, view);
+        true
+    }
+
+    /// Allocate only a vertex stream. A cloned wgpu handle references the original index buffer.
+    pub fn instance_stream(&mut self, id: u32, base: u32, vertices: &[StreamVertex]) -> bool {
+        let Some(source) = self.gpu_meshes.get(&base) else {
+            return false;
+        };
+        if std::mem::size_of_val(vertices) as u64 != source.vertex_buffer.size() {
+            return false;
+        }
+        let mesh = GpuMesh {
+            vertex_buffer: self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("OgreWM Instance VertexBuffer"),
+                    contents: bytemuck::cast_slice(vertices),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                }),
+            index_buffer: source.index_buffer.clone(),
+            index_count: source.index_count,
+        };
+        if let Some(cache) = &mut self.shadow_cache {
+            cache.invalidate()
+        }
+        self.gpu_meshes.insert(id, mesh);
+        true
+    }
+
+    /// Reorder a resident stream at bind time, before sharing its index buffer.
+    /// Neither handle is replaced. Callers must supply a permutation of the original vertices.
+    pub fn reorder_stream(&mut self, id: u32, vertices: &[StreamVertex], indices: &[u32]) -> bool {
+        let Some(mesh) = self.gpu_meshes.get(&id) else {
+            return false;
+        };
+        if size_of_val(vertices) as u64 != mesh.vertex_buffer.size()
+            || size_of_val(indices) as u64 != mesh.index_buffer.size()
+            || indices.iter().any(|&i| i as usize >= vertices.len())
+        {
+            return false;
+        }
+        self.queue
+            .write_buffer(&mesh.vertex_buffer, 0, bytemuck::cast_slice(vertices));
+        self.queue
+            .write_buffer(&mesh.index_buffer, 0, bytemuck::cast_slice(indices));
+        true
+    }
+
+    /// Update sparse per-vertex position and normal weights without re-uploading vertices.
+    pub fn set_stream_blend(&mut self, id: u32, weights: [f32; 12]) {
+        self.blend_weights.insert(id, weights);
+    }
+
+    /// Write a checked vertex range while preserving topology and both buffer handles.
+    pub fn update_vertex_range(&mut self, id: u32, first: u32, vertices: &[StreamVertex]) -> bool {
+        let Some(mesh) = self.gpu_meshes.get(&id) else {
+            return false;
+        };
+        let offset = u64::from(first) * size_of::<StreamVertex>() as u64;
+        let bytes = bytemuck::cast_slice(vertices);
+        if offset + bytes.len() as u64 > mesh.vertex_buffer.size() {
+            return false;
+        }
+        if !bytes.is_empty() {
+            self.queue.write_buffer(&mesh.vertex_buffer, offset, bytes);
+        }
+        true
+    }
+
+    /// Update only vertex data for an existing immutable glTF primitive.
     pub fn update_morphed_mesh(&mut self, mesh_id: u32, base: &MeshData, weights: &[f32]) {
-        let morphed = base.evaluate_morphed(weights);
-        self.upload_mesh(mesh_id, &morphed);
+        let vertices = base
+            .morphed_vertices(weights)
+            .into_iter()
+            .map(StreamVertex::from)
+            .collect::<Vec<_>>();
+        if !self.update_vertex_range(mesh_id, 0, &vertices) {
+            self.upload_stream(mesh_id, &vertices, &base.indices);
+        }
     }
 
     pub fn upload_texture(&mut self, texture_id: u32, texture: &TextureData) {
@@ -1496,6 +1875,10 @@ impl PbrRenderer {
 
     /// Releases a GPU mesh buffer from VRAM. Returns `true` if the mesh was resident.
     pub fn unload_mesh(&mut self, mesh_id: u32) -> bool {
+        if let Some(cache) = &mut self.shadow_cache {
+            cache.invalidate()
+        }
+        self.blend_weights.remove(&mesh_id);
         self.gpu_meshes.remove(&mesh_id).is_some()
     }
 
@@ -1515,6 +1898,9 @@ impl PbrRenderer {
         active_meshes: &HashSet<u32>,
         active_textures: &HashSet<u32>,
     ) -> (usize, usize) {
+        if let Some(cache) = &mut self.shadow_cache {
+            cache.invalidate()
+        }
         let before_m = self.gpu_meshes.len();
         self.gpu_meshes.retain(|id, _| active_meshes.contains(id));
         let freed_m = before_m - self.gpu_meshes.len();
@@ -1584,8 +1970,8 @@ impl PbrRenderer {
         let next_cap = required.next_power_of_two().max(INITIAL_BATCH_CAPACITY);
         self.material_buffer = create_material_buffer(&self.device, self.material_stride, next_cap);
         self.material_capacity = next_cap;
-        self.material_staging
-            .resize(next_cap * self.material_stride as usize, 0);
+        // All slots must be populated on the replacement buffer.
+        self.material_frame.uniforms.clear();
         self.material_bind_group_cache.clear();
     }
 
@@ -1673,16 +2059,25 @@ impl PbrRenderer {
         materials: &[PbrMaterial],
         textures: &[TextureData],
     ) -> Result<FrameRenderStats, RenderError> {
-        self.ensure_active_meshes_uploaded(batches, meshes);
-        self.ensure_active_textures_uploaded(batches, materials, textures);
-        self.ensure_material_capacity(batches.len().max(1));
+        if !meshes.is_empty() {
+            self.ensure_active_meshes_uploaded(batches, meshes);
+        }
+        if !textures.is_empty() {
+            self.ensure_active_textures_uploaded(batches, materials, textures);
+        }
+        self.ensure_material_capacity(batches.len().min(materials.len().saturating_add(1)));
         self.ensure_instance_capacity(instances.len().max(1));
 
-        let fallback_cam = Camera::new_perspective(
-            "FallbackCamera",
-            self.surface_config.width as f32 / self.surface_config.height as f32,
-        );
-        let active_camera = scene.active_camera().unwrap_or(&fallback_cam);
+        let fallback_cam;
+        let active_camera = if let Some(camera) = scene.active_camera() {
+            camera
+        } else {
+            fallback_cam = Camera::new_perspective(
+                "FallbackCamera",
+                self.surface_config.width as f32 / self.surface_config.height as f32,
+            );
+            &fallback_cam
+        };
         let primary_dir_light = scene
             .lights()
             .iter()
@@ -1690,8 +2085,7 @@ impl PbrRenderer {
             .or_else(|| scene.lights().first());
         let (cascade_vps, cascade_splits) = compute_csm_light_vps(active_camera, primary_dir_light);
         let cam_uniform = CameraUniform::from_camera(active_camera, cascade_vps, cascade_splits);
-        let light_uniform =
-            LightArrayUniform::from_scene(scene.lights(), scene.ambient_light(), &self.compositor);
+        let light_uniform = LightArrayUniform::from_scene_manager(scene, &self.compositor);
         let post_uniform = CompositorUniform::from_config(
             &self.compositor,
             self.surface_config.width,
@@ -1699,89 +2093,71 @@ impl PbrRenderer {
             self.surface_config.format.is_srgb(),
         );
 
-        let mut cascade_staging =
-            vec![0u8; (self.shadow_cascade_stride as usize) * SHADOW_CASCADE_COUNT];
-        for (i, vp) in cascade_vps.iter().enumerate() {
-            let cu = ShadowCascadeUniform::from_matrix(*vp);
-            let b = bytemuck::bytes_of(&cu);
-            let off = i * (self.shadow_cascade_stride as usize);
-            cascade_staging[off..off + b.len()].copy_from_slice(b);
+        let draw_shadows = light_uniform.shadow_params[0] > 0.0 && !batches.is_empty();
+        if draw_shadows {
+            for (i, vp) in cascade_vps.iter().enumerate() {
+                let cu = ShadowCascadeUniform::from_matrix(*vp);
+                let b = bytemuck::bytes_of(&cu);
+                let off = i * self.shadow_cascade_stride as usize;
+                self.cascade_staging[off..off + b.len()].copy_from_slice(b);
+            }
+            self.queue
+                .write_buffer(&self.shadow_cascade_buffer, 0, &self.cascade_staging);
         }
-        self.queue
-            .write_buffer(&self.shadow_cascade_buffer, 0, &cascade_staging);
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
         self.queue
             .write_buffer(&self.light_buffer, 0, bytemuck::bytes_of(&light_uniform));
-        self.queue.write_buffer(
-            &self.post_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&post_uniform),
-        );
+        let post_bytes = bytemuck::bytes_of(&post_uniform);
+        if self.last_post.as_ref().map(bytemuck::bytes_of) != Some(post_bytes) {
+            self.queue
+                .write_buffer(&self.post_uniform_buffer, 0, post_bytes);
+            self.last_post = Some(post_uniform);
+        }
 
         if !instances.is_empty() {
-            self.queue
-                .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(instances));
-        }
-
-        let default_mat = PbrMaterial::default();
-        let mat_stride = self.material_stride as usize;
-        let mut batch_keys: Vec<MaterialTextureKey> = Vec::with_capacity(batches.len());
-        let mut opaque_slots: Vec<usize> = Vec::with_capacity(batches.len());
-        let mut double_sided_slots: Vec<usize> = Vec::new();
-        let mut transparent_slots: Vec<(usize, f32)> = Vec::new();
-        let cam_pos = active_camera.position;
-
-        for (slot, batch) in batches.iter().enumerate() {
-            let mat_ref = materials
-                .get(batch.material_id.0 as usize)
-                .unwrap_or(&default_mat);
-            let mat_u = MaterialUniform::from_pbr(mat_ref);
-            let bytes = bytemuck::bytes_of(&mat_u);
-            let start = slot * mat_stride;
-            self.material_staging[start..start + bytes.len()].copy_from_slice(bytes);
-            let orm_tex = mat_ref
-                .metallic_roughness_texture
-                .or(mat_ref.occlusion_texture);
-            self.get_or_create_material_bind_group(
-                mat_ref.base_color_texture,
-                mat_ref.normal_texture,
-                orm_tex,
-                mat_ref.emissive_texture,
-            );
-            batch_keys.push((
-                mat_ref.base_color_texture,
-                mat_ref.normal_texture,
-                orm_tex,
-                mat_ref.emissive_texture,
-            ));
-
-            if matches!(mat_ref.alpha_mode, AlphaMode::Blend) {
-                let first_pos = instances
-                    .get(batch.first_instance as usize)
-                    .map(|inst| {
-                        ogre_core::Vec3::new(
-                            inst.model_col3[0],
-                            inst.model_col3[1],
-                            inst.model_col3[2],
-                        )
-                    })
-                    .unwrap_or(ogre_core::Vec3::ZERO);
-                transparent_slots.push((slot, cam_pos.distance_squared(first_pos)));
-            } else if mat_ref.double_sided {
-                double_sided_slots.push(slot);
-            } else {
-                opaque_slots.push(slot);
+            self.stream_instances.clear();
+            self.stream_instances
+                .extend(instances.iter().map(|&transform| StreamInstance {
+                    transform,
+                    blend: [0.; 12],
+                }));
+            for batch in batches {
+                if let Some(&blend) = self.blend_weights.get(&batch.mesh_id.0) {
+                    let start = batch.first_instance as usize;
+                    if let Some(items) = self
+                        .stream_instances
+                        .get_mut(start..start.saturating_add(batch.instance_count as usize))
+                    {
+                        for item in items {
+                            item.blend = blend;
+                        }
+                    }
+                }
             }
+            self.queue.write_buffer(
+                &self.instance_buffer,
+                0,
+                bytemuck::cast_slice(&self.stream_instances),
+            );
         }
-        // Sort transparent batches back-to-front relative to camera position.
-        transparent_slots.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
 
-        if !batches.is_empty() {
+        let dirty = self.material_frame.prepare(
+            batches,
+            materials,
+            instances,
+            active_camera.position,
+            self.material_stride as usize,
+        );
+        for i in 0..self.material_frame.keys.len() {
+            let (albedo, normal, orm, emissive) = self.material_frame.keys[i];
+            self.get_or_create_material_bind_group(albedo, normal, orm, emissive);
+        }
+        if !dirty.is_empty() {
             self.queue.write_buffer(
                 &self.material_buffer,
-                0,
-                &self.material_staging[..batches.len() * mat_stride],
+                dirty.start as u64,
+                &self.material_frame.uniforms[dirty],
             );
         }
 
@@ -1821,8 +2197,22 @@ impl PbrRenderer {
             0
         };
 
+        let mut timing = self.timer.as_mut().and_then(GpuTimer::begin);
         // Pass 1: 3-Cascade Directional Shadow Map Atlas (1536x512, single render pass via viewports)
-        if self.compositor.shadows_enabled && !batches.is_empty() {
+        if draw_shadows {
+            if let Some(cache) = &mut self.shadow_cache {
+                cache.prepare(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    batches,
+                    &self.gpu_meshes,
+                    &self.stream_instances,
+                    &self.skin_buffer,
+                    self.skin_stride,
+                    timing.as_mut(),
+                );
+            }
             let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("OgreWM CSM Shadow RenderPass"),
                 color_attachments: &[],
@@ -1834,13 +2224,14 @@ impl PbrRenderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: timing.as_mut().map(|t| t.render(RenderStage::Shadow)),
                 occlusion_query_set: None,
             });
 
             shadow_pass.set_pipeline(&self.shadow_pipeline);
             shadow_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
 
+            let mut cached = false;
             for cascade_idx in 0..SHADOW_CASCADE_COUNT {
                 let tile_x = (cascade_idx as u32) * SHADOW_TILE_SIZE;
                 shadow_pass.set_viewport(
@@ -1854,9 +2245,23 @@ impl PbrRenderer {
                 shadow_pass.set_scissor_rect(tile_x, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
                 let dyn_off = (cascade_idx as u32) * (self.shadow_cascade_stride as u32);
 
-                for batch in batches {
+                // The cascade offset changes at every tile boundary.
+                let mut bound_skin = None;
+                let mut bound_mesh = None;
+                for (index, batch) in batches.iter().enumerate() {
                     if !batch.cast_shadows || batch.instance_count == 0 {
                         continue;
+                    }
+                    // A grouped draw can span multiple depths. Keep all tiles for it.
+                    if let Some(extent) = self.shadow_extent.filter(|_| batch.instance_count == 1) {
+                        let origin = ogre_core::Vec3::from_slice(
+                            &instances[batch.first_instance as usize].model_col3,
+                        );
+                        let depth = (origin - active_camera.position)
+                            .dot(ogre_core::Vec3::from_slice(&cam_uniform.camera_forward));
+                        if !shadow_overlaps(depth, extent, cascade_idx, &cascade_splits) {
+                            continue;
+                        }
                     }
                     let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
                         continue;
@@ -1866,16 +2271,60 @@ impl PbrRenderer {
                     }
                     let skin_slot = (batch.skin_index as usize).min(self.skin_capacity - 1) as u32;
                     let skin_off = skin_slot * (self.skin_stride as u32);
-                    shadow_pass.set_bind_group(0, &self.shadow_bind_group, &[dyn_off, skin_off]);
-                    shadow_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
-                    shadow_pass.set_index_buffer(
-                        gpu_mesh.index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint32,
-                    );
+                    if bound_skin != Some(skin_off) {
+                        shadow_pass.set_bind_group(
+                            0,
+                            &self.shadow_bind_group,
+                            &[dyn_off, skin_off],
+                        );
+                        bound_skin = Some(skin_off);
+                    }
+                    if let Some((pipeline, slice)) = self
+                        .shadow_cache
+                        .as_ref()
+                        .and_then(|cache| cache.positions(index).map(|buf| (&cache.pipeline, buf)))
+                    {
+                        if !cached {
+                            shadow_pass.set_pipeline(pipeline);
+                            cached = true;
+                        }
+                        shadow_pass.set_vertex_buffer(0, slice);
+                        shadow_pass.set_index_buffer(
+                            gpu_mesh.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        shadow_pass.draw_indexed(0..gpu_mesh.index_count, 0, 0..1);
+                        bound_mesh = None;
+                        continue;
+                    }
+                    if cached {
+                        shadow_pass.set_pipeline(&self.shadow_pipeline);
+                        cached = false;
+                    }
+                    if bound_mesh != Some(batch.mesh_id) {
+                        shadow_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
+                        shadow_pass.set_index_buffer(
+                            gpu_mesh.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        bound_mesh = Some(batch.mesh_id);
+                    }
                     let end = batch.first_instance + batch.instance_count;
                     shadow_pass.draw_indexed(0..gpu_mesh.index_count, 0, batch.first_instance..end);
                 }
             }
+        }
+
+        if let Some(actors) = &mut self.animated {
+            actors.prepare(
+                &self.device,
+                &self.queue,
+                self.shadow_cache.as_ref().filter(|_| draw_shadows),
+                &self.material_frame,
+                self.material_stride as usize,
+                &self.gpu_meshes,
+                batches,
+            );
         }
 
         // Pass 2: Main Offscreen Instanced PBR Pass
@@ -1895,111 +2344,114 @@ impl PbrRenderer {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        // The compositor reads scene color only. Keep the shadow atlas.
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: timing.as_mut().map(|t| t.render(RenderStage::Scene)),
                 occlusion_query_set: None,
             });
 
-            // 2a. Opaque PBR batches (depth write ON)
-            scene_pass.set_pipeline(&self.pbr_pipeline);
+            if let Some(actors) = &self.animated {
+                actors.draw(
+                    &mut scene_pass,
+                    &self.material_frame,
+                    &self.gpu_meshes,
+                    &self.material_bind_group_cache,
+                    &self.frame_bind_group,
+                    self.material_stride,
+                    batches,
+                );
+                draw_calls += actors.stats()[0];
+            }
             if !instances.is_empty() {
                 scene_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
             }
+            let frame = &self.material_frame;
+            let mut bound_skin = None;
+            let mut bound_material = None;
+            let mut bound_mesh = None;
+            // Never read stale pose offsets when shadow preparation was skipped.
+            let pose_cache = if draw_shadows {
+                self.shadow_cache.as_ref()
+            } else {
+                None
+            };
+            let mut bound_pipeline = None;
+            // All PBR pipelines use the same explicit pipeline layout.
+            // Reuse compatible bindings across draws, including pipeline changes.
+            let mut draw = |pass: &mut wgpu::RenderPass<'_>, index: usize, mode: usize| {
+                let batch = &batches[index];
+                if self.animated.as_ref().is_some_and(|a| a.contains(index))
+                    || batch.instance_count == 0
+                {
+                    return;
+                }
+                let Some(mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
+                    return;
+                };
+                if mesh.index_count == 0 {
+                    return;
+                }
 
-            for &slot in &opaque_slots {
-                let batch = &batches[slot];
-                if batch.instance_count == 0 {
-                    continue;
-                }
-                let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
-                    continue;
-                };
-                if gpu_mesh.index_count == 0 {
-                    continue;
-                }
-                let Some(mat_bg) = self.material_bind_group_cache.get(&batch_keys[slot]) else {
-                    continue;
-                };
                 let skin_slot = (batch.skin_index as usize).min(self.skin_capacity - 1) as u32;
-                let skin_off = skin_slot * (self.skin_stride as u32);
-                let mat_offset = (slot as u32) * (self.material_stride as u32);
-                scene_pass.set_bind_group(0, &self.frame_bind_group, &[skin_off]);
-                scene_pass.set_bind_group(1, mat_bg, &[mat_offset]);
-                scene_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
-                scene_pass
-                    .set_index_buffer(gpu_mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                let skin_off = skin_slot * self.skin_stride as u32;
+                if bound_skin != Some(skin_off) {
+                    pass.set_bind_group(0, &self.frame_bind_group, &[skin_off]);
+                    bound_skin = Some(skin_off);
+                }
+                let slot = frame.batch_slot[index];
+                if bound_material != Some(slot) {
+                    let group = &self.material_bind_group_cache[&frame.keys[slot]];
+                    let offset = slot as u32 * self.material_stride as u32;
+                    pass.set_bind_group(1, group, &[offset]);
+                    bound_material = Some(slot);
+                }
+                // Masked surfaces must retain discard, including paired geometry.
+                let masked = materials
+                    .get(batch.material_id.0 as usize)
+                    .is_some_and(|mat| matches!(mat.alpha_mode, AlphaMode::Mask { .. }));
+                let pose = if mode < 2 && !masked {
+                    pose_cache.and_then(|cache| cache.pose(index))
+                } else {
+                    None
+                };
+                let bound_pipeline_is_prepared = matches!(bound_pipeline, Some((_, true, _)));
+                let pipeline = (mode, pose.is_some(), masked);
+                if bound_pipeline != Some(pipeline) {
+                    let pbr = match pipeline {
+                        (side, _, true) => &self.masked_pipelines[side],
+                        (side, true, _) => &self.pose_pipelines.as_ref().unwrap()[side],
+                        (0, false, _) => &self.pbr_pipeline,
+                        (1, false, _) => &self.pbr_double_sided_pipeline,
+                        _ => &self.pbr_transparent_pipeline,
+                    };
+                    pass.set_pipeline(pbr);
+                    bound_pipeline = Some(pipeline);
+                }
+                // A mesh may appear with different skin slots in the same frame.
+                if let Some(slice) = pose {
+                    pass.set_vertex_buffer(0, slice);
+                } else if bound_mesh != Some(batch.mesh_id) || bound_pipeline_is_prepared {
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                }
+                if bound_mesh != Some(batch.mesh_id) {
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    bound_mesh = Some(batch.mesh_id);
+                }
                 let end = batch.first_instance + batch.instance_count;
-                scene_pass.draw_indexed(0..gpu_mesh.index_count, 0, batch.first_instance..end);
+                pass.draw_indexed(0..mesh.index_count, 0, batch.first_instance..end);
                 draw_calls += 1;
+            };
+            for &index in &frame.opaque {
+                draw(&mut scene_pass, index, 0);
             }
-
-            // 2a-ii. Double-sided opaque PBR batches (cull_mode: None)
-            if !double_sided_slots.is_empty() {
-                scene_pass.set_pipeline(&self.pbr_double_sided_pipeline);
-                for &slot in &double_sided_slots {
-                    let batch = &batches[slot];
-                    if batch.instance_count == 0 {
-                        continue;
-                    }
-                    let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
-                        continue;
-                    };
-                    if gpu_mesh.index_count == 0 {
-                        continue;
-                    }
-                    let Some(mat_bg) = self.material_bind_group_cache.get(&batch_keys[slot]) else {
-                        continue;
-                    };
-                    let skin_slot = (batch.skin_index as usize).min(self.skin_capacity - 1) as u32;
-                    let skin_off = skin_slot * (self.skin_stride as u32);
-                    let mat_offset = (slot as u32) * (self.material_stride as u32);
-                    scene_pass.set_bind_group(0, &self.frame_bind_group, &[skin_off]);
-                    scene_pass.set_bind_group(1, mat_bg, &[mat_offset]);
-                    scene_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
-                    scene_pass.set_index_buffer(
-                        gpu_mesh.index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint32,
-                    );
-                    let end = batch.first_instance + batch.instance_count;
-                    scene_pass.draw_indexed(0..gpu_mesh.index_count, 0, batch.first_instance..end);
-                    draw_calls += 1;
-                }
+            for &index in &frame.double_sided {
+                draw(&mut scene_pass, index, 1);
             }
-
-            // 2b. Back-to-front Transparent PBR batches (depth write OFF, alpha blending ON)
-            if !transparent_slots.is_empty() {
-                scene_pass.set_pipeline(&self.pbr_transparent_pipeline);
-                for &(slot, _) in &transparent_slots {
-                    let batch = &batches[slot];
-                    if batch.instance_count == 0 {
-                        continue;
-                    }
-                    let Some(gpu_mesh) = self.gpu_meshes.get(&batch.mesh_id.0) else {
-                        continue;
-                    };
-                    if gpu_mesh.index_count == 0 {
-                        continue;
-                    }
-                    let Some(mat_bg) = self.material_bind_group_cache.get(&batch_keys[slot]) else {
-                        continue;
-                    };
-                    let skin_slot = (batch.skin_index as usize).min(self.skin_capacity - 1) as u32;
-                    let skin_off = skin_slot * (self.skin_stride as u32);
-                    let mat_offset = (slot as u32) * (self.material_stride as u32);
-                    scene_pass.set_bind_group(0, &self.frame_bind_group, &[skin_off]);
-                    scene_pass.set_bind_group(1, mat_bg, &[mat_offset]);
-                    scene_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
-                    scene_pass.set_index_buffer(
-                        gpu_mesh.index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint32,
-                    );
-                    let end = batch.first_instance + batch.instance_count;
-                    scene_pass.draw_indexed(0..gpu_mesh.index_count, 0, batch.first_instance..end);
-                    draw_calls += 1;
-                }
+            for &(index, _) in &frame.transparent {
+                draw(&mut scene_pass, index, 2);
             }
             // 2c. World-Space Debug Draw LineList overlay (depth-tested)
             if debug_vertex_count >= 2 {
@@ -2024,7 +2476,7 @@ impl PbrRenderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: timing.as_mut().map(|t| t.render(RenderStage::Post)),
                 occlusion_query_set: None,
             });
             post_pass.set_pipeline(&self.post_pipeline);
@@ -2032,7 +2484,13 @@ impl PbrRenderer {
             post_pass.draw(0..3, 0..1);
         }
 
+        if let Some(timing) = timing.as_ref() {
+            timing.resolve(&mut encoder);
+        }
         self.queue.submit(std::iter::once(encoder.finish()));
+        if let Some(timing) = timing {
+            timing.submitted();
+        }
         output.present();
 
         Ok(FrameRenderStats {
@@ -2122,7 +2580,7 @@ fn create_material_buffer(device: &wgpu::Device, stride: u64, capacity: usize) -
 fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("OgreWM Instance Transform Buffer"),
-        size: (size_of::<InstanceData>() * capacity) as u64,
+        size: (size_of::<StreamInstance>() * capacity) as u64,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -2249,10 +2707,175 @@ fn create_post_bind_group(
     })
 }
 
+// Match sample_csm_shadow_pcf, including both tiles in the 15% overlap.
+// The last cascade is also sampled beyond the last nominal split.
+fn shadow_overlaps(
+    depth: f32,
+    extent: [f32; 2],
+    tile: usize,
+    splits: &[f32; SHADOW_CASCADE_COUNT],
+) -> bool {
+    (tile == 0 || depth + extent[1] >= splits[tile - 1] * 0.85)
+        && (tile + 1 == SHADOW_CASCADE_COUNT || depth - extent[0] <= splits[tile])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::renderer::WgpuContext;
+
+    #[test]
+    fn shadow_bounds_include_blend_regions_and_keep_the_last_tile_open() {
+        let tiles = |z| [0, 1, 2].map(|i| shadow_overlaps(z, [1.0, 2.0], i, &[8.0, 22.0, 55.0]));
+        assert_eq!(tiles(4.0), [true, false, false]);
+        assert_eq!(tiles(5.0), [true, true, false]);
+        assert_eq!(tiles(9.0), [true, true, false]);
+        assert_eq!(tiles(10.0), [false, true, false]);
+        assert_eq!(tiles(17.0), [false, true, true]);
+        assert_eq!(tiles(60.0), [false, false, true]);
+    }
+
+    fn batch(id: u32, first: u32) -> InstancedBatch {
+        InstancedBatch {
+            mesh_id: ogre_core::MeshId(first),
+            material_id: ogre_core::MaterialId(id),
+            skin_index: 0,
+            cast_shadows: true,
+            first_instance: first,
+            instance_count: 1,
+        }
+    }
+
+    #[test]
+    fn material_slots_reuse_offsets_and_upload_only_changed_uniforms() {
+        let mut frame = MaterialFrame::default();
+        let mut materials = vec![PbrMaterial::default(); 3];
+        let batches = [batch(0, 0), batch(1, 1), batch(0, 2), batch(2, 3)];
+        let eye = ogre_core::Vec3::ZERO;
+        let size = size_of::<MaterialUniform>();
+        assert_eq!(
+            frame.prepare(&batches, &materials, &[], eye, 256),
+            0..512 + size
+        );
+        assert_eq!(frame.batch_slot, [0, 1, 0, 2]);
+        assert_eq!(frame.keys.len(), 3);
+        assert!(frame
+            .prepare(&batches, &materials, &[], eye, 256)
+            .is_empty());
+        materials[1].roughness = 0.25;
+        assert_eq!(
+            frame.prepare(&batches, &materials, &[], eye, 256),
+            256..256 + size
+        );
+        materials[1].base_color_texture = Some(2);
+        assert_eq!(
+            frame.prepare(&batches, &materials, &[], eye, 256),
+            256..256 + size
+        );
+        // Changing only the texture handle preserves uniform contents but
+        // must select the new texture's bind group on the next draw.
+        materials[1].base_color_texture = Some(5);
+        assert!(frame
+            .prepare(&batches, &materials, &[], eye, 256)
+            .is_empty());
+        assert_eq!(frame.keys[1].0, Some(5));
+
+        // Replacing the GPU buffer invalidates the shadow copy.
+        frame.uniforms.clear();
+        assert_eq!(
+            frame.prepare(&batches, &materials, &[], eye, 256),
+            0..512 + size
+        );
+        assert!(frame.prepare(&[], &materials, &[], eye, 256).is_empty());
+        assert!(frame.batch_slot.is_empty() && frame.opaque.is_empty());
+    }
+
+    #[test]
+    fn tint_regions_preserve_texture_flags_and_invalidate_only_their_uniform() {
+        let mut frame = MaterialFrame::default();
+        let mut materials = vec![PbrMaterial::default(); 2];
+        let batches = [batch(0, 0), batch(1, 1)];
+        let eye = ogre_core::Vec3::ZERO;
+        let size = size_of::<MaterialUniform>();
+        let _ = frame.prepare(&batches, &materials, &[], eye, 256);
+        let mut regions = [[0.; 4]; 4];
+        for cutoff in [0., 0.5] {
+            regions[3] = [0.8, 0.9, 1., cutoff];
+            materials[1].regions = Some(regions);
+            assert_eq!(
+                frame.prepare(&batches, &materials, &[], eye, 256),
+                256..256 + size
+            );
+            let data: MaterialUniform =
+                bytemuck::pod_read_unaligned(&frame.uniforms[256..256 + size]);
+            assert_eq!(
+                data.clearcoat_params[3],
+                64. + material_fallback_mask(&materials[1])
+            );
+            assert_eq!(data.regions, regions);
+            assert!(frame
+                .prepare(&batches, &materials, &[], eye, 256)
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn material_slots_preserve_draw_order_and_share_fallback_handles() {
+        let mut frame = MaterialFrame::default();
+        let mut materials = vec![PbrMaterial::default(); 2];
+        materials[0].double_sided = true;
+        materials[1].alpha_mode = AlphaMode::Blend;
+        let batches = [
+            batch(1, 0),
+            batch(0, 1),
+            batch(u32::MAX, 2),
+            batch(1, 3),
+            batch(100, 4),
+        ];
+        let mut instances = vec![InstanceData::from_cols_array_2d([[0.0; 4]; 4]); 5];
+        instances[0].model_col3[0] = 1.0;
+        instances[3].model_col3[1] = 2.0;
+        let _ = frame.prepare(&batches, &materials, &instances, ogre_core::Vec3::ZERO, 256);
+        assert_eq!(frame.batch_slot, [0, 1, 2, 0, 2]);
+        assert_eq!(frame.opaque, [2, 4]);
+        assert_eq!(frame.double_sided, [1]);
+        assert_eq!(frame.transparent, [(3, 4.0), (0, 1.0)]);
+    }
+
+    #[test]
+    fn material_fallbacks_preserve_normal_scale_and_optional_maps() {
+        let mut material = PbrMaterial {
+            normal_scale: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(material_fallback_mask(&material), 15.0);
+        material.normal_scale = 1.0;
+        assert_eq!(material_fallback_mask(&material), 45.0);
+        material.normal_scale = 0.0;
+        material.normal_texture = Some(0);
+        assert_eq!(material_fallback_mask(&material), 13.0);
+        material.occlusion_texture = Some(1);
+        assert_eq!(material_fallback_mask(&material), 9.0);
+        material.occlusion_texture = None;
+        material.metallic_roughness_texture = Some(2);
+        assert_eq!(material_fallback_mask(&material), 9.0);
+        material.base_color_texture = Some(3);
+        assert_eq!(material_fallback_mask(&material), 8.0);
+        material.emissive_texture = Some(4);
+        assert_eq!(material_fallback_mask(&material), 0.0);
+        material.emissive_texture = material.base_color_texture;
+        assert_eq!(material_fallback_mask(&material), 16.0);
+    }
+
+    #[test]
+    fn mip_filter_preserves_linear_alpha_and_odd_edges() {
+        let bw = [0, 0, 0, 0, 255, 255, 255, 255];
+        assert_eq!(mip_rgba8(&bw, 1, 2, true), [188, 188, 188, 128]);
+        assert_eq!(mip_rgba8(&bw, 2, 1, false), [128; 4]);
+        let mut odd = [0; 3 * 3 * 4];
+        odd[32..].fill(255);
+        assert_eq!(mip_rgba8(&odd, 3, 3, false), [28; 4]);
+    }
 
     #[test]
     fn aligns_uniform_strides_to_256_bytes() {
@@ -2306,7 +2929,33 @@ mod tests {
                 source: wgpu::ShaderSource::Wgsl(DEBUG_WGSL_SOURCE.into()),
             });
 
-        let _ = (shadow_mod, pbr_mod, post_mod, debug_mod);
+        let compute = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Validate shared shadow poses"),
+                source: wgpu::ShaderSource::Wgsl(
+                    format!(
+                        "{}\n{}",
+                        PBR_WGSL_SOURCE,
+                        include_str!("shaders/pre_skin.wgsl")
+                    )
+                    .into(),
+                ),
+            });
+        let animated = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Validate animated instancing"),
+                source: wgpu::ShaderSource::Wgsl(
+                    format!(
+                        "{}\n{}",
+                        PBR_WGSL_SOURCE,
+                        include_str!("shaders/animated.wgsl")
+                    )
+                    .into(),
+                ),
+            });
+        let _ = (shadow_mod, pbr_mod, post_mod, debug_mod, compute, animated);
         let validation_err = pollster::block_on(ctx.device.pop_error_scope());
         assert!(
             validation_err.is_none(),

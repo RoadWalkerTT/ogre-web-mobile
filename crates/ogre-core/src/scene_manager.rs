@@ -2,7 +2,7 @@ use crate::camera::{Camera, CameraHandle, ProjectionType};
 use crate::entity::{Entity, EntityHandle, LodLevel, MaterialId, MeshId};
 use crate::error::CoreError;
 use crate::frustum::{Aabb, Frustum, Ray};
-use crate::light::{Light, LightHandle};
+use crate::light::{Light, LightHandle, LightType};
 use crate::math::{Mat4, Vec3};
 use crate::scene_node::{NodeHandle, TransformStorage};
 
@@ -44,7 +44,8 @@ pub struct SceneManager {
     entity_generations: Vec<u32>,
     cameras: Vec<Option<Camera>>,
     camera_generations: Vec<u32>,
-    lights: Vec<Light>,
+    // None retains the initial fallback. Some(empty) explicitly disables direct light.
+    lights: Option<Vec<Light>>,
     ambient_light: Vec3,
     active_camera: Option<CameraHandle>,
     frustum_culling_enabled: bool,
@@ -60,7 +61,7 @@ impl SceneManager {
             entity_generations: Vec::new(),
             cameras: Vec::new(),
             camera_generations: Vec::new(),
-            lights: Vec::new(),
+            lights: None,
             ambient_light: Vec3::splat(0.15),
             active_camera: None,
             frustum_culling_enabled: true,
@@ -318,25 +319,71 @@ impl SceneManager {
         }
         if let Some(handle) = self.active_camera {
             if let Ok(cam) = self.camera_mut(handle) {
-                if let ProjectionType::Perspective {
-                    aspect_ratio: ref mut ratio,
-                    ..
-                } = cam.projection
-                {
-                    *ratio = aspect_ratio.clamp(0.001, 100.0);
+                match &mut cam.projection {
+                    ProjectionType::Perspective {
+                        aspect_ratio: ratio,
+                        ..
+                    }
+                    | ProjectionType::ShiftedPerspective {
+                        aspect_ratio: ratio,
+                        ..
+                    } => {
+                        *ratio = aspect_ratio.clamp(0.001, 100.0);
+                    }
+                    ProjectionType::Orthographic { .. } => {}
                 }
             }
         }
     }
 
     pub fn create_light(&mut self, light: Light) -> LightHandle {
-        let index = self.lights.len() as u32;
-        self.lights.push(light);
+        let lights = self.lights.get_or_insert_with(Vec::new);
+        let index = lights.len() as u32;
+        lights.push(light);
         LightHandle::new(index, 0)
     }
 
     pub fn lights(&self) -> &[Light] {
-        &self.lights
+        self.lights.as_deref().unwrap_or_default()
+    }
+
+    /// Only an untouched scene receives the renderer's default directional light.
+    pub fn uses_default_light(&self) -> bool {
+        self.lights.is_none()
+    }
+
+    /// Replace the directional/point lights from packed `[xyz, rgb, intensity, range]` rows.
+    /// Zero range denotes a direction and positive range denotes a position.
+    /// Validate the entire batch first, then reuse existing slots and names.
+    pub fn set_lights_packed(&mut self, data: &[f32]) -> bool {
+        let rows = data.chunks_exact(8);
+        if !rows.remainder().is_empty()
+            || rows.clone().any(|d| {
+                !d.iter().all(|v| v.is_finite())
+                    || d[3..].iter().any(|&v| v < 0.0)
+                    || (d[7] == 0.0 && d[6] > 0.0 && Vec3::from_slice(d).try_normalize().is_none())
+            })
+        {
+            return false;
+        }
+        let lights = self.lights.get_or_insert_with(Vec::new);
+        lights.resize_with(rows.len(), || {
+            Light::directional("", Vec3::NEG_Y, Vec3::ZERO, 0.0)
+        });
+        for (light, d) in lights.iter_mut().zip(rows) {
+            light.color = Vec3::from_slice(&d[3..]);
+            light.intensity = d[6];
+            if d[7] == 0.0 {
+                light.light_type = LightType::Directional;
+                light.position = Vec3::ZERO;
+                light.direction = Vec3::from_slice(d).try_normalize().unwrap_or(Vec3::NEG_Y);
+            } else {
+                light.light_type = LightType::Point { range: d[7] };
+                light.position = Vec3::from_slice(d);
+                light.direction = Vec3::ZERO;
+            }
+        }
+        true
     }
 
     pub fn set_ambient_light(&mut self, color: Vec3) {
@@ -533,8 +580,21 @@ impl SceneManager {
     /// Casts a ray through normalized screen coordinates (`norm_x, norm_y in [0, 1]`)
     /// from the active camera and returns the closest hit entity.
     pub fn pick_entity_at_screen(&mut self, norm_x: f32, norm_y: f32) -> Option<RayHit> {
-        let ray = self.active_camera()?.screen_point_to_ray(norm_x, norm_y);
-        self.pick_entity_by_ray(ray)
+        if !(0.0..=1.0).contains(&norm_x) || !(0.0..=1.0).contains(&norm_y) {
+            return None;
+        }
+        let camera = self.active_camera()?;
+        let ray = camera.screen_point_to_ray(norm_x, norm_y);
+        let z_far = match camera.projection {
+            ProjectionType::Perspective { z_far, .. }
+            | ProjectionType::ShiftedPerspective { z_far, .. }
+            | ProjectionType::Orthographic { z_far, .. } => z_far,
+        };
+        // The ray begins on the near plane. Limit its length by camera depth,
+        // not world distance along an oblique ray at the edge of the screen.
+        let view = camera.view_matrix();
+        let hit = self.pick_entity_by_ray(ray)?;
+        (-view.transform_point3(hit.point).z <= z_far).then_some(hit)
     }
 }
 
@@ -586,6 +646,79 @@ mod tests {
         assert_eq!(visible.len(), 1);
         assert_eq!(sm.last_culling_stats().total_entities, 2);
         assert_eq!(sm.last_culling_stats().culled_entities, 1);
+    }
+
+    #[test]
+    fn lens_shift_and_clipping_match_rendering_culling_and_edge_picks() {
+        let mut sm = SceneManager::new("Edge");
+        sm.create_camera("Camera", 1.0);
+        let node = sm
+            .create_scene_node(sm.root_scene_node(), "Target")
+            .unwrap();
+        let entity = sm.create_entity("Cube", MeshId(0), MaterialId(0));
+        sm.attach_entity_to_node(entity, node).unwrap();
+        let cam = sm.active_camera_mut().unwrap();
+        cam.position = Vec3::ZERO;
+        cam.target = Vec3::NEG_Z;
+        for (aspect, depth, fov) in [
+            (16. / 9., 5., 1.1_f32),
+            (9. / 16., 5., 1.1),
+            (2., 0.13, 0.42),
+        ] {
+            // Without the horizontal shift this target would lie beyond the right edge.
+            let half_height = depth * (0.5 * fov).tan();
+            let position = Vec3::new(1.26 * aspect * half_height, 0.66 * half_height, -depth);
+            sm.nodes_mut().set_position(node, position).unwrap();
+            sm.nodes_mut()
+                .set_scale(node, Vec3::splat(half_height * 0.03))
+                .unwrap();
+            sm.update_scene_graph();
+            let cam = sm.active_camera_mut().unwrap();
+            assert!(cam.set_perspective(fov, 0.01, depth * 1.1, [-0.3, 0.2]));
+            sm.update_active_camera_aspect(aspect);
+            let vp = sm.active_camera().unwrap().view_projection_matrix();
+            let ndc = vp.project_point3(position);
+            assert!((ndc.x - 0.96).abs() < 1e-5 && (ndc.y - 0.86).abs() < 1e-5);
+            assert_eq!(sm.collect_visible_renderables().len(), 1);
+            assert_eq!(sm.pick_entity_at_screen(0.98, 0.07).unwrap().entity, entity);
+            assert!(sm.pick_entity_at_screen(0.5, 0.5).is_none());
+            for (near, far) in [(0.01, depth * 0.8), (depth * 1.2, depth * 2.)] {
+                assert!(sm.active_camera_mut().unwrap().set_perspective(
+                    fov,
+                    near,
+                    far,
+                    [-0.3, 0.2]
+                ));
+                assert!(sm.collect_visible_renderables().is_empty());
+                assert!(sm.pick_entity_at_screen(0.98, 0.07).is_none());
+            }
+            let cam = sm.active_camera_mut().unwrap();
+            assert!(cam.set_perspective(fov, 0.01, depth * 1.1, [0.; 2]));
+            let lens = cam.projection;
+            assert!(!cam.set_perspective(fov, 1., 0.1, [0.; 2]));
+            assert!(!cam.set_perspective(f32::NAN, 0.1, 1., [0.; 2]));
+            assert_eq!(cam.projection, lens);
+            assert!(sm.collect_visible_renderables().is_empty());
+        }
+    }
+
+    #[test]
+    fn packed_lights_are_validated_before_replacing_the_scene() {
+        let mut sm = SceneManager::new("Lights");
+        assert!(sm.set_lights_packed(&[0., -2., 0., 1., 0.5, 0.3, 2., 0.]));
+        assert_eq!(sm.lights()[0].direction, Vec3::NEG_Y);
+        assert!(!sm.set_lights_packed(&[0.; 7]));
+        assert!(!sm.set_lights_packed(&[0., 0., 0., 1., 1., 1., 1., 0.]));
+        assert!(!sm.set_lights_packed(&[f32::NAN; 8]));
+        assert_eq!(sm.lights()[0].intensity, 2.);
+        assert!(sm.set_lights_packed(&[3., 4., 5., 0., 1., 1., 3., 42.]));
+        let point = &sm.lights()[0];
+        assert_eq!(point.light_type, LightType::Point { range: 42. });
+        assert_eq!(point.position, Vec3::new(3., 4., 5.));
+        assert!(sm.set_lights_packed(&[0.; 8]));
+        assert_eq!(sm.lights()[0].light_type, LightType::Directional);
+        assert!(sm.set_lights_packed(&[]));
+        assert!(sm.lights().is_empty());
     }
 
     #[test]

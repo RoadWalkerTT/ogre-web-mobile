@@ -1,5 +1,6 @@
 import type {
   CompositorOptions,
+  EngineOptions,
   WasmEngineBridge,
   WasmModuleExports,
 } from "../types.js";
@@ -22,7 +23,7 @@ export interface WorkerScopeLike {
   cancelAnimationFrame?: (id: number) => void;
 }
 
-export interface OgreWorkerHostOptions {
+export interface OgreWorkerHostOptions extends Pick<EngineOptions, "wasmBytes"> {
   loadWebGpuWasm?: () => Promise<WasmModuleExports>;
   loadWebGlWasm?: () => Promise<WasmModuleExports>;
   /** Optional adapter probe override for deterministic tests; defaults to `probeBrowserWebGpuAdapter`. */
@@ -210,7 +211,9 @@ export function attachOgreWorkerHost(
               if (state !== "initializing" || myGen !== initGeneration) {
                 return;
               }
-              await mod.default();
+              const bytes = options.wasmBytes?.[step.backend];
+              if (bytes === undefined) await mod.default();
+              else await mod.default({ module_or_path: bytes });
               if (state !== "initializing" || myGen !== initGeneration) {
                 return;
               }

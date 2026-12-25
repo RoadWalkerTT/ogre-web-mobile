@@ -199,6 +199,40 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
     assert.equal(cancelled, true);
   });
 
+  it("bounds the WebGPU loop and ignores a completed fence from an old loop", async () => {
+    const completions: Array<() => void> = [];
+    const frames: FrameRequestCallback[] = [];
+    const queue = { onSubmittedWorkDone: () => new Promise<void>(done => completions.push(done)) };
+    const canvas = { getContext: () => ({ getConfiguration: () => ({ device: { queue } }) }) } as unknown as HTMLCanvasElement;
+    const wasmEngine = Object.assign(new InMemoryEngineBridge("pacing", 640, 360), {
+      backend_name: () => "webgpu",
+    });
+    const root = new OgreRoot({ canvas, wasmEngine });
+    const raf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = cb => frames.push(cb);
+    try {
+      const seen: number[] = [];
+      root.startRenderingLoop(frame => seen.push(frame.frameIndex));
+      frames.shift()!(16);
+      frames.shift()!(32);
+      assert.equal(frames.length, 0);
+      root.stopRenderingLoop();
+      root.startRenderingLoop(frame => seen.push(-frame.frameIndex));
+      completions.shift()!();
+      await new Promise<void>(done => setImmediate(done));
+      for (const tick of frames.splice(0)) tick(48);
+      assert.deepEqual(seen, [1, 2, -3]);
+      root.dispose();
+      for (const complete of completions) complete();
+      await new Promise<void>(done => setImmediate(done));
+      for (const tick of frames) tick(64);
+      assert.deepEqual(seen, [1, 2, -3]);
+    } finally {
+      globalThis.requestAnimationFrame = raf;
+      root.dispose();
+    }
+  });
+
   it("stops loop immediately when stopRenderingLoop() is called inside onFrame and disposes idempotently", () => {
     let freeCalls = 0;
     const bridge = new InMemoryEngineBridge("LifecycleTest", 640, 360);

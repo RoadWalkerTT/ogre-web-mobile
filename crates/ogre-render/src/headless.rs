@@ -2,17 +2,16 @@ use crate::backend::RenderConfig;
 use crate::compositor::CompositorConfig;
 use crate::error::RenderError;
 use crate::ibl::GpuIblResources;
-use crate::pipeline::{align_up, GpuMesh, GpuTexture};
+use crate::pipeline::{align_up, stream_layouts, GpuMesh, GpuTexture, StreamInstance};
 use crate::renderer::{
-    InstanceData, RenderQueue, WgpuContext, PBR_WGSL_SOURCE, POSTPROCESS_WGSL_SOURCE,
-    SHADOW_WGSL_SOURCE,
+    RenderQueue, WgpuContext, PBR_WGSL_SOURCE, POSTPROCESS_WGSL_SOURCE, SHADOW_WGSL_SOURCE,
 };
 use crate::uniforms::{
     compute_csm_light_vps, CameraUniform, CompositorUniform, LightArrayUniform, MaterialUniform,
     ShadowCascadeUniform, SkinUniform, SHADOW_ATLAS_HEIGHT, SHADOW_ATLAS_WIDTH,
     SHADOW_CASCADE_COUNT, SHADOW_TILE_SIZE,
 };
-use ogre_assets::{MeshData, PbrMaterial, TextureData, Vertex};
+use ogre_assets::{MeshData, PbrMaterial, TextureData};
 use ogre_core::{Camera, LightType, Mat4, SceneManager};
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -229,7 +228,7 @@ pub async fn render_offscreen_rgba_multi_skin(
         .or_else(|| scene.lights().first());
     let (cascade_vps, cascade_splits) = compute_csm_light_vps(active_cam, primary_dir_light);
     let cam_u = CameraUniform::from_camera(active_cam, cascade_vps, cascade_splits);
-    let light_u = LightArrayUniform::from_scene(scene.lights(), scene.ambient_light(), &compositor);
+    let light_u = LightArrayUniform::from_scene_manager(scene, &compositor);
     let post_u = CompositorUniform::from_config(&compositor, w, h, out_format.is_srgb());
 
     let align = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(256));
@@ -319,12 +318,19 @@ pub async fn render_offscreen_rgba_multi_skin(
     let inst_cap = instances.len().max(1);
     let inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("InstBuf"),
-        size: (size_of::<InstanceData>() * inst_cap) as u64,
+        size: (size_of::<StreamInstance>() * inst_cap) as u64,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     if !instances.is_empty() {
-        queue.write_buffer(&inst_buf, 0, bytemuck::cast_slice(instances));
+        let data: Vec<_> = instances
+            .iter()
+            .map(|&transform| StreamInstance {
+                transform,
+                blend: [0.; 12],
+            })
+            .collect();
+        queue.write_buffer(&inst_buf, 0, bytemuck::cast_slice(&data));
     }
 
     let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -607,63 +613,7 @@ pub async fn render_offscreen_rgba_multi_skin(
         ],
     });
 
-    let vertex_layout = wgpu::VertexBufferLayout {
-        array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &[
-            wgpu::VertexAttribute {
-                offset: 0,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Float32x3,
-            },
-            wgpu::VertexAttribute {
-                offset: 12,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Float32x3,
-            },
-            wgpu::VertexAttribute {
-                offset: 24,
-                shader_location: 2,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-            wgpu::VertexAttribute {
-                offset: 32,
-                shader_location: 3,
-                format: wgpu::VertexFormat::Uint16x4,
-            },
-            wgpu::VertexAttribute {
-                offset: 40,
-                shader_location: 4,
-                format: wgpu::VertexFormat::Float32x4,
-            },
-        ],
-    };
-    let inst_layout = wgpu::VertexBufferLayout {
-        array_stride: size_of::<InstanceData>() as wgpu::BufferAddress,
-        step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &[
-            wgpu::VertexAttribute {
-                offset: 0,
-                shader_location: 5,
-                format: wgpu::VertexFormat::Float32x4,
-            },
-            wgpu::VertexAttribute {
-                offset: 16,
-                shader_location: 6,
-                format: wgpu::VertexFormat::Float32x4,
-            },
-            wgpu::VertexAttribute {
-                offset: 32,
-                shader_location: 7,
-                format: wgpu::VertexFormat::Float32x4,
-            },
-            wgpu::VertexAttribute {
-                offset: 48,
-                shader_location: 8,
-                format: wgpu::VertexFormat::Float32x4,
-            },
-        ],
-    };
+    let (vertex_layout, inst_layout) = stream_layouts();
 
     let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
@@ -849,7 +799,7 @@ pub async fn render_offscreen_rgba_multi_skin(
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
 
-    if compositor.shadows_enabled && !batches.is_empty() {
+    if light_u.shadow_params[0] > 0.0 && !batches.is_empty() {
         let mut sp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
             color_attachments: &[],
@@ -1129,6 +1079,230 @@ mod tests {
             bright_frame.mean_luma() > green_frame.mean_luma(),
             "expected higher Compositor exposure to increase rendered luminance"
         );
+    }
+
+    #[test]
+    fn gpu_region_tint_and_disabled_cutoff_share_the_same_mesh() {
+        let mut scene = SceneManager::new("Region tint");
+        scene.create_camera("Camera", 1.0);
+        let camera = scene.active_camera_mut().unwrap();
+        camera.position = Vec3::Z * 3.0;
+        camera.target = Vec3::ZERO;
+        assert!(scene.set_lights_packed(&[0., 0., -1., 1., 1., 1., 2., 0.]));
+        let node = scene
+            .create_scene_node(scene.root_scene_node(), "Node")
+            .unwrap();
+        let cube = scene.create_entity("Cube", MeshId(0), MaterialId(0));
+        scene.attach_entity_to_node(cube, node).unwrap();
+        let config = RenderConfig {
+            width: 64,
+            height: 64,
+            ..Default::default()
+        };
+        // The default vertex RGB (1, 1, 1) selects the midpoint of the soft
+        // edge of region 1 when its cutoff is 1. Other regions stay red.
+        let meshes = [MeshData::unit_cube("Cube")];
+        for cutoff in [0., 1.] {
+            let mut regions = [[1., 0., 0., 1.]; 4];
+            regions[0] = [0., 2., 0., cutoff];
+            let frame = pollster::block_on(render_offscreen_rgba(
+                &config,
+                &mut scene,
+                &meshes,
+                &[PbrMaterial {
+                    base_color: [0., 0., 0., 1.],
+                    regions: Some(regions),
+                    ..Default::default()
+                }],
+                &[],
+                CompositorConfig::default(),
+            ));
+            let frame = match frame {
+                Err(_) if std::env::var_os("OGRE_REQUIRE_GPU_TESTS").is_none() => return,
+                result => result.unwrap(),
+            };
+            let pixel = frame.pixel(32, 32);
+            if cutoff == 0. {
+                assert!(
+                    pixel[1].abs_diff(pixel[0]) < 10,
+                    "expected neutral, got {pixel:?}"
+                );
+            } else {
+                assert!(
+                    pixel[1] > pixel[0].saturating_add(30),
+                    "expected green, got {pixel:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_lens_renders_the_picked_cube_at_the_same_pixel() {
+        let mut scene = SceneManager::new("Shifted lens");
+        scene.create_camera("Camera", 1.0);
+        let camera = scene.active_camera_mut().unwrap();
+        camera.position = Vec3::Z * 4.0;
+        assert!(camera.set_perspective(1.0, 0.05, 5.0, [0.75, 0.5]));
+        assert!(scene.set_lights_packed(&[0., 0., -1., 1., 1., 1., 2., 0.]));
+        let node = scene
+            .create_scene_node(scene.root_scene_node(), "Node")
+            .unwrap();
+        let cube = scene.create_entity("Cube", MeshId(0), MaterialId(0));
+        scene.attach_entity_to_node(cube, node).unwrap();
+        let config = RenderConfig {
+            width: 128,
+            height: 64,
+            ..Default::default()
+        };
+        let frame = pollster::block_on(render_offscreen_rgba(
+            &config,
+            &mut scene,
+            &[MeshData::unit_cube("Cube")],
+            &[PbrMaterial {
+                base_color: [0.03, 0.9, 0.04, 1.],
+                ..Default::default()
+            }],
+            &[],
+            CompositorConfig::default(),
+        ));
+        let frame = match frame {
+            Err(_) if std::env::var_os("OGRE_REQUIRE_GPU_TESTS").is_none() => return,
+            result => result.unwrap(),
+        };
+        let pixel = frame.pixel(112, 16);
+        assert!(
+            pixel[1] > pixel[0].saturating_add(30),
+            "expected green at shifted centre, got {pixel:?}"
+        );
+        assert_eq!(
+            scene.pick_entity_at_screen(0.875, 0.25).unwrap().entity,
+            cube
+        );
+        assert!(scene.pick_entity_at_screen(0.5, 0.5).is_none());
+
+        // Clearing the direct lights must not reintroduce the startup fallback.
+        assert!(scene.set_lights_packed(&[]));
+        scene.set_ambient_light(Vec3::ZERO);
+        let dark = pollster::block_on(render_offscreen_rgba(
+            &config,
+            &mut scene,
+            &[MeshData::unit_cube("Cube")],
+            &[PbrMaterial::default()],
+            &[],
+            CompositorConfig {
+                ibl_intensity: 0.0,
+                ..Default::default()
+            },
+        ))
+        .unwrap()
+        .pixel(112, 16);
+        assert!(dark[..3].iter().all(|&v| v <= 2), "unlit pixel {dark:?}");
+    }
+
+    #[test]
+    fn gpu_packed_orm_matches_linear_material_factors() {
+        let mut sm = SceneManager::new("Linear ORM");
+        sm.create_camera("Camera", 1.);
+        sm.active_camera_mut().unwrap().position = Vec3::Z * 3.;
+        sm.create_light(Light::directional("Key", Vec3::NEG_Z, Vec3::ONE, 1.));
+        let node = sm.create_scene_node(sm.root_scene_node(), "Model").unwrap();
+        let cube = sm.create_entity("Cube", MeshId(0), MaterialId(0));
+        sm.attach_entity_to_node(cube, node).unwrap();
+        let mesh = [MeshData::unit_cube("Cube")];
+        let cfg = RenderConfig {
+            width: 64,
+            height: 64,
+            ..Default::default()
+        };
+        let mut render = |mapped: bool, ao: u8, metallic: u8, roughness: u8| {
+            let material = PbrMaterial {
+                base_color: [0.5, 0.15, 0.04, 1.],
+                metallic: if mapped {
+                    1.
+                } else {
+                    f32::from(metallic) / 255.
+                },
+                roughness: if mapped {
+                    1.
+                } else {
+                    f32::from(roughness) / 255.
+                },
+                metallic_roughness_texture: mapped.then_some(0),
+                occlusion_texture: mapped.then_some(0),
+                ..Default::default()
+            };
+            let texture = TextureData::solid_rgba("ORM", [ao, roughness, metallic, 255], false);
+            sm.set_ambient_light(Vec3::splat(0.6));
+            pollster::block_on(render_offscreen_rgba(
+                &cfg,
+                &mut sm,
+                &mesh,
+                &[material],
+                &[texture],
+                CompositorConfig {
+                    ibl_intensity: 0.,
+                    ..Default::default()
+                },
+            ))
+            .map(|frame| frame.pixel(32, 32))
+        };
+        let scalar = match render(false, 255, 73, 172) {
+            Err(_) if std::env::var_os("OGRE_REQUIRE_GPU_TESTS").is_none() => return,
+            result => result.unwrap(),
+        };
+        let packed = render(true, 255, 73, 172).unwrap();
+        assert!(packed.iter().zip(scalar).all(|(x, y)| x.abs_diff(y) <= 2));
+        let occluded = render(true, 0, 73, 172).unwrap();
+        assert!(packed[0] > occluded[0] + 5, "{packed:?} vs {occluded:?}");
+    }
+
+    #[test]
+    fn gpu_preserves_shading_when_switching_model_units() {
+        let mut sm = SceneManager::new("Scaled normals");
+        sm.create_camera("Cam", 1.0);
+        sm.active_camera_mut().unwrap().position = Vec3::Z * 3.;
+        sm.create_light(Light::directional("Key", Vec3::NEG_Z, Vec3::ONE, 1.));
+        let node = sm.create_scene_node(sm.root_scene_node(), "Model").unwrap();
+        let entity = sm.create_entity("Cube", MeshId(0), MaterialId(0));
+        sm.attach_entity_to_node(entity, node).unwrap();
+        let cfg = RenderConfig {
+            width: 64,
+            height: 64,
+            ..Default::default()
+        };
+        let mut render = |scale: f32| {
+            let mut cube = MeshData::unit_cube("Cube");
+            for vertex in &mut cube.vertices {
+                for x in &mut vertex.position {
+                    *x /= scale;
+                }
+            }
+            sm.nodes_mut().set_scale(node, Vec3::splat(scale)).unwrap();
+            pollster::block_on(render_offscreen_rgba(
+                &cfg,
+                &mut sm,
+                &[cube],
+                &[PbrMaterial {
+                    base_color: [0.05, 0.8, 0.1, 1.],
+                    ..Default::default()
+                }],
+                &[],
+                CompositorConfig::default(),
+            ))
+            .map(|frame| frame.pixel(32, 32))
+        };
+        let reference = match render(1.) {
+            Err(_) if std::env::var_os("OGRE_REQUIRE_GPU_TESTS").is_none() => return,
+            result => result.unwrap(),
+        };
+        assert!(reference[1] > reference[0] + 30);
+        for scale in [0.01, 0.006] {
+            let pixel = render(scale).unwrap();
+            assert!(
+                pixel.iter().zip(reference).all(|(a, b)| a.abs_diff(b) <= 2),
+                "scale={scale} got {pixel:?}, expected {reference:?}"
+            );
+        }
     }
 
     #[test]

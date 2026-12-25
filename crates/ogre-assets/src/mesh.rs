@@ -137,15 +137,25 @@ impl MeshData {
 
     /// Evaluates weighted morph target blend shapes into a GPU-uploadable [`MeshData`].
     pub fn evaluate_morphed(&self, weights: &[f32]) -> Self {
-        if self.morph_targets.is_empty() || weights.is_empty() {
-            return self.clone();
+        Self {
+            vertices: self.morphed_vertices(weights),
+            indices: self.indices.clone(),
+            name: self.name.clone(),
+            morph_targets: self.morph_targets.clone(),
         }
-        let mut out = self.clone();
+    }
+
+    /// Deform without duplicating index data or target arrays.
+    pub fn morphed_vertices(&self, weights: &[f32]) -> Vec<Vertex> {
+        if self.morph_targets.is_empty() || weights.is_empty() {
+            return self.vertices.clone();
+        }
+        let mut out = self.vertices.clone();
         for (target, &weight) in self.morph_targets.iter().zip(weights.iter()) {
             if !weight.is_finite() || weight.abs() < 1e-6 {
                 continue;
             }
-            for (i, v) in out.vertices.iter_mut().enumerate() {
+            for (i, v) in out.iter_mut().enumerate() {
                 if let Some(dp) = target.position_deltas.get(i) {
                     v.position[0] += dp[0] * weight;
                     v.position[1] += dp[1] * weight;
@@ -158,7 +168,7 @@ impl MeshData {
                 }
             }
         }
-        for v in &mut out.vertices {
+        for v in &mut out {
             let len =
                 (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2])
                     .sqrt();

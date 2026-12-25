@@ -15,6 +15,14 @@ pub enum ProjectionType {
         z_near: f32,
         z_far: f32,
     },
+    /// Optical axis offset in normalized device coordinates (right and up positive).
+    ShiftedPerspective {
+        fov_y_radians: f32,
+        aspect_ratio: f32,
+        z_near: f32,
+        z_far: f32,
+        lens_shift: [f32; 2],
+    },
     Orthographic {
         left: f32,
         right: f32,
@@ -50,6 +58,53 @@ impl Camera {
         }
     }
 
+    /// Adjusts the lens without changing the viewport aspect ratio. Shifts move
+    /// the optical axis in NDC, so +1 places it at the right or top edge.
+    /// Invalid or singular projections leave the previous lens intact.
+    pub fn set_perspective(
+        &mut self,
+        fov_y_radians: f32,
+        z_near: f32,
+        z_far: f32,
+        lens_shift: [f32; 2],
+    ) -> bool {
+        let aspect_ratio = match self.projection {
+            ProjectionType::Perspective { aspect_ratio, .. }
+            | ProjectionType::ShiftedPerspective { aspect_ratio, .. } => aspect_ratio,
+            ProjectionType::Orthographic { .. } => return false,
+        };
+        if !(0.0 < fov_y_radians
+            && fov_y_radians < std::f32::consts::PI
+            && 0.0 < z_near
+            && z_near < z_far
+            && z_far.is_finite()
+            && lens_shift.iter().all(|v| v.is_finite()))
+        {
+            return false;
+        }
+        let matrix = perspective_rh_wgpu(fov_y_radians, aspect_ratio, z_near, z_far);
+        if !matrix.is_finite() || !matrix.inverse().is_finite() {
+            return false;
+        }
+        self.projection = if lens_shift == [0.0; 2] {
+            ProjectionType::Perspective {
+                fov_y_radians,
+                aspect_ratio,
+                z_near,
+                z_far,
+            }
+        } else {
+            ProjectionType::ShiftedPerspective {
+                fov_y_radians,
+                aspect_ratio,
+                z_near,
+                z_far,
+                lens_shift,
+            }
+        };
+        true
+    }
+
     pub fn view_matrix(&self) -> Mat4 {
         let diff = self.target - self.position;
         let (target, dir) = if diff.length_squared() > 1e-8 {
@@ -76,6 +131,19 @@ impl Camera {
                 z_near,
                 z_far,
             } => perspective_rh_wgpu(fov_y_radians, aspect_ratio, z_near, z_far),
+            ProjectionType::ShiftedPerspective {
+                fov_y_radians,
+                aspect_ratio,
+                z_near,
+                z_far,
+                lens_shift,
+            } => {
+                let mut p = perspective_rh_wgpu(fov_y_radians, aspect_ratio, z_near, z_far);
+                // clip.w = -view.z, so x/y += shift * clip.w.
+                p.z_axis.x = -lens_shift[0];
+                p.z_axis.y = -lens_shift[1];
+                p
+            }
             ProjectionType::Orthographic {
                 left,
                 right,
@@ -101,17 +169,9 @@ impl Camera {
         let near_h = inv_vp * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
         let far_h = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
 
-        let near_p = if near_h.w.abs() > 1e-6 {
-            near_h.truncate() / near_h.w
-        } else {
-            self.position
-        };
-        let far_p = if far_h.w.abs() > 1e-6 {
-            far_h.truncate() / far_h.w
-        } else {
-            self.target
-        };
-        Ray::new(near_p, far_p - near_p)
+        let near_p = near_h.truncate() / near_h.w;
+        // Avoid dividing by a far-plane w that can round to zero on long lenses.
+        Ray::new(near_p, far_h.truncate() - near_p * far_h.w)
     }
 }
 

@@ -32,7 +32,9 @@ export {
 } from "./wasm-bridge.js";
 export type { WebBackendLoaderStep } from "./wasm-bridge.js";
 export type {
+  CameraPerspective,
   CompositorOptions,
+  SceneLight,
   EngineOptions,
   EnvironmentPresetName,
   FrameStats,

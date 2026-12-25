@@ -154,7 +154,7 @@ impl ModelUniform {
     }
 }
 
-/// 16-byte aligned PBR material uniform (`64 bytes`, WebGL 2 compliant).
+/// 16-byte aligned PBR material uniform (`208 bytes`, WebGL 2 compliant).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct MaterialUniform {
@@ -162,8 +162,10 @@ pub struct MaterialUniform {
     pub emissive_metallic: [f32; 4],
     /// x = roughness, y = normal_scale, z = occlusion_strength, w = alpha_cutoff (< 0 disabled)
     pub pbr_params: [f32; 4],
-    /// x = clearcoat, y = clearcoat_roughness, z = double_sided (0/1), w = unused
+    /// x = clearcoat, y = clearcoat_roughness, z = double_sided (0/1), w = texture flags (bits 0..5) and region mode (bit 6)
     pub clearcoat_params: [f32; 4],
+    pub regions: [[f32; 4]; 4],
+    pub layers: [[f32; 4]; 5],
 }
 
 impl MaterialUniform {
@@ -190,8 +192,10 @@ impl MaterialUniform {
                 mat.clearcoat.clamp(0.0, 1.0),
                 mat.clearcoat_roughness.clamp(0.04, 1.0),
                 if mat.double_sided { 1.0 } else { 0.0 },
-                0.0,
+                if mat.regions.is_some() { 64.0 } else { 0.0 },
             ],
+            regions: mat.regions.unwrap_or_default(),
+            layers: mat.layers.unwrap_or_default(),
         }
     }
 }
@@ -233,7 +237,29 @@ pub struct LightArrayUniform {
 }
 
 impl LightArrayUniform {
+    /// Legacy slice-only API retains the default light when no lights are supplied.
     pub fn from_scene(lights: &[Light], ambient: Vec3, compositor: &CompositorConfig) -> Self {
+        Self::from_lights(lights, ambient, compositor, true)
+    }
+
+    pub fn from_scene_manager(
+        scene: &ogre_core::SceneManager,
+        compositor: &CompositorConfig,
+    ) -> Self {
+        Self::from_lights(
+            scene.lights(),
+            scene.ambient_light(),
+            compositor,
+            scene.uses_default_light(),
+        )
+    }
+
+    fn from_lights(
+        lights: &[Light],
+        ambient: Vec3,
+        compositor: &CompositorConfig,
+        use_default_light: bool,
+    ) -> Self {
         let mut entries = [GpuLight::default(); MAX_LIGHTS];
         let mut count = 0usize;
 
@@ -270,7 +296,7 @@ impl LightArrayUniform {
             count += 1;
         }
 
-        if count == 0 {
+        if count == 0 && use_default_light {
             entries[0] = GpuLight {
                 pos_type: [0.0, 0.0, 0.0, 0.0],
                 dir_range: [-0.5, -1.0, -0.4, 0.0],
@@ -284,7 +310,11 @@ impl LightArrayUniform {
             lights: entries,
             ambient_count: [ambient.x, ambient.y, ambient.z, count as f32],
             shadow_params: [
-                if compositor.shadows_enabled { 1.0 } else { 0.0 },
+                if compositor.shadows_enabled && count > 0 {
+                    1.0
+                } else {
+                    0.0
+                },
                 0.0025,
                 compositor.ibl_intensity,
                 (compositor.environment as u32) as f32,
@@ -337,12 +367,33 @@ mod tests {
         assert_eq!(size_of::<CameraUniform>() % 16, 0);
         assert_eq!(size_of::<ShadowCascadeUniform>() % 16, 0);
         assert_eq!(size_of::<ModelUniform>() % 16, 0);
-        assert_eq!(size_of::<MaterialUniform>() % 16, 0);
+        assert_eq!(size_of::<MaterialUniform>(), 208);
+        assert_eq!(std::mem::offset_of!(MaterialUniform, regions), 64);
         assert_eq!(size_of::<GpuLight>() % 16, 0);
         assert_eq!(size_of::<LightArrayUniform>() % 16, 0);
         assert_eq!(size_of::<CompositorUniform>() % 16, 0);
         assert_eq!(size_of::<SkinUniform>() % 16, 0);
         assert!(size_of::<SkinUniform>() <= 16_384);
+    }
+
+    #[test]
+    fn clearing_lights_suppresses_the_default_until_new_lights_are_set() {
+        let mut scene = ogre_core::SceneManager::new("Lights");
+        let cfg = CompositorConfig::default();
+        let uniform =
+            |scene: &ogre_core::SceneManager| LightArrayUniform::from_scene_manager(scene, &cfg);
+        assert!(!scene.set_lights_packed(&[0.0; 7]));
+        assert_eq!(uniform(&scene).ambient_count[3], 1.0);
+        scene.set_ambient_light(Vec3::splat(0.2));
+        assert!(scene.set_lights_packed(&[]));
+        let off = uniform(&scene);
+        assert_eq!(off.ambient_count, [0.2, 0.2, 0.2, 0.0]);
+        assert_eq!(off.shadow_params[0], 0.0);
+        assert_eq!(off.lights[0].color_intensity, [0.0; 4]);
+        scene.create_light(Light::directional("Key", Vec3::NEG_Y, Vec3::ONE, 3.0));
+        assert_eq!(uniform(&scene).lights[0].color_intensity[3], 3.0);
+        assert!(scene.set_lights_packed(&[]));
+        assert_eq!(uniform(&scene).ambient_count[3], 0.0);
     }
 
     #[test]

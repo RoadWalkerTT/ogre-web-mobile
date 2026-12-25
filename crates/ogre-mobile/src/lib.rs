@@ -812,6 +812,12 @@ pub unsafe extern "C" fn ogre_mobile_load_gltf(
                 }
             }
 
+            // Match the Web importer and reuse local rest bounds across instances.
+            let mesh_bounds: Vec<_> = asset
+                .meshes
+                .iter()
+                .map(|mesh| Aabb::from_positions(mesh.vertices.iter().map(|v| v.position)))
+                .collect();
             handle.meshes.extend(asset.meshes);
             handle.materials.extend(asset.materials);
             // Append each loaded skeleton into its own dynamic GPU skin slot (`1..N`) with its
@@ -857,10 +863,11 @@ pub unsafe extern "C" fn ogre_mobile_load_gltf(
                     .iter()
                     .zip(node_def.material_indices.iter())
                 {
-                    let e = handle.scene.create_entity(
+                    let e = handle.scene.create_entity_with_bounds(
                         format!("{}_Ent_{m_idx}", node_def.name),
                         MeshId(mesh_base + *m_idx as u32),
                         MaterialId(mat_base + *mat_idx as u32),
+                        mesh_bounds[*m_idx],
                     );
                     if let Some(s_idx) = node_def.skin_index {
                         if s_idx < loaded_skin_count {

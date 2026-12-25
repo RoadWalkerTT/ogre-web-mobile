@@ -15,6 +15,25 @@ export type GraphicsBackend =
 
 export type EnvironmentPresetName = "studio" | "sunset" | "night";
 
+/** Vertical field of view in radians, with positive camera-space clipping distances. */
+export interface CameraPerspective {
+  fovYRadians: number;
+  near: number;
+  far: number;
+  /** Optical axis offset in normalized device coordinates. +1 moves it to the right edge. */
+  shiftX?: number;
+  /** Optical axis offset in normalized device coordinates. +1 moves it to the top edge. */
+  shiftY?: number;
+}
+
+type LightVector = readonly [number, number, number];
+
+/** Linear RGB, with intensity zero to disable a light. */
+export type SceneLight = { color: LightVector; intensity: number } & (
+  | { type: "directional"; direction: LightVector }
+  | { type: "point"; position: LightVector; range: number }
+);
+
 export interface CompositorOptions {
   shadowsEnabled: boolean;
   toneMappingEnabled: boolean;
@@ -29,7 +48,7 @@ export interface CompositorOptions {
  * Shape of the compiled `wasm-pack --target web` module produced by `crates/ogre-wasm`.
  */
 export interface WasmModuleExports {
-  default: (moduleOrPath?: unknown) => Promise<unknown>;
+  default: (source?: { module_or_path: BufferSource | WebAssembly.Module }) => Promise<unknown>;
   WasmOgreEngine: {
     new (sceneName: string, width: number, height: number): WasmEngineBridge;
     create_with_canvas(
@@ -52,6 +71,10 @@ export interface EngineOptions {
   sceneName?: string;
   /** Preferred backend selection order. Defaults to automatic WebGPU -> WebGL 2. */
   preferredBackend?: "auto" | "webgpu" | "webgl2";
+  /** Reject headless initialization, including when a loader returns a headless bridge. */
+  strictRendering?: boolean;
+  /** Per-backend inline modules passed to wasm-bindgen. The matching JS loaders are still required. */
+  wasmBytes?: Partial<Record<"webgpu" | "webgl2", BufferSource | WebAssembly.Module>>;
   /** Optional pre-instantiated engine bridge. */
   wasmEngine?: WasmEngineBridge;
   /** Loader for the slim WebGPU-only WASM bundle (`@ogre-wm/sdk/wasm-webgpu`). */
@@ -78,6 +101,7 @@ export interface WasmEngineBridge {
   backend_name(): string;
   root_scene_node(): bigint;
   create_child_scene_node(parentRaw: bigint, name: string): bigint;
+  set_node_transforms?(handles: BigUint64Array, transforms: Float32Array): void;
   set_node_position(nodeRaw: bigint, x: number, y: number, z: number): void;
   translate_node(nodeRaw: bigint, dx: number, dy: number, dz: number): void;
   set_node_rotation_euler(
@@ -89,6 +113,11 @@ export interface WasmEngineBridge {
   set_node_scale(nodeRaw: bigint, sx: number, sy: number, sz: number): void;
   set_camera_position(x: number, y: number, z: number): void;
   set_camera_target(x: number, y: number, z: number): void;
+  set_camera_perspective?(
+    fovYRadians: number, near: number, far: number, shiftX: number, shiftY: number
+  ): boolean;
+  set_lights_packed?(data: Float32Array): boolean;
+  set_ambient_light?(r: number, g: number, b: number): boolean;
   set_clear_color(r: number, g: number, b: number, a: number): void;
   set_compositor_params(
     shadowsEnabled: boolean,
@@ -169,6 +198,8 @@ export interface WasmEngineBridge {
     blendDurationSec: number
   ): boolean;
   step_animation(dtSec: number): number;
+  seek_animation?(timeSec: number, skinSlot?: number): number;
+  skin_matrices?(skinSlot: number): Float32Array;
   load_hdr_environment(bytes: Uint8Array): void;
   load_ktx2_texture(name: string, bytes: Uint8Array): number;
   pick_entity_at_screen(normX: number, normY: number): string;

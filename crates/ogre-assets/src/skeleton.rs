@@ -414,6 +414,17 @@ impl AnimationPlayer {
         self.blend_from_clip = None;
     }
 
+    /// Set the current clip time independently of speed, blend history and the previous frame.
+    /// Seeking cancels any pending cross-fade and preserves the playing/paused state.
+    pub fn seek(&mut self, time_sec: f32) -> bool {
+        if !time_sec.is_finite() || time_sec < 0.0 {
+            return false;
+        }
+        self.active_time = time_sec;
+        self.blend_from_clip = None;
+        true
+    }
+
     pub fn pause(&mut self) {
         self.playing = false;
     }
@@ -726,6 +737,39 @@ mod tests {
         // Tip joint should smoothly depart from identity during animation & blending
         let tip_moved = mats_blend[2].transform_point3(Vec3::new(0.0, 2.4, 0.0));
         assert!((tip_moved - Vec3::new(0.0, 2.4, 0.0)).length() > 0.05);
+    }
+
+    #[test]
+    fn absolute_seek_repeats_the_pose_even_after_crossfade_and_pause() {
+        let (skeleton, clips) = Skeleton::procedural_wave_rig();
+        let table = SkinAnimationTable::from_dense(clips);
+        let mut player = AnimationPlayer::default();
+        player.blend_to(1, 2.0);
+        player.set_speed(0.5);
+        player.advance_sparse(0.1, &table);
+        player.pause();
+        assert!(player.seek(0.25));
+        assert!(!player.playing);
+        assert_eq!(player.active_time, 0.25);
+        assert!(player.blend_from_clip.is_none());
+        let pose_a = player.evaluate_skin_matrices_sparse(&skeleton, &table);
+        assert!(player.seek(0.75));
+        let pose_b = player.evaluate_skin_matrices_sparse(&skeleton, &table);
+        assert_ne!(pose_a, pose_b);
+        assert!(player.seek(0.25));
+        for invalid in [-0.01, f32::INFINITY, f32::NAN] {
+            assert!(!player.seek(invalid));
+        }
+        assert_eq!(
+            pose_a,
+            player.evaluate_skin_matrices_sparse(&skeleton, &table)
+        );
+        player.resume();
+        player.advance_sparse(1.0, &table);
+        assert_eq!(
+            pose_b,
+            player.evaluate_skin_matrices_sparse(&skeleton, &table)
+        );
     }
 
     #[test]

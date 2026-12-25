@@ -17,6 +17,76 @@ interface NodeWasmExports {
 }
 
 describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
+  it("applies a transform batch atomically across node generations", async (t) => {
+    if (!existsSync(wasmBinaryPath) || !existsSync(wasmJsPath)) {
+      t.skip("Build the WASM package first");
+      return;
+    }
+    const mod = (await import(pathToFileURL(wasmJsPath).href)) as unknown as NodeWasmExports;
+    mod.initSync({ module: readFileSync(wasmBinaryPath) });
+    const root = new OgreRoot({ wasmEngine: new mod.WasmOgreEngine("Batch", 1280, 720) });
+    try {
+      const sm = root.getSceneManager();
+      const scene = sm.getRootSceneNode();
+      const cube = scene.createChildSceneNode("Moving");
+      cube.attachNewEntity("Moving cube");
+      const stale = scene.createChildSceneNode("Stale");
+      assert.equal(sm.destroyNodeSubtree(stale.handle), 1);
+      const fresh = scene.createChildSceneNode("Fresh");
+      assert.notEqual(fresh.handle, stale.handle);
+
+      const handles = new BigUint64Array([cube.handle, stale.handle]);
+      const rows = new Float32Array([
+        500, 0, 0, 0, 0, 0, 1, 1, 1, 1,
+        0, 0, 0, 0, 0, 0, 1, 1, 1, 1,
+      ]);
+      assert.throws(() => sm.setNodeTransforms(handles, rows), /invalid or expired/);
+      assert.equal(root.renderOneFrame().instanceCount, 1);
+      handles[1] = fresh.handle;
+      sm.setNodeTransforms(handles, rows);
+      assert.equal(root.renderOneFrame().instanceCount, 0);
+    } finally {
+      root.dispose();
+    }
+  });
+
+  it("preserves shifted edge picks on resize and rejects invalid camera and light updates", async (t) => {
+    if (!existsSync(wasmBinaryPath) || !existsSync(wasmJsPath)) {
+      t.skip("Build the WASM package first");
+      return;
+    }
+    const mod = (await import(pathToFileURL(wasmJsPath).href)) as unknown as NodeWasmExports;
+    mod.initSync({ module: readFileSync(wasmBinaryPath) });
+    const root = new OgreRoot({ wasmEngine: new mod.WasmOgreEngine("Camera", 1280, 720) });
+    try {
+      const sm = root.getSceneManager();
+      const target = sm.getRootSceneNode().createChildSceneNode("Edge").setScale(0.1, 0.1, 0.1);
+      target.attachNewEntity("EdgeCube");
+      const lens = { fovYRadians: Math.PI / 2, near: 0.01, far: 5.5, shiftX: -0.3, shiftY: 0.2 };
+      root.setCameraPosition(0, 0, 0).setCameraTarget(0, 0, -1).setCameraPerspective(lens);
+      assert.throws(() => root.setCameraPerspective({ ...lens, near: 10 }), RangeError);
+      for (const [w, h] of [[1280, 720], [720, 1280]] as const) {
+        root.resize(w, h);
+        target.setPosition(6.3 * w / h, 3.3, -5);
+        assert.equal(root.renderOneFrame().instanceCount, 1);
+        assert.equal(sm.pickEntityAtScreen(0.98, 0.07)?.name, "EdgeCube");
+      }
+      root.setCameraPerspective({ ...lens, far: 4 });
+      assert.equal(root.renderOneFrame().instanceCount, 0);
+      assert.equal(sm.pickEntityAtScreen(0.98, 0.07), null);
+      root.setAmbientLight(0.1, 0.1, 0.2)
+        .setLights([{ type: "point", position: [1, 2, 3], range: 4, intensity: 2, color: [1, 1, 1] }])
+        .setLights([{ type: "directional", direction: [0, -1, 0], intensity: 1, color: [1, 1, 1] }]);
+      assert.throws(() => root.setAmbientLight(NaN, 1, 1), RangeError);
+      assert.throws(() => root.setLights([
+        { type: "directional", direction: [0, 0, 0], intensity: 1, color: [1, 1, 1] },
+      ]), RangeError);
+      root.setLights([]);
+    } finally {
+      root.dispose();
+    }
+  });
+
   it("loads ogre_wasm_bg.wasm, runs DOD instancing, and parses OGRE assets in Rust", async (t) => {
     if (!existsSync(wasmBinaryPath) || !existsSync(wasmJsPath)) {
       t.skip("WASM artifact not built yet; run ./scripts/build-wasm.sh");
@@ -568,6 +638,23 @@ describe("@ogre-wm/sdk real compiled WASM runtime integration", () => {
     assert.equal(strictSm.playSkeletonAnimation(2, 1, 0), true);
     assert.equal(strictSm.playSkeletonAnimation(3, 0, 0), false);
     assert.equal(strictSm.stepAnimation(0.5), 2);
+    // Two independently animated glTF skins. Seeking one must leave the other untouched.
+    assert.equal(strictSm.seekAnimation(0.25), 2);
+    const poseA = strictSm.getSkinMatrices(1);
+    const other = strictSm.getSkinMatrices(2);
+    assert.equal(poseA.length, 16);
+    assert.equal(poseA[12], 1.25);
+    assert.equal(other[13], 2);
+    assert.equal(strictSm.seekAnimation(0.75, 1), 1);
+    assert.equal(strictSm.getSkinMatrices(1)[12], 3.75);
+    assert.deepEqual(strictSm.getSkinMatrices(2), other);
+    assert.equal(strictSm.seekAnimation(0.25, 1), 1);
+    assert.deepEqual(strictSm.getSkinMatrices(1), poseA);
+    assert.equal(strictSm.seekAnimation(0.75, 3), 0);
+    assert.throws(() => strictSm.seekAnimation(-1), RangeError);
+    assert.throws(() => strictSm.seekAnimation(NaN), RangeError);
+    assert.throws(() => strictSm.seekAnimation(1, 0), RangeError);
+    assert.throws(() => strictSm.seekAnimation(1, 2 ** 32 + 1), RangeError);
     strictRoot.dispose();
   });
 

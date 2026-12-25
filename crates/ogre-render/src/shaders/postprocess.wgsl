@@ -45,16 +45,39 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
     let texel = u_comp.texel_size.xy;
-    let center = textureSampleLevel(t_scene, s_scene, in.uv, 0.0).rgb;
+    // The scene and output are 1:1. Centre and diagonal taps land exactly
+    // on texels. Use UVs for both framebuffer origins and clamp edge taps.
+    // The four half-texel bloom offsets still require the linear sampler.
+    let size = textureDimensions(t_scene);
+    let pixel = vec2<i32>(in.uv * vec2<f32>(size));
+    let end = vec2<i32>(size) - 1;
+    let center = textureLoad(t_scene, pixel, 0).rgb;
+
+    // Start the independent linear taps before the FXAA luma reduction.
+    // Keep the combined HDR contribution in registers until the edge mix.
+    var glow = vec3<f32>(0.0);
+    let bloom_strength = u_comp.params.y;
+    if (bloom_strength > 0.001) {
+        let r = texel * 2.5;
+        let b1 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( r.x,  0.0), 0.0).rgb;
+        let b2 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>(-r.x,  0.0), 0.0).rgb;
+        let b3 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( 0.0,  r.y), 0.0).rgb;
+        let b4 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( 0.0, -r.y), 0.0).rgb;
+        let avg_bloom = (b1 + b2 + b3 + b4) * 0.25;
+        let bright = max(avg_bloom - vec3<f32>(0.75), vec3<f32>(0.0));
+        glow = bright * bloom_strength;
+    }
 
     var color = center;
 
     // Lightweight FXAA luma edge smoothing
     if (u_comp.params.z > 0.5) {
-        let c_nw = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>(-texel.x, -texel.y), 0.0).rgb;
-        let c_ne = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( texel.x, -texel.y), 0.0).rgb;
-        let c_sw = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>(-texel.x,  texel.y), 0.0).rgb;
-        let c_se = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( texel.x,  texel.y), 0.0).rgb;
+        let lo = max(pixel - 1, vec2<i32>(0));
+        let hi = min(pixel + 1, end);
+        let c_nw = textureLoad(t_scene, lo, 0).rgb;
+        let c_ne = textureLoad(t_scene, vec2<i32>(hi.x, lo.y), 0).rgb;
+        let c_sw = textureLoad(t_scene, vec2<i32>(lo.x, hi.y), 0).rgb;
+        let c_se = textureLoad(t_scene, hi, 0).rgb;
 
         let l_m = luma(center);
         let l_nw = luma(c_nw);
@@ -66,25 +89,12 @@ fn fs_post(in: VsOut) -> @location(0) vec4<f32> {
         let l_max = max(l_m, max(max(l_nw, l_ne), max(l_sw, l_se)));
         let contrast = l_max - l_min;
 
-        if (contrast > max(0.05, l_max * 0.125)) {
-            let avg = (c_nw + c_ne + c_sw + c_se) * 0.25;
-            color = mix(center, avg, 0.35);
-        }
+        // Avoid divergent branches where a quad straddles a fine edge.
+        let avg = (c_nw + c_ne + c_sw + c_se) * 0.25;
+        color = select(center, mix(center, avg, 0.35), contrast > max(0.05, l_max * 0.125));
     }
 
-    // Soft bright-extract bloom glow
-    let bloom_strength = u_comp.params.y;
-    if (bloom_strength > 0.001) {
-        let r = texel * 2.5;
-        let b1 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( r.x,  0.0), 0.0).rgb;
-        let b2 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>(-r.x,  0.0), 0.0).rgb;
-        let b3 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( 0.0,  r.y), 0.0).rgb;
-        let b4 = textureSampleLevel(t_scene, s_scene, in.uv + vec2<f32>( 0.0, -r.y), 0.0).rgb;
-        let avg_bloom = (b1 + b2 + b3 + b4) * 0.25;
-        let bright = max(avg_bloom - vec3<f32>(0.75), vec3<f32>(0.0));
-        color = color + bright * bloom_strength;
-    }
-
+    color += glow;
     color = max(color * u_comp.params.x, vec3<f32>(0.0));
 
     if (u_comp.params.w > 0.5) {

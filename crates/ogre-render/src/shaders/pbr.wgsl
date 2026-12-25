@@ -38,6 +38,8 @@ struct MaterialUniform {
     emissive_metallic: vec4<f32>,
     pbr_params: vec4<f32>,
     clearcoat_params: vec4<f32>,
+    regions: array<vec4<f32>, 4>,
+    layers: array<vec4<f32>, 5>,
 };
 
 @group(0) @binding(0) var<uniform> u_camera: CameraUniform;
@@ -62,6 +64,10 @@ struct VertexInput {
     @location(2) uv: vec2<f32>,
     @location(3) joints: vec4<u32>,
     @location(4) weights: vec4<f32>,
+    @location(10) delta_a: vec4<u32>,
+    @location(11) delta_b: vec4<u32>,
+    @location(15) delta_c: vec4<u32>,
+    @location(9) color: vec3<f32>,
 };
 
 struct InstanceInput {
@@ -69,6 +75,9 @@ struct InstanceInput {
     @location(6) model_col1: vec4<f32>,
     @location(7) model_col2: vec4<f32>,
     @location(8) model_col3: vec4<f32>,
+    @location(12) blend_a: vec4<f32>,
+    @location(13) blend_b: vec4<f32>,
+    @location(14) blend_c: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -76,14 +85,18 @@ struct VertexOutput {
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) color: vec3<f32>,
 };
 
 /// Cofactor (adjugate-transpose) of upper-left 3x3 for exact normals under non-uniform scaling.
 fn cofactor_mat3(m: mat3x3<f32>) -> mat3x3<f32> {
+    // Cofactors scale quadratically. Normalize the basis scale first so a
+    // centimetre model does not trip safe_normalize's zero-vector fallback.
+    let basis_sq = max(dot(m[0], m[0]), max(dot(m[1], m[1]), dot(m[2], m[2])));
     let c0 = cross(m[1], m[2]);
     let c1 = cross(m[2], m[0]);
     let c2 = cross(m[0], m[1]);
-    return mat3x3<f32>(c0, c1, c2);
+    return mat3x3<f32>(c0, c1, c2) * (1.0 / max(basis_sq, 1e-20));
 }
 
 fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
@@ -91,39 +104,97 @@ fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     return select(fallback, v * inverseSqrt(len_sq), len_sq > 1e-8);
 }
 
-@vertex
-fn vs_main(in: VertexInput, inst: InstanceInput) -> VertexOutput {
-    var out: VertexOutput;
-    let model = mat4x4<f32>(
-        inst.model_col0,
-        inst.model_col1,
-        inst.model_col2,
-        inst.model_col3,
-    );
+// Each sparse delta names its own weight. Zero in the high byte marks an empty slot.
+fn shape_weight(slot: u32, inst: InstanceInput) -> f32 {
+    let index = (slot - 1u) & 3u;
+    if (slot <= 4u) { return inst.blend_a[index]; }
+    if (slot <= 8u) { return inst.blend_b[index]; }
+    return inst.blend_c[index];
+}
 
+fn shape_normal(packed: u32) -> vec3<f32> {
+    let components = bitcast<vec3<i32>>(vec3<u32>(packed << 24u, packed << 16u, packed << 8u));
+    return vec3<f32>(components >> vec3<u32>(24u)) * (1.0 / 256.0);
+}
+
+// Avoid fetching unused joint matrices for rigid and two-joint regions.
+fn skin_matrix(joints: vec4<u32>, w: vec4<f32>) -> mat4x4<f32> {
+    if (w.y == 1.0 && w.x == 0.0 && w.z == 0.0 && w.w == 0.0) {
+        return u_skin.joints[min(joints.y, 63u)];
+    }
+    if (w.x == 1.0 && w.y == 0.0 && w.z == 0.0 && w.w == 0.0) {
+        return u_skin.joints[min(joints.x, 63u)];
+    }
+    var mat = u_skin.joints[min(joints.x, 63u)] * w.x + u_skin.joints[min(joints.y, 63u)] * w.y;
+    if (w.z != 0.0) { mat += u_skin.joints[min(joints.z, 63u)] * w.z; }
+    if (w.w != 0.0) { mat += u_skin.joints[min(joints.w, 63u)] * w.w; }
+    return mat;
+}
+
+struct LocalPose {
+    position: vec4<f32>,
+    normal: vec3<f32>,
+};
+
+// Shared with the optional WebGPU pose preparation pass. A position-only
+// caller does not consume the normal, so its computation can be eliminated.
+fn pose_vertex(in: VertexInput, inst: InstanceInput) -> LocalPose {
     var local_pos = vec4<f32>(in.position, 1.0);
     var local_normal = in.normal;
+    if (in.delta_a.w != 0u) {
+        let weight = shape_weight(in.delta_a.w >> 24u, inst);
+        local_pos += vec4<f32>(bitcast<vec3<f32>>(in.delta_a.xyz) * weight, 0.0);
+        local_normal += shape_normal(in.delta_a.w) * weight;
+    }
+    if (in.delta_b.w != 0u) {
+        let weight = shape_weight(in.delta_b.w >> 24u, inst);
+        local_pos += vec4<f32>(bitcast<vec3<f32>>(in.delta_b.xyz) * weight, 0.0);
+        local_normal += shape_normal(in.delta_b.w) * weight;
+    }
+    if (in.delta_c.w != 0u) {
+        let weight = shape_weight(in.delta_c.w >> 24u, inst);
+        local_pos += vec4<f32>(bitcast<vec3<f32>>(in.delta_c.xyz) * weight, 0.0);
+        local_normal += shape_normal(in.delta_c.w) * weight;
+    }
     let w_sum = in.weights.x + in.weights.y + in.weights.z + in.weights.w;
     if (w_sum > 0.0001) {
         let w = in.weights / w_sum;
-        let skin_mat = u_skin.joints[min(in.joints.x, 63u)] * w.x
-            + u_skin.joints[min(in.joints.y, 63u)] * w.y
-            + u_skin.joints[min(in.joints.z, 63u)] * w.z
-            + u_skin.joints[min(in.joints.w, 63u)] * w.w;
+        let skin_mat = skin_matrix(in.joints, w);
         local_pos = skin_mat * local_pos;
         let skin_m3 = mat3x3<f32>(skin_mat[0].xyz, skin_mat[1].xyz, skin_mat[2].xyz);
         local_normal = safe_normalize(cofactor_mat3(skin_m3) * local_normal, vec3<f32>(0.0, 1.0, 0.0));
     }
 
+    return LocalPose(local_pos, local_normal);
+}
+
+fn project_pose(pose: LocalPose, uv: vec2<f32>, color: vec3<f32>, inst: InstanceInput) -> VertexOutput {
+    var out: VertexOutput;
+    let model = mat4x4<f32>(inst.model_col0, inst.model_col1, inst.model_col2, inst.model_col3);
     let model_m3 = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz);
     let normal_mat = cofactor_mat3(model_m3);
 
-    let world_position = model * local_pos;
+    let world_position = model * pose.position;
     out.world_pos = world_position.xyz;
-    out.world_normal = safe_normalize(normal_mat * local_normal, vec3<f32>(0.0, 1.0, 0.0));
-    out.uv = in.uv;
+    out.world_normal = safe_normalize(normal_mat * pose.normal, vec3<f32>(0.0, 1.0, 0.0));
+    out.uv = uv;
+    out.color = color;
     out.clip_position = u_camera.view_proj * world_position;
     return out;
+}
+
+@vertex
+fn vs_main(in: VertexInput, inst: InstanceInput) -> VertexOutput {
+    return project_pose(pose_vertex(in, inst), in.uv, in.color, inst);
+}
+
+// A reflected copy uses the same deformation, but its model and cofactor
+// matrices (including the orientation change) are still evaluated per draw.
+@vertex
+fn vs_prepared_pose(@location(0) position: vec4<f32>, @location(1) normal: vec3<f32>,
+                    @location(2) uv: vec2<f32>, @location(9) color: vec3<f32>,
+                    inst: InstanceInput) -> VertexOutput {
+    return project_pose(LocalPose(position, normal), uv, color, inst);
 }
 
 fn distribution_ggx(ndoth: f32, roughness: f32) -> f32 {
@@ -178,6 +249,11 @@ fn sample_cascade_tile(world_pos: vec3<f32>, cascade_idx: u32, bias: f32) -> f32
     let light_clip = u_camera.cascade_vp[cascade_idx] * vec4<f32>(world_pos, 1.0);
     let ndc = light_clip.xyz / max(light_clip.w, 0.0001);
     let tile_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 1.0 - (ndc.y * 0.5 + 0.5));
+    // Outside this tile the receiver is fully lit. Avoid all nine depth reads.
+    let in_bounds = tile_uv.x >= 0.0 && tile_uv.x <= 1.0 && tile_uv.y >= 0.0 && tile_uv.y <= 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0;
+    if (!in_bounds) {
+        return 1.0;
+    }
     let depth = ndc.z - bias * (1.0 + f32(cascade_idx) * 0.5);
 
     let atlas_w = SHADOW_TILE_SIZE * 3.0;
@@ -186,20 +262,23 @@ fn sample_cascade_tile(world_pos: vec3<f32>, cascade_idx: u32, bias: f32) -> f32
     let tile_u_max = f32(cascade_idx + 1u) / 3.0;
     let base_atlas_uv = vec2<f32>(tile_u_min + tile_uv.x / 3.0, tile_uv.y);
 
+    let min_uv = vec2<f32>(tile_u_min + texel.x, texel.y);
+    let max_uv = vec2<f32>(tile_u_max - texel.x, 1.0 - texel.y);
+    let lo = clamp(base_atlas_uv - texel, min_uv, max_uv);
+    let mid = clamp(base_atlas_uv, min_uv, max_uv);
+    let hi = clamp(base_atlas_uv + texel, min_uv, max_uv);
+    let ref_depth = clamp(depth, 0.0, 1.0);
     var sum = 0.0;
-    for (var y: i32 = -1; y <= 1; y = y + 1) {
-        for (var x: i32 = -1; x <= 1; x = x + 1) {
-            let offset = vec2<f32>(f32(x), f32(y)) * texel;
-            let uv_clamped = vec2<f32>(
-                clamp(base_atlas_uv.x + offset.x, tile_u_min + texel.x, tile_u_max - texel.x),
-                clamp(base_atlas_uv.y + offset.y, texel.y, 1.0 - texel.y),
-            );
-            sum = sum + textureSampleCompareLevel(t_shadow, s_shadow, uv_clamped, clamp(depth, 0.0, 1.0));
-        }
-    }
-
-    let in_bounds = tile_uv.x >= 0.0 && tile_uv.x <= 1.0 && tile_uv.y >= 0.0 && tile_uv.y <= 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0;
-    return select(1.0, sum / 9.0, in_bounds);
+    sum += textureSampleCompareLevel(t_shadow, s_shadow, vec2<f32>(lo.x, lo.y), ref_depth);
+    sum += textureSampleCompareLevel(t_shadow, s_shadow, vec2<f32>(mid.x, lo.y), ref_depth);
+    sum += textureSampleCompareLevel(t_shadow, s_shadow, vec2<f32>(hi.x, lo.y), ref_depth);
+    sum += textureSampleCompareLevel(t_shadow, s_shadow, vec2<f32>(lo.x, mid.y), ref_depth);
+    sum += textureSampleCompareLevel(t_shadow, s_shadow, vec2<f32>(mid.x, mid.y), ref_depth);
+    sum += textureSampleCompareLevel(t_shadow, s_shadow, vec2<f32>(hi.x, mid.y), ref_depth);
+    sum += textureSampleCompareLevel(t_shadow, s_shadow, vec2<f32>(lo.x, hi.y), ref_depth);
+    sum += textureSampleCompareLevel(t_shadow, s_shadow, vec2<f32>(mid.x, hi.y), ref_depth);
+    sum += textureSampleCompareLevel(t_shadow, s_shadow, vec2<f32>(hi.x, hi.y), ref_depth);
+    return sum / 9.0;
 }
 
 fn sample_csm_shadow_pcf(world_pos: vec3<f32>, bias: f32) -> f32 {
@@ -229,26 +308,56 @@ fn sample_csm_shadow_pcf(world_pos: vec3<f32>, bias: f32) -> f32 {
     return sample_cascade_tile(world_pos, 2u, bias);
 }
 
-@fragment
-fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-    let tex_albedo = textureSample(t_albedo, s_material, in.uv);
-    let tex_normal = textureSample(t_normal, s_material, in.uv).xyz;
-    let tex_orm = textureSample(t_orm, s_material, in.uv).rgb;
-    let tex_emissive = textureSample(t_emissive, s_material, in.uv).rgb;
+fn shade_surface(in: VertexOutput, is_front: bool, base: vec4<f32>, tint: vec4<f32>, strength: f32) -> vec4<f32> {
+    // The mask is uniform across a draw, so implicit derivatives remain valid.
+    // Zero preserves full sampling for callers supplying their own textures.
+    let fallback = u32(u_material.clearcoat_params.w);
+    var tex_albedo = vec4<f32>(1.0);
+    var tex_orm = vec3<f32>(1.0);
+    var tex_emissive = vec3<f32>(1.0);
+    if ((fallback & 1u) == 0u) {
+        tex_albedo = textureSample(t_albedo, s_material, in.uv);
+    }
+    if ((fallback & 4u) == 0u) {
+        tex_orm = textureSample(t_orm, s_material, in.uv).rgb;
+    }
+    if ((fallback & 8u) == 0u) {
+        if ((fallback & 16u) != 0u) {
+            tex_emissive = tex_albedo.rgb;
+        } else {
+            tex_emissive = textureSample(t_emissive, s_material, in.uv).rgb;
+        }
+    }
 
     // Compute screen-space normal derivatives BEFORE alpha-mask discard to uphold WGSL uniformity.
     let normal_scale = u_material.pbr_params.y;
     let raw_n = safe_normalize(in.world_normal, vec3<f32>(0.0, 1.0, 0.0));
     let geom_n = select(-raw_n, raw_n, is_front);
-    let n = perturb_normal(geom_n, in.world_pos, in.uv, tex_normal, normal_scale);
-
-    let base_rgba = u_material.base_color * tex_albedo;
-    let alpha_cutoff = u_material.pbr_params.w;
-    if (alpha_cutoff >= 0.0 && base_rgba.a < alpha_cutoff) {
-        discard;
+    var n: vec3<f32>;
+    if ((fallback & 2u) == 0u) {
+        var tex_normal = vec3<f32>(128.0 / 255.0, 128.0 / 255.0, 1.0);
+        if ((fallback & 32u) == 0u) {
+            tex_normal = textureSample(t_normal, s_material, in.uv).xyz;
+        }
+        n = perturb_normal(geom_n, in.world_pos, in.uv, tex_normal, normal_scale);
+    } else {
+        // A zero-scale default normal contributes exactly the third TBN column.
+        n = safe_normalize(geom_n, geom_n);
     }
 
-    let albedo = base_rgba.rgb;
+    let base_rgba = base * tex_albedo;
+    var shading = in.color;
+    var pigment = base_rgba.rgb;
+    if ((fallback & 64u) != 0u) {
+        shading = vec3<f32>(in.color.r);
+        if (tint.w > 0.0) {
+            let luma = dot(tex_albedo.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            let detail = mix(0.7, 1.15, clamp(luma * 4.0, 0.0, 1.0));
+            let fade = smoothstep(tint.w - 0.025, tint.w + 0.025, in.color.b);
+            pigment = mix(pigment, tint.rgb * detail, strength * (1.0 - fade));
+        }
+    }
+    let albedo = pigment * shading;
     let metallic = clamp(u_material.emissive_metallic.w * tex_orm.b, 0.0, 1.0);
     let roughness = clamp(u_material.pbr_params.x * tex_orm.g, 0.04, 1.0);
     let ao = mix(1.0, tex_orm.r, clamp(u_material.pbr_params.z, 0.0, 1.0));
@@ -293,8 +402,9 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
             }
         }
 
+        let ndotl = dot(n, l);
+        if (ndotl <= 0.0) { continue; }
         let h = safe_normalize(v + l, n);
-        let ndotl = max(dot(n, l), 0.0);
         let ndoth = max(dot(n, h), 0.0);
         let hdotv = max(dot(h, v), 0.0);
 
@@ -322,16 +432,16 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
         lo = lo + ((diffuse + spec) * base_attenuation + coat_brdf) * radiance * ndotl * vis;
     }
 
-    let reflect_dir = reflect(-v, n);
+    let reflected_uv = dir_to_equirect_uv(reflect(-v, n));
     let f_ibl = fresnel_schlick_roughness(ndotv, f0, roughness);
     let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
-    let prefiltered = textureSampleLevel(t_env_prefilter, s_ibl, dir_to_equirect_uv(reflect_dir), roughness * 4.0).rgb * IBL_HDR_SCALE;
+    let prefiltered = textureSampleLevel(t_env_prefilter, s_ibl, reflected_uv, roughness * 4.0).rgb * IBL_HDR_SCALE;
     let irradiance = textureSampleLevel(t_env_prefilter, s_ibl, dir_to_equirect_uv(n), 4.0).rgb * IBL_HDR_SCALE;
     let brdf = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(ndotv, roughness), 0.0).rg;
     var ibl_spec = prefiltered * (f_ibl * brdf.x + brdf.y);
     var ibl_coat_atten = vec3<f32>(1.0);
     if (clearcoat > 0.001) {
-        let coat_prefiltered = textureSampleLevel(t_env_prefilter, s_ibl, dir_to_equirect_uv(reflect_dir), clearcoat_roughness * 4.0).rgb * IBL_HDR_SCALE;
+        let coat_prefiltered = textureSampleLevel(t_env_prefilter, s_ibl, reflected_uv, clearcoat_roughness * 4.0).rgb * IBL_HDR_SCALE;
         let coat_f = fresnel_schlick_roughness(ndotv, vec3<f32>(0.04), clearcoat_roughness) * clearcoat;
         ibl_coat_atten = vec3<f32>(1.0) - coat_f;
         ibl_spec = ibl_spec * ibl_coat_atten + coat_prefiltered * coat_f;
@@ -340,8 +450,44 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
     let ibl = (env_diff + ibl_spec) * u_lights.shadow_params.z * ao;
 
     let ambient = albedo * u_lights.ambient_count.rgb * ao;
-    let emissive = u_material.emissive_metallic.rgb * tex_emissive;
+    let emissive = u_material.emissive_metallic.rgb * tex_emissive * shading;
     let color = ambient + ibl + lo + emissive;
 
     return vec4<f32>(color, base_rgba.a);
+}
+
+fn shade_material(in: VertexOutput, front: bool) -> vec4<f32> {
+    if ((u32(u_material.clearcoat_params.w) & 64u) == 0u) {
+        return shade_surface(in,front,u_material.base_color,vec4<f32>(0.0),1.0);
+    }
+    // Index the source buffer directly. Passing an entire array by value
+    // can force a private copy for each fragment on mobile GPUs.
+    let id = u32(clamp(round(in.color.g), 0.0, 9.0));
+    let row = (id - 1u) & 3u;
+    var tint = vec4<f32>(0.0);
+    var strength = 1.0;
+    if (id >= 1u && id <= 4u) {
+        tint = u_material.regions[row];
+    } else if (id >= 5u && id <= 8u) {
+        tint = u_material.layers[row];
+        strength = u_material.layers[4][row];
+    }
+    return shade_surface(in,front,u_material.base_color,tint,strength);
+}
+
+// Keep discard out of the opaque/blended call graph for early depth tests.
+// Masked materials and external users keep the original cutoff semantics.
+@fragment
+fn fs_unmasked(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    return shade_material(in, is_front);
+}
+
+@fragment
+fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    let color = shade_material(in, is_front);
+    let alpha_cutoff = u_material.pbr_params.w;
+    if (alpha_cutoff >= 0.0 && color.a < alpha_cutoff) {
+        discard;
+    }
+    return color;
 }

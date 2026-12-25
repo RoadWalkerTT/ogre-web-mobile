@@ -39,6 +39,18 @@ export class SceneManager {
     return this.rootNode;
   }
 
+  /**
+   * Atomically update local transforms in one WASM call. Supply ten floats per
+   * SceneNode.handle: XYZ position, XYZW quaternion and XYZ scale. Rotations are
+   * normalized. Duplicate handles take the final row. Invalid rows fail the batch.
+   */
+  setNodeTransforms(handles: BigUint64Array, transforms: Float32Array): void {
+    if (!this.bridge.set_node_transforms) {
+      throw new Error("The engine bridge does not support batched node transforms.");
+    }
+    this.bridge.set_node_transforms(handles, transforms);
+  }
+
   loadOgreMaterialScript(script: string): number {
     return this.bridge.load_ogre_material_script(script);
   }
@@ -493,6 +505,32 @@ export class SceneManager {
    */
   playSkeletonAnimation(skinSlot: number, clipIndex: number, blendDurationSec = 0.35): boolean {
     return this.bridge.play_skeleton_animation(skinSlot, clipIndex, blendDurationSec);
+  }
+
+  /**
+   * Sample the active looping clips at an absolute time, cancel cross-fades and update palettes
+   * immediately. Omit the 1-based slot to seek every live skeleton. Returns the joint count.
+   */
+  seekAnimation(timeSec: number, skinSlot?: number): number {
+    if (!Number.isFinite(Math.fround(timeSec)) || timeSec < 0) {
+      throw new RangeError("Animation time must be finite and non-negative");
+    }
+    if (skinSlot !== undefined) this.checkSkinSlot(skinSlot);
+    if (!this.bridge.seek_animation) throw new Error("This bridge does not support animation seeking");
+    return this.bridge.seek_animation(timeSec, skinSlot);
+  }
+
+  /** Copy column-major skin matrices for diagnostics. Missing or deleted slots return an empty array. */
+  getSkinMatrices(skinSlot: number): Float32Array {
+    this.checkSkinSlot(skinSlot);
+    if (!this.bridge.skin_matrices) throw new Error("This bridge does not support reading skin matrices");
+    return this.bridge.skin_matrices(skinSlot);
+  }
+
+  private checkSkinSlot(skinSlot: number): void {
+    if (!Number.isInteger(skinSlot) || skinSlot < 1 || skinSlot > 0xffffffff) {
+      throw new RangeError("A skin slot must be a positive 32-bit integer");
+    }
   }
 
   stepAnimation(dtSec: number): number {

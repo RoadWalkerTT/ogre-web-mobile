@@ -26,13 +26,19 @@ impl Aabb {
     }
 
     pub fn from_points(points: &[[f32; 3]]) -> Self {
-        if points.is_empty() {
+        Self::from_positions(points.iter().copied())
+    }
+
+    /// Compute bounds directly from interleaved vertices without a second position buffer.
+    pub fn from_positions(positions: impl IntoIterator<Item = [f32; 3]>) -> Self {
+        let mut positions = positions.into_iter();
+        let Some(first) = positions.next() else {
             return Self::unit_cube();
-        }
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
-        for p in points {
-            let v = Vec3::from_array(*p);
+        };
+        let mut min = Vec3::from_array(first);
+        let mut max = min;
+        for p in positions {
+            let v = Vec3::from_array(p);
             min = min.min(v);
             max = max.max(v);
         }

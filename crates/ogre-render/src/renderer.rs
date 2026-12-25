@@ -120,10 +120,24 @@ impl RenderQueue {
         });
     }
 
-    fn build_from_renderables(&mut self, mut raw: Vec<RenderableInstance>) {
+    pub fn build_from_renderables(&mut self, mut raw: Vec<RenderableInstance>) {
+        self.build::<true>(&mut raw);
+    }
+
+    /// Sort the caller's reusable list in place and populate only the buffers
+    /// consumed by `render_instanced`. Leaves `commands()` empty.
+    pub fn build_batches(&mut self, raw: &mut [RenderableInstance]) {
+        self.build::<false>(raw);
+    }
+
+    fn build<const KEEP_COMMANDS: bool>(&mut self, raw: &mut [RenderableInstance]) {
         self.commands.clear();
         self.instances.clear();
         self.batches.clear();
+        self.instances.reserve(raw.len());
+        if KEEP_COMMANDS {
+            self.commands.reserve(raw.len());
+        }
 
         // Sort by (material_id, mesh_id, skin_index, cast_shadows) for coherent GPU instancing.
         raw.sort_unstable_by_key(|item| {
@@ -137,13 +151,15 @@ impl RenderQueue {
 
         for item in raw {
             let cols = item.world_matrix.to_cols_array_2d();
-            self.commands.push(DrawCommand {
-                mesh_id: item.mesh_id,
-                material_id: item.material_id,
-                world_matrix: cols,
-                skin_index: item.skin_index,
-                cast_shadows: item.cast_shadows,
-            });
+            if KEEP_COMMANDS {
+                self.commands.push(DrawCommand {
+                    mesh_id: item.mesh_id,
+                    material_id: item.material_id,
+                    world_matrix: cols,
+                    skin_index: item.skin_index,
+                    cast_shadows: item.cast_shadows,
+                });
+            }
             self.instances.push(InstanceData::from_cols_array_2d(cols));
 
             if let Some(last) = self.batches.last_mut() {
@@ -240,6 +256,54 @@ impl WgpuContext {
 mod tests {
     use super::*;
     use ogre_core::Vec3;
+
+    #[test]
+    fn batch_only_preserves_sort_keys_transforms_and_draw_ranges() {
+        let mut raw: Vec<_> = (0..513)
+            .map(|i| RenderableInstance {
+                entity: ogre_core::EntityHandle::new(i, 0),
+                mesh_id: MeshId(i % 3),
+                material_id: MaterialId((i / 3) % 2),
+                skin_index: (i / 6) % 4,
+                cast_shadows: (i / 24) % 2 == 0,
+                world_matrix: ogre_core::Mat4::from_translation(Vec3::new(i as f32, 7.0, -3.0)),
+            })
+            .collect();
+        let mut full = RenderQueue::new();
+        full.build_from_renderables(raw.clone());
+        let mut streamed = RenderQueue::default();
+        streamed.build_batches(&mut raw);
+
+        assert_eq!(full.commands().len(), raw.len());
+        assert_eq!(streamed.commands.capacity(), 0);
+        assert_eq!(streamed.batches().len(), 48);
+        assert_eq!(streamed.batches(), full.batches());
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(streamed.instances()),
+            bytemuck::cast_slice::<_, u8>(full.instances()),
+        );
+        for (actual, expected) in raw.iter().zip(full.commands()) {
+            assert_eq!(
+                actual.world_matrix.to_cols_array_2d(),
+                expected.world_matrix
+            );
+        }
+
+        // A shorter frame reuses the same storage and cannot draw stale instances.
+        let data = streamed.instances.as_ptr();
+        let batches = streamed.batches.as_ptr();
+        streamed.build_batches(&mut raw[..2]);
+        assert_eq!(streamed.instances.as_ptr(), data);
+        assert_eq!(streamed.batches.as_ptr(), batches);
+        assert_eq!(streamed.instances().len(), 2);
+        assert_eq!(streamed.batches().len(), 1);
+        assert_eq!(streamed.batches()[0].instance_count, 2);
+
+        full.build_batches(&mut []);
+        assert!(full.commands().is_empty());
+        assert!(full.instances().is_empty());
+        assert!(full.batches().is_empty());
+    }
 
     #[test]
     fn sorts_and_batches_identical_mesh_material_instances() {

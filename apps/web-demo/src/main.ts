@@ -3,7 +3,6 @@ import {
   OrbitCameraController,
   type CompositorOptions,
   type EnvironmentPresetName,
-  type WasmModuleExports,
 } from "@ogre-wm/sdk";
 
 const canvas = document.getElementById("ogre-canvas") as HTMLCanvasElement | null;
@@ -76,11 +75,12 @@ async function bootstrap() {
     root = await OgreRoot.create({
       canvas: activeCanvas,
       sceneName: "OgreWMPlayground",
+      strictRendering: true,
       preferredBackend,
       loadWebGpuWasm: () =>
-        import("@ogre-wm/sdk/wasm-webgpu") as unknown as Promise<WasmModuleExports>,
+        import("@ogre-wm/sdk/wasm-webgpu"),
       loadWebGlWasm: () =>
-        import("@ogre-wm/sdk/wasm-webgl") as unknown as Promise<WasmModuleExports>,
+        import("@ogre-wm/sdk/wasm-webgl"),
       createFallbackCanvas: (failed) => {
         const fresh = document.createElement("canvas");
         fresh.id = failed.id;

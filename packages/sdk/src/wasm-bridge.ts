@@ -143,6 +143,7 @@ interface FallbackNode {
   name: string;
   parent: bigint | null;
   position: [number, number, number];
+  rotationQuat?: [number, number, number, number];
   rotationEuler: [number, number, number];
   scale: [number, number, number];
 }
@@ -204,6 +205,29 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
     return id;
   }
 
+  set_node_transforms(handles: BigUint64Array, transforms: Float32Array): void {
+    if (transforms.length !== handles.length * 10) {
+      throw new Error("expected ten TRS floats per node handle");
+    }
+    // Mirror the WASM batch's all-or-nothing validation in the simulated bridge.
+    for (let i = 0; i < handles.length; i++) {
+      this.requireNode(handles[i]!);
+      const row = transforms.subarray(i * 10, i * 10 + 10);
+      const norm2 = Math.fround(row[3]! ** 2 + row[4]! ** 2 + row[5]! ** 2 + row[6]! ** 2);
+      if (!row.every(Number.isFinite) || !Number.isFinite(norm2) || norm2 < 2 ** -126) {
+        throw new Error(`invalid transform in row ${i}`);
+      }
+    }
+    for (let i = 0; i < handles.length; i++) {
+      const node = this.requireNode(handles[i]!);
+      const row = transforms.subarray(i * 10, i * 10 + 10);
+      const norm = Math.hypot(row[3]!, row[4]!, row[5]!, row[6]!);
+      node.position = [row[0]!, row[1]!, row[2]!];
+      node.rotationQuat = [row[3]! / norm, row[4]! / norm, row[5]! / norm, row[6]! / norm];
+      node.scale = [row[7]!, row[8]!, row[9]!];
+    }
+  }
+
   set_node_position(nodeRaw: bigint, x: number, y: number, z: number): void {
     const node = this.requireNode(nodeRaw);
     node.position = [x, y, z];
@@ -221,6 +245,7 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
     rollRad: number
   ): void {
     const node = this.requireNode(nodeRaw);
+    delete node.rotationQuat;
     node.rotationEuler = [pitchRad, yawRad, rollRad];
   }
 
@@ -235,6 +260,28 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
 
   set_camera_target(x: number, y: number, z: number): void {
     this.cameraTarget = [x, y, z];
+  }
+
+  // Simulated mode only validates rendering parameters.
+  set_camera_perspective(fov: number, near: number, far: number, dx: number, dy: number): boolean {
+    return [fov, near, far, dx, dy].every((n) => Number.isFinite(Math.fround(n))) &&
+      Math.fround(fov) > 0 && Math.fround(fov) < Math.PI &&
+      Math.fround(near) > 0 && Math.fround(near) < Math.fround(far);
+  }
+
+  set_lights_packed(data: Float32Array): boolean {
+    if (data.length % 8 !== 0 || data.length > 32 || !data.every(Number.isFinite)) return false;
+    for (let i = 0; i < data.length; i += 8) {
+      if (data.subarray(i + 3, i + 8).some((n) => n < 0)) return false;
+      if (data[i + 7] === 0 && data[i + 6]! > 0 && data.subarray(i, i + 3).every((n) => n === 0)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  set_ambient_light(r: number, g: number, b: number): boolean {
+    return [r, g, b].every((n) => Number.isFinite(Math.fround(n)) && n >= 0);
   }
 
   set_clear_color(_r: number, _g: number, _b: number, _a: number): void {

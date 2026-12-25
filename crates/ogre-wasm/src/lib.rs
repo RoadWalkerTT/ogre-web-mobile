@@ -1,3 +1,6 @@
+mod mesh_renderer;
+pub use mesh_renderer::MeshRenderer;
+
 use ogre_assets::{
     load_gltf_from_slice_with_budget, parse_ogre_binary_mesh, parse_ogre_compositor_script,
     parse_ogre_dotscene, parse_ogre_material_script, parse_ogre_mesh_xml,
@@ -381,6 +384,18 @@ impl WasmOgreEngine {
             .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
+    /// Validates the entire batch (including generations) before writing local TRS.
+    pub fn set_node_transforms(
+        &mut self,
+        handles: &[u64],
+        transforms: &[f32],
+    ) -> Result<(), JsValue> {
+        self.scene
+            .nodes_mut()
+            .set_transforms(handles, transforms)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
     pub fn set_node_position(
         &mut self,
         node_raw: u64,
@@ -448,6 +463,34 @@ impl WasmOgreEngine {
         if let Some(cam) = self.scene.active_camera_mut() {
             cam.target = Vec3::new(x, y, z);
         }
+    }
+
+    /// Vertical FOV in radians, positive near/far distances, and optical axis shift in NDC.
+    pub fn set_camera_perspective(
+        &mut self,
+        fov_y_radians: f32,
+        z_near: f32,
+        z_far: f32,
+        shift_x: f32,
+        shift_y: f32,
+    ) -> bool {
+        self.scene.active_camera_mut().is_some_and(|camera| {
+            camera.set_perspective(fov_y_radians, z_near, z_far, [shift_x, shift_y])
+        })
+    }
+
+    /// Atomically replace up to MAX_LIGHTS packed directional or point lights.
+    pub fn set_lights_packed(&mut self, data: &[f32]) -> bool {
+        data.len() <= ogre_render::MAX_LIGHTS * 8 && self.scene.set_lights_packed(data)
+    }
+
+    pub fn set_ambient_light(&mut self, r: f32, g: f32, b: f32) -> bool {
+        let color = Vec3::new(r, g, b);
+        if !color.is_finite() || color.min_element() < 0.0 {
+            return false;
+        }
+        self.scene.set_ambient_light(color);
+        true
     }
 
     pub fn set_clear_color(&mut self, r: f64, g: f64, b: f64, a: f64) {
@@ -839,11 +882,13 @@ impl WasmOgreEngine {
             remap_tex(&mut mat.emissive_texture);
         }
 
-        let mut assigned_mesh_ids: Vec<u32> = Vec::with_capacity(asset.meshes.len());
+        // Compute the local rest bounds once per primitive, shared by all node instances.
+        let mut assigned_meshes = Vec::with_capacity(asset.meshes.len());
         let mut owned_meshes: Vec<(u32, usize)> = Vec::with_capacity(asset.meshes.len());
         for (mesh, bytes_est) in asset.meshes.into_iter().zip(mesh_byte_list) {
+            let bounds = Aabb::from_positions(mesh.vertices.iter().map(|v| v.position));
             let mesh_id = self.alloc_mesh_slot(mesh);
-            assigned_mesh_ids.push(mesh_id);
+            assigned_meshes.push((mesh_id, bounds));
             owned_meshes.push((mesh_id, bytes_est));
         }
 
@@ -907,16 +952,17 @@ impl WasmOgreEngine {
                 .iter()
                 .zip(node_def.material_indices.iter())
             {
-                let Some(&mesh_id) = assigned_mesh_ids.get(*m_idx) else {
+                let Some(&(mesh_id, bounds)) = assigned_meshes.get(*m_idx) else {
                     continue;
                 };
                 let Some(&mat_id) = assigned_mat_ids.get(*mat_idx) else {
                     continue;
                 };
-                let e = self.scene.create_entity(
+                let e = self.scene.create_entity_with_bounds(
                     format!("{}_Ent_{m_idx}", node_def.name),
                     MeshId(mesh_id),
                     MaterialId(mat_id),
+                    bounds,
                 );
                 if let Some(s_idx) = node_def.skin_index {
                     if let Some(&skin_slot) = assigned_skin_slots.get(s_idx) {
@@ -1339,12 +1385,47 @@ impl WasmOgreEngine {
     /// Advances all active skeletal animations by `dt_sec` and uploads each live skeleton's joint
     /// palette into its dedicated dynamic GPU skin slot (`1..N`). Tombstoned slots are skipped.
     pub fn step_animation(&mut self, dt_sec: f32) -> u32 {
+        self.sample_animation(None, dt_sec, false)
+    }
+
+    /// Seek the active clips and upload the resulting skin palettes. An omitted slot selects
+    /// all live skeletons. Return the number of joints sampled, or zero for an invalid slot/time.
+    pub fn seek_animation(&mut self, time_sec: f32, skin_slot: Option<u32>) -> u32 {
+        self.sample_animation(skin_slot, time_sec, true)
+    }
+
+    /// Copy the current joint transforms for diagnostics, in column-major order.
+    pub fn skin_matrices(&self, skin_slot: u32) -> Vec<f32> {
+        let Some((skel, clips, player)) = skin_slot
+            .checked_sub(1)
+            .and_then(|i| self.skeletons.get(i as usize))
+            .and_then(Option::as_ref)
+        else {
+            return vec![];
+        };
+        player
+            .evaluate_skin_matrices_sparse(skel, clips)
+            .iter()
+            .flat_map(|mat| mat.to_cols_array())
+            .collect()
+    }
+
+    fn sample_animation(&mut self, skin_slot: Option<u32>, time: f32, absolute: bool) -> u32 {
         let mut total_joints = 0u32;
         for (i, slot) in self.skeletons.iter_mut().enumerate() {
+            if skin_slot.is_some_and(|id| id != i as u32 + 1) {
+                continue;
+            }
             let Some((skel, clips, player)) = slot else {
                 continue;
             };
-            player.advance_sparse(dt_sec, clips);
+            if absolute {
+                if !player.seek(time) {
+                    continue;
+                }
+            } else {
+                player.advance_sparse(time, clips);
+            }
             let mats = player.evaluate_skin_matrices_sparse(skel, clips);
             total_joints += mats.len() as u32;
             if let Some(renderer) = &mut self.renderer {
@@ -1737,6 +1818,62 @@ fn escape_json_str(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gltf_culling_and_picking_follow_vertices_away_from_the_origin() {
+        // Triangle at (9,-1,0), (11,-1,0), (10,1,0), with no node translation.
+        let gltf = br#"{
+            "asset":{"version":"2.0"}, "scenes":[{"nodes":[0]}], "nodes":[{"mesh":0}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,
+                          "type":"VEC3","min":[9,-1,0],"max":[11,1,0]}],
+            "bufferViews":[{"buffer":0,"byteLength":36}],
+            "buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAQQQAAgL8AAAAAAAAwQQAAgL8AAAAAAAAgQQAAgD8AAAAA"}]
+        }"#;
+        let mut engine = WasmOgreEngine::new("bounds".into(), 1280, 720);
+        assert_eq!(engine.load_gltf_bytes(gltf).unwrap(), 1);
+        for (x, visible) in [(10.0, true), (0.0, false)] {
+            engine.set_camera_position(x, 0.0, 5.0);
+            engine.set_camera_target(x, 0.0, 0.0);
+            assert_eq!(engine.step_frame().unwrap(), u32::from(visible));
+            assert_eq!(!engine.pick_entity_at_screen(0.5, 0.5).is_empty(), visible);
+        }
+    }
+
+    #[test]
+    fn seek_replays_six_independent_skin_slots_without_advancing_the_others() {
+        let mut engine = WasmOgreEngine::new("replay".into(), 640, 360);
+        for i in 0..6 {
+            engine
+                .spawn_skinned_beam(engine.root_scene_node(), i as f32, 0.0, 0.0, 0)
+                .unwrap();
+        }
+        assert_eq!(engine.seek_animation(0.0, None), 18);
+        let snapshot = |engine: &WasmOgreEngine| {
+            (1..=6)
+                .map(|id| engine.skin_matrices(id))
+                .collect::<Vec<_>>()
+        };
+        let seek = |engine: &mut WasmOgreEngine| {
+            for id in 1..=6 {
+                assert_eq!(engine.seek_animation(id as f32 * 0.08, Some(id)), 3);
+            }
+        };
+        seek(&mut engine);
+        let pose_a = snapshot(&engine);
+        assert!(pose_a.windows(2).all(|pair| pair[0] != pair[1]));
+        assert_eq!(engine.seek_animation(0.75, Some(3)), 3);
+        let pose_b = snapshot(&engine);
+        for i in 0..6 {
+            assert_eq!(pose_a[i] == pose_b[i], i != 2);
+        }
+        engine.step_animation(0.1);
+        seek(&mut engine);
+        assert_eq!(engine.seek_animation(f32::NAN, None), 0);
+        assert_eq!(engine.seek_animation(0.5, Some(0)), 0);
+        assert_eq!(engine.seek_animation(0.5, Some(7)), 0);
+        assert_eq!(snapshot(&engine), pose_a);
+    }
 
     #[test]
     fn escapes_json_strings_with_pipes_quotes_and_unicode() {
