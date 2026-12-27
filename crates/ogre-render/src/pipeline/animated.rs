@@ -25,6 +25,9 @@ pub(super) struct Animated {
     skip: Vec<bool>,
     pending: Vec<usize>,
     data: Vec<Actor>,
+    uploaded: Vec<Actor>,
+    #[cfg(target_os = "android")]
+    filter: Option<coverage::Coverage>,
 }
 impl Animated {
     pub(super) fn new(
@@ -58,7 +61,13 @@ impl Animated {
         let rows = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Animated instances"),
             size: (CAPACITY * size_of::<Actor>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | if vulkan::coverage_enabled() {
+                    wgpu::BufferUsages::UNIFORM
+                } else {
+                    wgpu::BufferUsages::empty()
+                },
             mapped_at_creation: false,
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -125,6 +134,9 @@ impl Animated {
             skip: vec![],
             pending: vec![],
             data: vec![],
+            uploaded: vec![],
+            #[cfg(target_os = "android")]
+            filter: None,
         }
     }
 
@@ -204,6 +216,12 @@ impl Animated {
                 self.data.truncate(start);
                 continue;
             }
+            // Keep the low bit as the reflection flag. The compacted
+            // stream also needs the lead actor of each material group.
+            #[cfg(target_os = "android")]
+            for row in &mut self.data[start..] {
+                row.offsets[3] |= (start as u32) << 1;
+            }
             self.groups.push(Group {
                 lead: i,
                 start: start as u32,
@@ -213,7 +231,11 @@ impl Animated {
         if self.data.is_empty() {
             return;
         }
-        queue.write_buffer(&self.rows, 0, bytemuck::cast_slice(&self.data));
+        let bytes = bytemuck::cast_slice::<Actor, u8>(&self.data);
+        if bytemuck::cast_slice::<Actor, u8>(&self.uploaded) != bytes {
+            queue.write_buffer(&self.rows, 0, bytes);
+            self.uploaded.clone_from(&self.data);
+        }
         if self.binding.as_ref().is_none_or(|(b, _)| b != buffer) {
             self.binding = Some((
                 buffer.clone(),
@@ -234,6 +256,59 @@ impl Animated {
             ));
         }
     }
+    #[cfg(target_os = "android")]
+    pub(super) fn coverage_stats(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<[u32; 3]> {
+        self.filter
+            .as_ref()?
+            .stats(device, queue, self.groups.iter().map(|g| g.start))
+    }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn coverage(
+        &mut self,
+        device: &wgpu::Device,
+        camera: &wgpu::Buffer,
+        meshes: &HashMap<u32, GpuMesh>,
+        batches: &[InstancedBatch],
+        grid: Option<coverage::Grid>,
+    ) -> Option<&coverage::Coverage> {
+        let Some(grid) = grid.filter(|_| !self.groups.is_empty()) else {
+            self.filter = None;
+            return None;
+        };
+        let lead = &meshes[&batches[self.groups[0].lead].mesh_id.0];
+        if self.groups.iter().any(|group| {
+            let mesh = &meshes[&batches[group.lead].mesh_id.0];
+            mesh.index_buffer != lead.index_buffer || mesh.index_count != lead.index_count
+        }) {
+            self.filter = None;
+            return None;
+        }
+        let poses = &self.binding.as_ref().unwrap().0;
+        let count = self.data.len() as u32;
+        if !self
+            .filter
+            .as_ref()
+            .is_some_and(|f| f.matches(&lead.index_buffer, poses, lead.index_count, count, grid))
+        {
+            self.filter = coverage::Coverage::new(
+                device,
+                camera,
+                &self.rows,
+                poses,
+                &lead.index_buffer,
+                lead.index_count,
+                count,
+                grid,
+            );
+        }
+        self.filter.as_ref()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &self,
@@ -258,6 +333,11 @@ impl Animated {
             pass.set_bind_group(0, global, &[0]);
             pass.set_bind_group(1, material, &[slot as u32 * stride as u32]);
             pass.set_bind_group(2, &self.binding.as_ref().unwrap().1, &[]);
+            #[cfg(target_os = "android")]
+            if let Some(filter) = &self.filter {
+                filter.draw(pass, group.start);
+                continue;
+            }
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(
                 0..mesh.index_count,

@@ -14,7 +14,7 @@ pub use backend::{BackendKind, BackendPreference, RenderConfig};
 pub use compositor::{CompositorConfig, CompositorPassKind, EnvironmentPreset};
 pub use debug_draw::{DebugDrawFlags, DebugLineBatch, DebugVertex};
 pub use error::RenderError;
-pub use gpu_timer::GpuTimings;
+pub use gpu_timer::{GpuProfile, GpuTimings};
 pub use headless::{
     render_offscreen_rgba, render_offscreen_rgba_multi_skin, render_offscreen_rgba_skinned,
     OffscreenFrame,

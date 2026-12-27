@@ -1,0 +1,65 @@
+--- a/src/device/queue.rs
++++ b/src/device/queue.rs
+@@ -1264,6 +1264,20 @@
+                 .flat_map(|e| e.inner.list.iter().map(|b| b.as_ref()))
+                 .collect::<Vec<_>>();
+
++            // Observe completion before issuing a large frame. This query is
++            // protected by the same fence lock as submission and maintenance.
++            // An older value defers retirement. On query failure, retain the
++            // standard post-submit poll and its device error handling.
++            let observed = if cfg!(target_os = "android")
++                && command_buffers.len() == 1
++                && command_buffers[0].label() == "OgreWM Vulkan frame"
++            {
++                // SAFETY: this is the device's own fence under its write lock.
++                unsafe { self.device.raw().get_fence_value(fence.as_ref()) }.ok()
++            } else {
++                None
++            };
++
+             {
+                 let mut submit_surface_textures =
+                     SmallVec::<[&dyn hal::DynSurfaceTexture; 2]>::with_capacity(
+@@ -1309,7 +1323,7 @@
+             let (closures, _) =
+                 match self
+                     .device
+-                    .maintain(fence_guard, wgt::Maintain::Poll, snatch_guard)
++                    .maintain_observed(fence_guard, wgt::Maintain::Poll, snatch_guard, observed)
+                 {
+                     Ok(closures) => closures,
+                     Err(WaitIdleError::Device(err)) => {
+--- a/src/device/resource.rs
++++ b/src/device/resource.rs
+@@ -390,6 +390,16 @@
+         maintain: wgt::Maintain<crate::SubmissionIndex>,
+         snatch_guard: SnatchGuard,
+     ) -> Result<(UserClosures, bool), WaitIdleError> {
++        self.maintain_observed(fence, maintain, snatch_guard, None)
++    }
++
++    pub(crate) fn maintain_observed(
++        &self,
++        fence: crate::lock::RwLockReadGuard<ManuallyDrop<Box<dyn hal::DynFence>>>,
++        maintain: wgt::Maintain<crate::SubmissionIndex>,
++        snatch_guard: SnatchGuard,
++        observed: Option<crate::SubmissionIndex>,
++    ) -> Result<(UserClosures, bool), WaitIdleError> {
+         profiling::scope!("Device::maintain");
+
+         // Determine which submission index `maintain` represents.
+@@ -411,8 +421,11 @@
+             wgt::Maintain::Wait => self
+                 .last_successful_submission_index
+                 .load(Ordering::Acquire),
+-            wgt::Maintain::Poll => unsafe { self.raw().get_fence_value(fence.as_ref()) }
+-                .map_err(|e| self.handle_hal_error(e))?,
++            wgt::Maintain::Poll => match observed {
++                Some(value) => value,
++                None => unsafe { self.raw().get_fence_value(fence.as_ref()) }
++                    .map_err(|e| self.handle_hal_error(e))?,
++            },
+         };
+
+         // If necessary, wait for that submission to complete.

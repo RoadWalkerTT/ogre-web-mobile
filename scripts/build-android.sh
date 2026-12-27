@@ -7,9 +7,20 @@ OUT_DIR="${ROOT_DIR}/apps/mobile-shell/android/jniLibs"
 
 rustup target add aarch64-linux-android armv7-linux-androideabi
 
+# Opt-in path overrides are private to these Android builds. Keep ordinary
+# cargo builds and the shared registry untouched.
+build_flags=(--locked)
+if [[ "${OGRE_ANDROID_VULKAN_QUEUE:-0}" =~ ^(1|overlap|adaptive)$ ]]; then
+  mkdir -p "${ROOT_DIR}/target"
+  queue_work="$(mktemp -d "${ROOT_DIR}/target/vulkan.XXXXXXXX")"
+  trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$queue_work"' EXIT
+  python3 "${ROOT_DIR}/scripts/android-vulkan/stage.py" "${queue_work}/deps" "${ROOT_DIR}/Cargo.lock"
+  build_flags+=(--config "${queue_work}/deps/cargo.toml")
+fi
+
 if command -v cargo-ndk >/dev/null 2>&1; then
-  (ogre_privacy_rustflags aarch64-linux-android -C link-arg=-Wl,-z,max-page-size=16384; cargo ndk -t arm64-v8a -o "${OUT_DIR}" build --locked --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release)
-  (ogre_privacy_rustflags armv7-linux-androideabi; cargo ndk -t armeabi-v7a -o "${OUT_DIR}" build --locked --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release)
+  (ogre_privacy_rustflags aarch64-linux-android -C link-arg=-Wl,-z,max-page-size=16384; cargo ndk -t arm64-v8a -o "${OUT_DIR}" build "${build_flags[@]}" --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release)
+  (ogre_privacy_rustflags armv7-linux-androideabi; cargo ndk -t armeabi-v7a -o "${OUT_DIR}" build "${build_flags[@]}" --manifest-path "${ROOT_DIR}/Cargo.toml" -p ogre-mobile --release)
   exit 0
 fi
 
@@ -48,7 +59,7 @@ ogre_privacy_rustflags aarch64-linux-android -C link-arg=-Wl,-z,max-page-size=16
 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${LINKER_ARM64}" \
 CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="${AR_BIN}" \
 cargo build \
-  --locked \
+  "${build_flags[@]}" \
   --manifest-path "${ROOT_DIR}/Cargo.toml" \
   -p ogre-mobile \
   --release \
@@ -64,7 +75,7 @@ ogre_privacy_rustflags armv7-linux-androideabi
 CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="${LINKER_ARMV7}" \
 CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR="${AR_BIN}" \
 cargo build \
-  --locked \
+  "${build_flags[@]}" \
   --manifest-path "${ROOT_DIR}/Cargo.toml" \
   -p ogre-mobile \
   --release \

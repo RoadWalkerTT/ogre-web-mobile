@@ -1,0 +1,41 @@
+--- a/src/device/queue.rs
++++ b/src/device/queue.rs
+@@ -296,6 +296,8 @@
+ /// All uses of [`StagingBuffer`]s end up here.
+ #[derive(Debug)]
+ pub(crate) struct PendingWrites {
++    // Guarded by the queue's pending-writes lock. At most one deferral.
++    scene_poll_deferred: bool,
+     // The command encoder needs to be destroyed before any other resource in pending writes.
+     pub command_encoder: Box<dyn hal::DynCommandEncoder>,
+
+@@ -315,6 +317,7 @@
+     pub fn new(command_encoder: Box<dyn hal::DynCommandEncoder>) -> Self {
+         Self {
+             command_encoder,
++            scene_poll_deferred: false,
+             is_recording: false,
+             temp_resources: Vec::new(),
+             dst_buffers: FastHashMap::default(),
+@@ -1301,7 +1304,21 @@
+             // this will register the new submission to the life time tracker
+             self.lock_life()
+                 .track_submission(submit_index, active_executions);
++
++            // This Android-only renderer submits its scene and compositor in
++            // order. Keep both driver submissions, fences and lifetime entries.
++            // Poll once at the compositor so swapchain acquisition can start
++            // immediately. Never defer consecutive polls, empty submissions,
++            // arbitrary encoders or a submission that touches a surface.
++            let defer = cfg!(target_os = "android") && !pending_writes.scene_poll_deferred
++                && submit_surface_textures_owned.is_empty()
++                && command_buffers.len() == 1
++                && command_buffers[0].label() == "OgreWM Vulkan scene";
++            pending_writes.scene_poll_deferred = defer;
+             drop(pending_writes);
++            if defer {
++                break 'error Ok(Default::default());
++            }
+
+             // This will schedule destruction of all resources that are no longer needed
+             // by the user but used in the command stream, among other things.

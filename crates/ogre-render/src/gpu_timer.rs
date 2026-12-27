@@ -1,4 +1,4 @@
-//! Nonblocking timestamps for the four GPU passes. All query writes happen at
+//! Nonblocking GPU stage timings. All query writes happen at
 //! pass boundaries, using only the portable TIMESTAMP_QUERY feature.
 use std::sync::{
     atomic::{AtomicU8, Ordering},
@@ -9,7 +9,7 @@ const IDLE: u8 = 0;
 const PENDING: u8 = 1;
 const READY: u8 = 2;
 const FAILED: u8 = 3;
-const QUERIES: u32 = 8;
+const QUERIES: u32 = 12;
 const SIZE: u64 = QUERIES as u64 * 8;
 
 /// Pass durations in milliseconds. Omitted passes are zero. Durations exclude
@@ -24,32 +24,91 @@ pub struct GpuTimings {
     pub post_ms: f64,
 }
 
-// Put optional passes last. Only resolve the prefix written this frame.
-pub(crate) enum RenderStage {
-    Scene = 0,
-    Post = 2,
-    Shadow = 4,
+/// Detailed timings for the same frame returned by `gpu_times()`.
+/// Durations are milliseconds. A missing optional pass yields `None`. An
+/// observed zero means the device reported equal timestamps for the pair.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuProfile {
+    /// The original four counters, including visibility in scene time.
+    pub times: GpuTimings,
+    /// Scene render pass alone, excluding visibility compute.
+    pub main_ms: f64,
+    /// GPU triangle filtering, when enabled on Android Vulkan.
+    pub visibility_ms: Option<f64>,
+    /// Span from the prefilter through the additive upsample, before compositing.
+    pub bloom_ms: Option<f64>,
+    /// Whether the pre-skin compute pass was recorded.
+    pub pre_skin_recorded: bool,
+    /// Cumulative samples lost to full readback slots, map errors or invalid timestamps.
+    /// Reading only the latest result may also skip older completed samples.
+    pub skipped_frames: u64,
 }
-const PRE_SKIN: u32 = 6;
 
-impl GpuTimings {
-    fn decode(frame: u64, bytes: &[u8], period_ns: f64) -> Option<Self> {
-        let duration = |index: u32| {
-            let offset = index as usize * 8;
-            if offset >= bytes.len() {
-                return Some(0.);
-            }
-            let ticks = |offset| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
-            // A device reset can make a pair non-monotonic. Drop the sample.
-            let delta = ticks(offset + 8).checked_sub(ticks(offset))?;
-            Some(delta as f64 * period_ns / 1e6)
+#[derive(Clone, Copy)]
+pub(crate) enum RenderStage {
+    Scene,
+    Post,
+    Shadow,
+    Bloom,
+}
+const PRE_SKIN: usize = 4;
+const VISIBILITY: usize = 5;
+
+// Record pairs consecutively, in execution order. Keep the map with its
+// readback slot, so a frame with bloom but no shadows never resolves holes
+// or decodes timestamps left by a different frame.
+#[derive(Clone, Copy, Default)]
+struct Layout {
+    indices: [u8; QUERIES as usize / 2],
+    count: u8,
+}
+
+impl Layout {
+    fn allocate(&mut self, stage: usize) -> u32 {
+        debug_assert_eq!(self.indices[stage], 0);
+        let first = self.count;
+        self.count += 2;
+        self.indices[stage] = first + 1;
+        first.into()
+    }
+
+    fn size(&self) -> u64 {
+        u64::from(self.count) * 8
+    }
+
+    fn decode(&self, frame: u64, bytes: &[u8], period_ns: f64) -> Option<GpuProfile> {
+        if bytes.len() as u64 != self.size() || !period_ns.is_finite() || period_ns <= 0. {
+            return None;
+        }
+        let pair = |stage: usize| {
+            let offset = usize::from(self.indices[stage].checked_sub(1)?) * 8;
+            let tick = |i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+            Some((tick(offset), tick(offset + 8)))
         };
-        Some(Self {
-            frame,
-            pre_skin_ms: duration(PRE_SKIN)?,
-            shadow_ms: duration(RenderStage::Shadow as u32)?,
-            scene_ms: duration(RenderStage::Scene as u32)?,
-            post_ms: duration(RenderStage::Post as u32)?,
+        let span = |(start, end): (u64, u64)| {
+            // Reject device resets. Subtract ticks before converting to floating point.
+            Some(end.checked_sub(start)? as f64 * period_ns / 1e6)
+        };
+        let optional = |stage| match pair(stage) {
+            Some(ticks) => Some(Some(span(ticks)?)),
+            None => Some(None),
+        };
+        let main = pair(RenderStage::Scene as usize)?;
+        let start = pair(VISIBILITY).map_or(main.0, |v| v.0);
+        let pre_skin = optional(PRE_SKIN)?;
+        Some(GpuProfile {
+            times: GpuTimings {
+                frame,
+                pre_skin_ms: pre_skin.unwrap_or_default(),
+                shadow_ms: optional(RenderStage::Shadow as usize)?.unwrap_or_default(),
+                scene_ms: span((start, main.1))?,
+                post_ms: span(pair(RenderStage::Post as usize)?)?,
+            },
+            main_ms: span(main)?,
+            visibility_ms: optional(VISIBILITY)?,
+            bloom_ms: optional(RenderStage::Bloom as usize)?,
+            pre_skin_recorded: pre_skin.is_some(),
+            skipped_frames: 0,
         })
     }
 }
@@ -58,7 +117,7 @@ struct Readback {
     buffer: wgpu::Buffer,
     state: Arc<AtomicU8>,
     frame: u64,
-    size: u64,
+    layout: Layout,
 }
 
 pub(crate) struct GpuTimer {
@@ -67,7 +126,8 @@ pub(crate) struct GpuTimer {
     slots: [Readback; 3],
     period_ns: f64,
     frame: u64,
-    latest: Option<GpuTimings>,
+    latest: Option<GpuProfile>,
+    skipped: u64,
 }
 
 impl GpuTimer {
@@ -100,33 +160,42 @@ impl GpuTimer {
                 ),
                 state: Arc::new(AtomicU8::new(IDLE)),
                 frame: 0,
-                size: 0,
+                layout: Layout::default(),
             }),
             period_ns: f64::from(queue.get_timestamp_period()),
             frame: 0,
             latest: None,
+            skipped: 0,
         })
     }
 
     pub fn collect(&mut self) -> Option<GpuTimings> {
+        self.collect_profile().map(|sample| sample.times)
+    }
+
+    pub fn collect_profile(&mut self) -> Option<GpuProfile> {
         for slot in &mut self.slots {
             match slot.state.load(Ordering::Acquire) {
                 READY => {
-                    let bytes = slot.buffer.slice(..slot.size).get_mapped_range();
-                    if self.latest.is_none_or(|last| last.frame < slot.frame) {
-                        if let Some(sample) = GpuTimings::decode(slot.frame, &bytes, self.period_ns)
-                        {
+                    let bytes = slot.buffer.slice(..slot.layout.size()).get_mapped_range();
+                    if let Some(sample) = slot.layout.decode(slot.frame, &bytes, self.period_ns) {
+                        if self.latest.is_none_or(|last| last.times.frame < slot.frame) {
                             self.latest = Some(sample);
                         }
+                    } else {
+                        self.skipped += 1;
                     }
                 }
-                FAILED => {}
+                FAILED => self.skipped += 1,
                 _ => continue,
             }
             slot.buffer.unmap();
             slot.state.store(IDLE, Ordering::Relaxed);
         }
-        self.latest
+        self.latest.map(|sample| GpuProfile {
+            skipped_frames: self.skipped,
+            ..sample
+        })
     }
 
     pub fn begin(&mut self) -> Option<Recording<'_>> {
@@ -134,12 +203,16 @@ impl GpuTimer {
         self.frame += 1;
         // Never drain or wait for an old map. A gap in the returned frame
         // sequence records that a sample was skipped.
-        let slot = self
+        let Some(slot) = self
             .slots
             .iter_mut()
-            .find(|s| s.state.load(Ordering::Relaxed) == IDLE)?;
+            .find(|s| s.state.load(Ordering::Relaxed) == IDLE)
+        else {
+            self.skipped += 1;
+            return None;
+        };
         slot.frame = self.frame;
-        slot.size = 0;
+        slot.layout = Layout::default();
         Some(Recording {
             queries: &self.queries,
             resolve: &self.resolve,
@@ -156,8 +229,7 @@ pub(crate) struct Recording<'a> {
 
 impl<'a> Recording<'a> {
     pub fn render(&mut self, stage: RenderStage) -> wgpu::RenderPassTimestampWrites<'a> {
-        let index = stage as u32;
-        self.slot.size = self.slot.size.max(u64::from(index + 2) * 8);
+        let index = self.slot.layout.allocate(stage as usize);
         wgpu::RenderPassTimestampWrites {
             query_set: self.queries,
             beginning_of_pass_write_index: Some(index),
@@ -166,36 +238,51 @@ impl<'a> Recording<'a> {
     }
 
     pub fn pre_skin(&mut self) -> wgpu::ComputePassTimestampWrites<'a> {
-        self.slot.size = SIZE;
+        self.compute(PRE_SKIN)
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub fn visibility(&mut self) -> wgpu::ComputePassTimestampWrites<'a> {
+        self.compute(VISIBILITY)
+    }
+
+    fn compute(&mut self, stage: usize) -> wgpu::ComputePassTimestampWrites<'a> {
+        let index = self.slot.layout.allocate(stage);
         wgpu::ComputePassTimestampWrites {
             query_set: self.queries,
-            beginning_of_pass_write_index: Some(PRE_SKIN),
-            end_of_pass_write_index: Some(PRE_SKIN + 1),
+            beginning_of_pass_write_index: Some(index),
+            end_of_pass_write_index: Some(index + 1),
         }
     }
 
     pub fn resolve(&self, encoder: &mut wgpu::CommandEncoder) {
         encoder.resolve_query_set(
             self.queries,
-            0..(self.slot.size / 8) as u32,
+            0..u32::from(self.slot.layout.count),
             self.resolve,
             0,
         );
-        encoder.copy_buffer_to_buffer(self.resolve, 0, &self.slot.buffer, 0, self.slot.size);
+        encoder.copy_buffer_to_buffer(
+            self.resolve,
+            0,
+            &self.slot.buffer,
+            0,
+            self.slot.layout.size(),
+        );
     }
 
     pub fn submitted(self) {
         let state = Arc::clone(&self.slot.state);
         state.store(PENDING, Ordering::Relaxed);
-        self.slot
-            .buffer
-            .slice(..self.slot.size)
-            .map_async(wgpu::MapMode::Read, move |result| {
+        self.slot.buffer.slice(..self.slot.layout.size()).map_async(
+            wgpu::MapMode::Read,
+            move |result| {
                 state.store(
                     if result.is_ok() { READY } else { FAILED },
                     Ordering::Release,
                 );
-            });
+            },
+        );
     }
 }
 
@@ -205,23 +292,61 @@ mod tests {
 
     #[test]
     fn optional_passes_and_period_conversion() {
-        let data = [100_u64, 200, 50, 250, 300, 600, 400, 800].map(u64::to_le_bytes);
+        let mut layout = Layout::default();
+        for stage in [
+            PRE_SKIN,
+            RenderStage::Shadow as usize,
+            VISIBILITY,
+            RenderStage::Scene as usize,
+            RenderStage::Bloom as usize,
+            RenderStage::Post as usize,
+        ] {
+            layout.allocate(stage);
+        }
+        let data = [
+            100_u64, 100, 200, 500, 600, 800, 900, 1200, 1250, 1650, 1700, 1800,
+        ]
+        .map(u64::to_le_bytes);
         let bytes = data.as_flattened();
-        let times = GpuTimings::decode(7, bytes, 2.5).unwrap();
+        let sample = layout.decode(7, bytes, 2.5).unwrap();
         assert_eq!(
-            times,
+            sample.times,
             GpuTimings {
                 frame: 7,
-                pre_skin_ms: 0.001,
+                pre_skin_ms: 0.,
                 shadow_ms: 0.00075,
-                scene_ms: 0.00025,
-                post_ms: 0.0005
+                scene_ms: 0.0015,
+                post_ms: 0.00025,
             }
         );
-        let sparse = GpuTimings::decode(8, &bytes[..32], 1.).unwrap();
-        assert_eq!((sparse.shadow_ms, sparse.pre_skin_ms), (0., 0.));
-        let out_of_order = [500_u64, 8].map(u64::to_le_bytes);
-        assert!(GpuTimings::decode(9, out_of_order.as_flattened(), 1.).is_none());
+        assert!(sample.pre_skin_recorded);
+        assert_eq!(sample.main_ms, 0.00075);
+        assert_eq!(sample.visibility_ms, Some(0.0005));
+        assert_eq!(sample.bloom_ms, Some(0.001));
+        assert!(layout.decode(8, &bytes[..32], 1.).is_none());
+        assert!(layout.decode(8, bytes, f64::NAN).is_none());
+        let mut invalid = data;
+        invalid[5] = 599_u64.to_le_bytes();
+        assert!(layout.decode(9, invalid.as_flattened(), 1.).is_none());
+    }
+
+    #[test]
+    fn bloom_without_shadows_uses_a_contiguous_query_range() {
+        let mut layout = Layout::default();
+        for (stage, index) in [
+            (RenderStage::Scene, 0),
+            (RenderStage::Bloom, 2),
+            (RenderStage::Post, 4),
+        ] {
+            assert_eq!(layout.allocate(stage as usize), index);
+        }
+        let bytes = [1_u64, 3, 4, 7, 8, 10].map(u64::to_le_bytes);
+        let sample = layout.decode(3, bytes.as_flattened(), 1e6).unwrap();
+        assert_eq!(sample.times.scene_ms, sample.main_ms);
+        assert_eq!(sample.bloom_ms, Some(3.));
+        assert_eq!(sample.visibility_ms, None);
+        assert!(!sample.pre_skin_recorded);
+        assert_eq!(sample.times.shadow_ms, 0.);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -283,7 +408,21 @@ mod tests {
                     timestamp_writes: Some(timing.pre_skin()),
                 });
             }
-            for stage in [RenderStage::Shadow, RenderStage::Scene, RenderStage::Post] {
+            for stage in [
+                RenderStage::Shadow,
+                RenderStage::Scene,
+                RenderStage::Bloom,
+                RenderStage::Post,
+            ] {
+                if matches!(stage, RenderStage::Bloom) && frame != 5 {
+                    continue;
+                }
+                if matches!(stage, RenderStage::Scene) && frame == 2 {
+                    let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: None,
+                        timestamp_writes: Some(timing.visibility()),
+                    });
+                }
                 if frame > 3 && matches!(stage, RenderStage::Shadow) {
                     continue;
                 }
@@ -312,6 +451,12 @@ mod tests {
             let _ = device.poll(wgpu::Maintain::Wait);
             let sample = timer.collect().unwrap();
             assert_eq!(sample.frame, frame);
+            let detail = timer.collect_profile().unwrap();
+            assert_eq!(detail.times, sample);
+            assert_eq!(detail.pre_skin_recorded, frame == 2);
+            assert_eq!(detail.visibility_ms.is_some(), frame == 2);
+            assert_eq!(detail.bloom_ms.is_some(), frame == 5);
+            assert_eq!(detail.skipped_frames, 1);
             assert!(sample.scene_ms.is_finite() && sample.post_ms.is_finite());
             if frame > 2 {
                 assert_eq!(sample.pre_skin_ms, 0.);

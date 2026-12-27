@@ -1,5 +1,14 @@
 mod animated;
+mod graph;
+use graph::{Pass, Resource};
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+mod pacing;
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+mod scheduler;
+mod vulkan;
 use crate::backend::{BackendKind, RenderConfig};
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+mod coverage;
 use crate::compositor::CompositorConfig;
 use crate::debug_draw::{DebugDrawFlags, DebugLineBatch, DebugVertex};
 use crate::error::RenderError;
@@ -275,7 +284,13 @@ impl GpuMesh {
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("OgreWM IndexBuffer"),
             contents: bytemuck::cast_slice(indices),
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::INDEX
+                | wgpu::BufferUsages::COPY_DST
+                | if vulkan::coverage_enabled() {
+                    usage & wgpu::BufferUsages::STORAGE
+                } else {
+                    wgpu::BufferUsages::empty()
+                },
         });
 
         Self {
@@ -588,12 +603,25 @@ impl GpuTexture {
 /// - Instanced Cook-Torrance GGX PBR + Multi-Light + Procedural IBL + Texture Mapping
 /// - Compositor Post-Process pass (Bloom + FXAA + ACES Filmic Tone Mapping)
 pub struct PbrRenderer {
+    graph: Option<graph::Plan>,
+    #[cfg(target_os = "android")]
+    acquisition: Option<pacing::Acquisition<wgpu::SurfaceTexture>>,
+    #[cfg(target_os = "android")]
+    paced_frames: u32,
+    #[cfg(target_os = "android")]
+    schedule: scheduler::Scheduler,
+    #[cfg(target_os = "android")]
+    surface: std::sync::Arc<wgpu::Surface<'static>>,
+    #[cfg(not(target_os = "android"))]
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
     device: wgpu::Device,
     queue: wgpu::Queue,
     backend: BackendKind,
     timer: Option<GpuTimer>,
+    #[cfg(target_os = "android")]
+    subpixel_bits: u32,
+    vulkan: Option<Box<vulkan::VulkanFrame>>,
     clear_color: wgpu::Color,
     compositor: CompositorConfig,
 
@@ -640,6 +668,9 @@ pub struct PbrRenderer {
     skin_stride: u64,
     skin_capacity: usize,
     skin_staging: Vec<u8>,
+    last_camera: Option<CameraUniform>,
+    last_lights: Option<LightArrayUniform>,
+    last_cascades: Vec<u8>,
     ibl: GpuIblResources,
     frame_bind_group_layout: wgpu::BindGroupLayout,
     shadow_bind_group_layout: wgpu::BindGroupLayout,
@@ -823,7 +854,7 @@ impl PbrRenderer {
 
         // Only enable portable pass timestamps when advertised. No query
         // resources are allocated until the application opts in.
-        let timing = if backend == BackendKind::WebGpu {
+        let timing = if backend == BackendKind::WebGpu || vulkan::enabled(backend) {
             wgpu::Features::TIMESTAMP_QUERY
         } else {
             wgpu::Features::empty()
@@ -1031,7 +1062,13 @@ impl PbrRenderer {
         let skin_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("OgreWM Dynamic Skin Palette Buffer"),
             contents: &skin_staging,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::COPY_DST
+                | if vulkan::enabled(backend) {
+                    shadow_cache::palette_usage()
+                } else {
+                    wgpu::BufferUsages::empty()
+                },
         });
 
         let shadow_cascade_stride = align_up(size_of::<ShadowCascadeUniform>() as u64, alignment);
@@ -1293,13 +1330,20 @@ impl PbrRenderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &position,
         }];
-        let shadow_cache = if backend == BackendKind::WebGpu && shadow_cache::supported(&device) {
+        let shadow_cache = if (backend == BackendKind::WebGpu || vulkan::enabled(backend))
+            && shadow_cache::supported(&device)
+        {
             shadow_desc.label = Some("OgreWM projected shadow pipeline");
             shadow_desc.vertex.entry_point = Some("vs_prepared");
             shadow_desc.vertex.buffers = &cached_layout;
             Some(ShadowCache::new(
                 &device,
-                device.create_render_pipeline(&shadow_desc),
+                &shadow_desc,
+                &shadow_bind_group_layout,
+                adapter
+                    .get_downlevel_capabilities()
+                    .flags
+                    .contains(wgpu::DownlevelFlags::VERTEX_STORAGE),
             ))
         } else {
             None
@@ -1431,12 +1475,29 @@ impl PbrRenderer {
         };
 
         Ok(Self {
+            graph: None,
+            #[cfg(target_os = "android")]
+            acquisition: None,
+            #[cfg(target_os = "android")]
+            paced_frames: 0,
+            #[cfg(target_os = "android")]
+            schedule: scheduler::Scheduler::default(),
+            #[cfg(target_os = "android")]
+            surface: std::sync::Arc::new(surface),
+            #[cfg(not(target_os = "android"))]
             surface,
             surface_config,
             device,
             queue,
             backend,
             timer: None,
+            #[cfg(target_os = "android")]
+            subpixel_bits: if vulkan::enabled(backend) {
+                vulkan::subpixel_bits(&adapter)
+            } else {
+                0
+            },
+            vulkan: vulkan::enabled(backend).then(|| Box::new(vulkan::VulkanFrame::new())),
             clear_color,
             compositor: default_compositor,
             scene_color_format,
@@ -1475,6 +1536,9 @@ impl PbrRenderer {
             skin_stride,
             skin_capacity,
             skin_staging,
+            last_camera: None,
+            last_lights: None,
+            last_cascades: Vec::new(),
             ibl,
             frame_bind_group_layout,
             shadow_bind_group_layout,
@@ -1537,6 +1601,82 @@ impl PbrRenderer {
             .map_or(0, |buffer| buffer.size() as u32)
     }
 
+    /// Redirect Android Vulkan frames to a full-resolution texture, including
+    /// all postprocessing. Returns false on other backends. Disable to resume
+    /// presentation and release both textures. This does not wait for the GPU.
+    #[cfg(target_os = "android")]
+    pub fn set_offscreen_capture(&mut self, enabled: bool) -> bool {
+        let Some(frame) = self.vulkan.as_deref_mut() else {
+            return false;
+        };
+        if frame.capture.is_some() != enabled {
+            self.schedule.reset();
+            frame.capture =
+                enabled.then(|| vulkan::Capture::new(&self.device, &self.surface_config));
+        }
+        true
+    }
+
+    /// Latest queued offscreen copy. Read only after rendering a frame at
+    /// the current size. The next captured frame overwrites the same texture.
+    #[cfg(target_os = "android")]
+    pub fn captured_frame(&self) -> Option<&wgpu::Texture> {
+        Some(&self.vulkan.as_ref()?.capture.as_ref()?.snapshot)
+    }
+
+    /// Select "auto", "single" or "split" on a Vulkan renderer built with
+    /// adaptive queue support and automatic pacing. Unknown or unsupported
+    /// selectors return false without changing policy. Capture is independent.
+    #[cfg(target_os = "android")]
+    pub fn set_android_submission(&mut self, mode: &str) -> bool {
+        self.vulkan.is_some()
+            && option_env!("OGRE_ANDROID_VULKAN_QUEUE") == Some("adaptive")
+            && option_env!("OGRE_ANDROID_VULKAN_PACING") == Some("auto")
+            && self.schedule.select(mode)
+    }
+
+    /// Display frames with at least 2.5 ms of exposed acquisition wait,
+    /// frames with a delayed sampled completion, and trials started.
+    /// Only auto samples completions and starts trials.
+    #[cfg(target_os = "android")]
+    pub fn android_scheduler_pressure(&self) -> [u64; 3] {
+        self.schedule.pressure
+    }
+
+    /// Under automatic pacing, returns successful combined frames, split
+    /// frames and policy switches, plus the latest driver acquisition time
+    /// in microseconds (including any retry, excluding thread scheduling).
+    /// Counters span resize and capture. Capture frames are excluded.
+    #[cfg(target_os = "android")]
+    pub fn android_schedule_stats(&self) -> ([u32; 3], u64) {
+        (self.schedule.counts, self.schedule.driver_us)
+    }
+
+    /// Completed acquisition requests, pose dispatches in the last frame,
+    /// and whether the HDR bloom chain uses one texture. No GPU readback.
+    #[cfg(target_os = "android")]
+    pub fn android_frame_stats(&self) -> [u32; 3] {
+        let dispatches = self
+            .shadow_cache
+            .as_ref()
+            .filter(|_| self.graph.is_some_and(|p| p.runs(Pass::Skin)))
+            .map_or(0, ShadowCache::dispatch_count);
+        [
+            self.paced_frames,
+            dispatches,
+            u32::from(self.bloom.uses_mip_chain()),
+        ]
+    }
+
+    /// Read input triangles, submitted triangles and scratch bytes after
+    /// a diagnostic run. This waits for GPU completion. Never call per frame.
+    #[cfg(target_os = "android")]
+    pub fn coverage_stats(&self) -> Option<[u32; 3]> {
+        self.animated
+            .as_ref()?
+            .coverage_stats(&self.device, &self.queue)
+    }
+
     pub fn animated_stats(&self) -> [u32; 2] {
         self.animated
             .as_ref()
@@ -1557,6 +1697,19 @@ impl PbrRenderer {
     /// Returns the most recently completed sample without waiting on the queue.
     pub fn gpu_times(&mut self) -> Option<GpuTimings> {
         self.timer.as_mut()?.collect()
+    }
+
+    /// Returns the latest completed GPU stage breakdown without draining the device.
+    /// Check `times.frame` to distinguish a new sample from the previous one.
+    pub fn gpu_profile(&mut self) -> Option<crate::GpuProfile> {
+        self.timer.as_mut()?.collect_profile()
+    }
+
+    /// Wait for submitted GPU work at a native benchmark boundary or teardown.
+    /// This is a blocking operation and should not be called once per frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_for_completion(&self) {
+        self.device.poll(wgpu::Maintain::Wait);
     }
 
     pub const fn backend(&self) -> BackendKind {
@@ -1642,9 +1795,18 @@ impl PbrRenderer {
         let uniform = SkinUniform::from_matrices(matrices);
         let bytes = bytemuck::bytes_of(&uniform);
         let offset = slot_idx * (self.skin_stride as usize);
-        self.skin_staging[offset..offset + bytes.len()].copy_from_slice(bytes);
-        self.queue
-            .write_buffer(&self.skin_buffer, offset as u64, bytes);
+        if let Some(frame) = &mut self.vulkan {
+            frame.palettes.stage(
+                &mut self.skin_staging,
+                self.skin_stride as usize,
+                slot_idx,
+                bytes,
+            );
+        } else {
+            self.skin_staging[offset..offset + bytes.len()].copy_from_slice(bytes);
+            self.queue
+                .write_buffer(&self.skin_buffer, offset as u64, bytes);
+        }
     }
 
     fn ensure_skin_capacity(&mut self, required: usize) {
@@ -1666,9 +1828,18 @@ impl PbrRenderer {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("OgreWM Dynamic Skin Palette Buffer"),
                 contents: &self.skin_staging,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::UNIFORM
+                    | wgpu::BufferUsages::COPY_DST
+                    | if self.vulkan.is_some() {
+                        shadow_cache::palette_usage()
+                    } else {
+                        wgpu::BufferUsages::empty()
+                    },
             });
         self.skin_capacity = next_cap;
+        if let Some(frame) = &mut self.vulkan {
+            frame.palettes.reset();
+        }
         if let Some(cache) = &mut self.shadow_cache {
             cache.invalidate()
         }
@@ -1708,9 +1879,14 @@ impl PbrRenderer {
         if self.surface_config.width == w && self.surface_config.height == h {
             return;
         }
+        #[cfg(target_os = "android")]
+        self.schedule.reset();
         self.surface_config.width = w;
         self.surface_config.height = h;
         self.surface.configure(&self.device, &self.surface_config);
+        if let Some(frame) = self.vulkan.as_deref_mut().filter(|f| f.capture.is_some()) {
+            frame.capture = Some(vulkan::Capture::new(&self.device, &self.surface_config));
+        }
 
         let (scene_tex, scene_view) =
             create_scene_color_texture(&self.device, w, h, self.scene_color_format);
@@ -1992,6 +2168,9 @@ impl PbrRenderer {
         }
         let next_cap = required.next_power_of_two().max(INITIAL_INSTANCE_CAPACITY);
         self.instance_buffer = create_instance_buffer(&self.device, next_cap);
+        if let Some(frame) = &mut self.vulkan {
+            frame.instances.clear();
+        }
         self.instance_capacity = next_cap;
     }
 
@@ -2112,7 +2291,50 @@ impl PbrRenderer {
             self.surface_config.format.is_srgb(),
         );
 
-        let draw_shadows = light_uniform.shadow_params[0] > 0.0 && !batches.is_empty();
+        let plan = graph::Plan::get(
+            &mut self.graph,
+            graph::Key {
+                shadows: light_uniform.shadow_params[0] > 0.0 && !batches.is_empty(),
+                skin: self.shadow_cache.is_some(),
+                coverage: self.animated.is_some() && vulkan::coverage_enabled(),
+                msaa: self.scene_msaa_view.is_some(),
+                bloom: self.compositor.bloom_intensity > 0.001,
+                capture: self
+                    .vulkan
+                    .as_ref()
+                    .is_some_and(|frame| frame.capture.is_some()),
+            },
+        );
+        let draw_shadows = plan.runs(Pass::Shadow);
+        let mode = option_env!("OGRE_ANDROID_VULKAN_QUEUE");
+        let combined = self.vulkan.is_some() && vulkan::single_submit(mode, plan.runs(Pass::Copy));
+        #[cfg(target_os = "android")]
+        let automatic = self.vulkan.is_some()
+            && mode == Some("adaptive")
+            && option_env!("OGRE_ANDROID_VULKAN_PACING") == Some("auto")
+            && plan.runs(Pass::Present);
+        #[cfg(target_os = "android")]
+        let combined = if automatic {
+            self.schedule.begin(std::time::Instant::now())
+        } else {
+            combined
+        };
+        // Only a combined submission can overlap the wait with command
+        // recording. wgpu takes a fence write lock during submission.
+        #[cfg(target_os = "android")]
+        let acquiring_early = if combined
+            && plan.runs(Pass::Present)
+            && (automatic || option_env!("OGRE_ANDROID_VULKAN_PACING") == Some("1"))
+        {
+            if self.acquisition.is_none() {
+                let surface = self.surface.clone();
+                self.acquisition =
+                    pacing::Acquisition::spawn(move || surface.get_current_texture());
+            }
+            self.acquisition.as_mut().is_some_and(|p| p.begin())
+        } else {
+            false
+        };
         let active_shadow_tiles = if spot_shadow.is_some() {
             SHADOW_ATLAS_TILES
         } else {
@@ -2131,13 +2353,22 @@ impl PbrRenderer {
                 let off = SHADOW_CASCADE_COUNT * self.shadow_cascade_stride as usize;
                 self.cascade_staging[off..off + b.len()].copy_from_slice(b);
             }
-            self.queue
-                .write_buffer(&self.shadow_cascade_buffer, 0, &self.cascade_staging);
+            if self.last_cascades != self.cascade_staging {
+                self.queue
+                    .write_buffer(&self.shadow_cascade_buffer, 0, &self.cascade_staging);
+                self.last_cascades.clone_from(&self.cascade_staging);
+            }
         }
-        self.queue
-            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
-        self.queue
-            .write_buffer(&self.light_buffer, 0, bytemuck::bytes_of(&light_uniform));
+        let camera = bytemuck::bytes_of(&cam_uniform);
+        if self.last_camera.as_ref().map(bytemuck::bytes_of) != Some(camera) {
+            self.queue.write_buffer(&self.camera_buffer, 0, camera);
+            self.last_camera = Some(cam_uniform);
+        }
+        let lights = bytemuck::bytes_of(&light_uniform);
+        if self.last_lights.as_ref().map(bytemuck::bytes_of) != Some(lights) {
+            self.queue.write_buffer(&self.light_buffer, 0, lights);
+            self.last_lights = Some(light_uniform);
+        }
         let post_bytes = bytemuck::bytes_of(&post_uniform);
         if self.last_post.as_ref().map(bytemuck::bytes_of) != Some(post_bytes) {
             self.queue
@@ -2145,8 +2376,8 @@ impl PbrRenderer {
             self.last_post = Some(post_uniform);
         }
 
+        self.stream_instances.clear();
         if !instances.is_empty() {
-            self.stream_instances.clear();
             self.stream_instances
                 .extend(instances.iter().map(|&transform| StreamInstance {
                     transform,
@@ -2165,11 +2396,6 @@ impl PbrRenderer {
                     }
                 }
             }
-            self.queue.write_buffer(
-                &self.instance_buffer,
-                0,
-                bytemuck::cast_slice(&self.stream_instances),
-            );
         }
 
         let dirty = self.material_frame.prepare(
@@ -2191,24 +2417,58 @@ impl PbrRenderer {
             );
         }
 
-        let output = match self.surface.get_current_texture() {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.device, &self.surface_config);
+        // Only Android Vulkan submits the offscreen passes independently.
+        // All other backends retain their original single submission.
+        let mut output = if self.vulkan.is_none() {
+            let Some(output) =
+                acquire_image(&self.surface, &self.device, &self.surface_config, false)?
+            else {
                 return Ok(FrameRenderStats::default());
-            }
-            Err(err) => return Err(RenderError::SurfaceError(err.to_string())),
+            };
+            Some(output)
+        } else {
+            None
         };
-
-        let swapchain_view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("OgreWM Compositor Frame Encoder"),
+                label: Some(if combined {
+                    "OgreWM Vulkan frame"
+                } else if self.vulkan.is_some() {
+                    "OgreWM Vulkan scene"
+                } else {
+                    "OgreWM Compositor Frame Encoder"
+                }),
             });
+        let instance_bytes = bytemuck::cast_slice(&self.stream_instances);
+        if let Some(frame) = self.vulkan.as_deref_mut() {
+            frame.palettes.flush(
+                self.skin_stride as usize,
+                size_of::<SkinUniform>(),
+                |span| {
+                    frame
+                        .belt
+                        .write_buffer(
+                            &mut encoder,
+                            &self.skin_buffer,
+                            span.start as u64,
+                            NonZeroU64::new(span.len() as u64).unwrap(),
+                            &self.device,
+                        )
+                        .copy_from_slice(&self.skin_staging[span]);
+                },
+            );
+            frame.upload_instances(
+                &self.device,
+                &mut encoder,
+                &self.instance_buffer,
+                instance_bytes,
+            );
+        } else if !instance_bytes.is_empty() {
+            self.queue
+                .write_buffer(&self.instance_buffer, 0, instance_bytes);
+        }
 
         let debug_vertex_count = if self.debug_flags.any_enabled() {
             self.debug_batch.build_for_scene(scene, self.debug_flags);
@@ -2230,10 +2490,11 @@ impl PbrRenderer {
         let mut timing = self.timer.as_mut().and_then(GpuTimer::begin);
         // Pass 1: 3-Cascade Directional Shadow Map Atlas (1536x512, single render pass via viewports)
         if draw_shadows {
-            if let Some(cache) = &mut self.shadow_cache {
+            if let Some(cache) = self.shadow_cache.as_mut().filter(|_| plan.runs(Pass::Skin)) {
                 cache.prepare(
                     &self.device,
                     &self.queue,
+                    self.vulkan.as_mut().map(|frame| &mut frame.belt),
                     &mut encoder,
                     batches,
                     &self.gpu_meshes,
@@ -2250,7 +2511,7 @@ impl PbrRenderer {
                     view: &self.shadow_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        store: plan.store(Resource::Atlas),
                     }),
                     stencil_ops: None,
                 }),
@@ -2262,6 +2523,11 @@ impl PbrRenderer {
             shadow_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
 
             let mut cached = false;
+            let mut prepared_indices = None;
+            let mut depth_instances = self
+                .shadow_cache
+                .as_ref()
+                .and_then(ShadowCache::depth_instances);
             for tile_idx in 0..active_shadow_tiles {
                 let tile_x = (tile_idx as u32) * SHADOW_TILE_SIZE;
                 shadow_pass.set_viewport(
@@ -2303,8 +2569,23 @@ impl PbrRenderer {
                     if gpu_mesh.index_count == 0 {
                         continue;
                     }
-                    let skin_slot = (batch.skin_index as usize).min(self.skin_capacity - 1) as u32;
-                    let skin_off = skin_slot * (self.skin_stride as u32);
+                    let prepared = self.shadow_cache.as_ref().and_then(|cache| {
+                        cache
+                            .prepared(index)
+                            .map(|(buffer, base)| (&cache.pipeline, buffer, base))
+                    });
+                    if let (Some(instances), Some((_, _, base))) = (&mut depth_instances, prepared)
+                    {
+                        instances.push(gpu_mesh, base as u32);
+                        continue;
+                    }
+                    // vs_prepared reads world positions and the cascade only.
+                    let skin_off = if prepared.is_some() {
+                        0
+                    } else {
+                        (batch.skin_index as usize).min(self.skin_capacity - 1) as u32
+                            * self.skin_stride as u32
+                    };
                     if bound_skin != Some(skin_off) {
                         shadow_pass.set_bind_group(
                             0,
@@ -2313,27 +2594,27 @@ impl PbrRenderer {
                         );
                         bound_skin = Some(skin_off);
                     }
-                    if let Some((pipeline, slice)) = self
-                        .shadow_cache
-                        .as_ref()
-                        .and_then(|cache| cache.positions(index).map(|buf| (&cache.pipeline, buf)))
-                    {
+                    if let Some((pipeline, positions, base)) = prepared {
                         if !cached {
                             shadow_pass.set_pipeline(pipeline);
+                            shadow_pass.set_vertex_buffer(0, positions.slice(..));
                             cached = true;
                         }
-                        shadow_pass.set_vertex_buffer(0, slice);
-                        shadow_pass.set_index_buffer(
-                            gpu_mesh.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        shadow_pass.draw_indexed(0..gpu_mesh.index_count, 0, 0..1);
+                        if prepared_indices != Some(&gpu_mesh.index_buffer) {
+                            shadow_pass.set_index_buffer(
+                                gpu_mesh.index_buffer.slice(..),
+                                wgpu::IndexFormat::Uint32,
+                            );
+                            prepared_indices = Some(&gpu_mesh.index_buffer);
+                        }
+                        shadow_pass.draw_indexed(0..gpu_mesh.index_count, base, 0..1);
                         bound_mesh = None;
                         continue;
                     }
                     if cached {
                         shadow_pass.set_pipeline(&self.shadow_pipeline);
                         cached = false;
+                        prepared_indices = None;
                     }
                     if bound_mesh != Some(batch.mesh_id) {
                         shadow_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
@@ -2346,6 +2627,17 @@ impl PbrRenderer {
                     let end = batch.first_instance + batch.instance_count;
                     shadow_pass.draw_indexed(0..gpu_mesh.index_count, 0, batch.first_instance..end);
                 }
+                if let Some(instances) = depth_instances.as_mut().filter(|i| i.has_draws()) {
+                    instances.draw_tile(&mut shadow_pass, &self.shadow_bind_group, dyn_off);
+                    shadow_pass.set_pipeline(&self.shadow_pipeline);
+                }
+            }
+            if let Some(instances) = depth_instances {
+                let rows = instances.finish();
+                self.shadow_cache
+                    .as_mut()
+                    .unwrap()
+                    .upload_depth_rows(&self.queue, rows);
             }
         }
 
@@ -2361,6 +2653,30 @@ impl PbrRenderer {
             );
         }
 
+        // Record both boundaries of the optional visibility pass. The timer
+        // also preserves the inclusive scene span for existing consumers.
+        #[cfg(target_os = "android")]
+        {
+            if let Some(actors) = &mut self.animated {
+                let grid = coverage::Grid::for_surface(
+                    self.surface_config.width,
+                    self.surface_config.height,
+                    self.active_msaa_samples,
+                    self.subpixel_bits,
+                )
+                .filter(|_| plan.runs(Pass::Visibility));
+                if let Some(filter) = actors.coverage(
+                    &self.device,
+                    &self.camera_buffer,
+                    &self.gpu_meshes,
+                    batches,
+                    grid,
+                ) {
+                    filter.encode(&mut encoder, timing.as_mut().map(|t| t.visibility()));
+                }
+            }
+        }
+
         // Pass 2: Main Offscreen Instanced PBR + Optional HDRI Skybox Pass (MSAA 1x or 4x)
         let mut draw_calls = 0u32;
         {
@@ -2368,9 +2684,9 @@ impl PbrRenderer {
                 Some(msaa_view) => (
                     msaa_view,
                     Some(&self.scene_color_view),
-                    wgpu::StoreOp::Discard,
+                    plan.store(Resource::Samples),
                 ),
-                None => (&self.scene_color_view, None, wgpu::StoreOp::Store),
+                None => (&self.scene_color_view, None, plan.store(Resource::Color)),
             };
             let mut scene_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("OgreWM Scene PBR RenderPass"),
@@ -2387,7 +2703,7 @@ impl PbrRenderer {
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         // The compositor reads scene color only. Keep the shadow atlas.
-                        store: wgpu::StoreOp::Discard,
+                        store: plan.store(Resource::Depth),
                     }),
                     stencil_ops: None,
                 }),
@@ -2523,6 +2839,9 @@ impl PbrRenderer {
                 scene_pass.set_bind_group(0, &self.frame_bind_group, &[0]);
                 scene_pass.draw(0..3, 0..1);
                 draw_calls += 1;
+                // The opaque draw may have bound a prepared pose stream. Even
+                // the same mesh needs ordinary vertices for transparency.
+                bound_mesh = None;
                 bound_pipeline = None;
                 bound_skin = Some(0);
             }
@@ -2549,20 +2868,98 @@ impl PbrRenderer {
         }
 
         // Pass 2.5: Multi-Stage Dual Kawase Bloom Pyramid (half-res + quarter-res HDR)
-        if self.compositor.bloom_intensity > 0.001 {
-            self.bloom.encode(&mut encoder);
+        if plan.runs(Pass::Bloom) {
+            self.bloom.encode_timed(
+                &mut encoder,
+                timing.as_mut().map(|t| t.render(RenderStage::Bloom)),
+            );
         }
+
+        if let Some(frame) = self.vulkan.as_deref_mut() {
+            frame.belt.finish();
+            // With early fence sampling we can submit the whole frame once.
+            // Stock wgpu still submits the scene before blocking on acquisition.
+            if !combined {
+                self.queue.submit([encoder.finish()]);
+                frame.belt.recall();
+                encoder = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("OgreWM Vulkan compositor"),
+                    });
+            }
+            #[cfg(target_os = "android")]
+            let driver_start = automatic.then(std::time::Instant::now);
+            if plan.runs(Pass::Present) {
+                #[cfg(target_os = "android")]
+                let image = if acquiring_early {
+                    let result = self
+                        .acquisition
+                        .as_mut()
+                        .expect("active image request")
+                        .finish();
+                    self.paced_frames = self.paced_frames.saturating_add(1);
+                    resolve_image(&self.surface, &self.device, &self.surface_config, result)
+                } else {
+                    acquire_image(&self.surface, &self.device, &self.surface_config, true)
+                };
+                #[cfg(not(target_os = "android"))]
+                let image = acquire_image(&self.surface, &self.device, &self.surface_config, true);
+                output = Some(match image {
+                    Ok(Some(image)) => image,
+                    failure => {
+                        // The upload mirrors already describe these writes. Even
+                        // without a display image they must reach the GPU once.
+                        if combined {
+                            self.queue.submit([encoder.finish()]);
+                            frame.belt.recall();
+                        } else if matches!(mode, Some("overlap" | "adaptive")) {
+                            // No compositor will follow this scene. Run the deferred
+                            // cleanup now, including on a lost or outdated surface.
+                            self.device.poll(wgpu::Maintain::Poll);
+                        }
+                        failure?;
+                        return Ok(FrameRenderStats::default());
+                    }
+                });
+                #[cfg(target_os = "android")]
+                if let Some(start) = driver_start {
+                    let exposed_us = start.elapsed().as_micros() as u64;
+                    let driver_us = if !acquiring_early {
+                        exposed_us
+                    } else {
+                        self.acquisition
+                            .as_ref()
+                            .expect("completed request")
+                            .driver_us
+                    };
+                    self.schedule.complete(driver_us, exposed_us);
+                }
+            }
+        }
+        let capture = self.vulkan.as_ref().and_then(|f| f.capture.as_ref());
+        let display_view;
+        let swapchain_view = if let Some(copy) = capture {
+            &copy.view
+        } else {
+            display_view = output
+                .as_ref()
+                .expect("display image acquired")
+                .texture
+                .create_view(&Default::default());
+            &display_view
+        };
 
         // Pass 3: Compositor Post-Process (Bloom + FXAA + ACES Tone Mapping) -> Swapchain
         {
             let mut post_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("OgreWM Compositor PostProcess Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &swapchain_view,
+                    view: swapchain_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
+                        store: plan.store(Resource::Output),
                     },
                 })],
                 depth_stencil_attachment: None,
@@ -2577,11 +2974,27 @@ impl PbrRenderer {
         if let Some(timing) = timing.as_ref() {
             timing.resolve(&mut encoder);
         }
-        self.queue.submit(std::iter::once(encoder.finish()));
+        if let Some(copy) = capture {
+            copy.copy(&mut encoder);
+        }
+        self.queue.submit([encoder.finish()]);
+        if let Some(frame) = self.vulkan.as_deref_mut().filter(|_| combined) {
+            frame.belt.recall();
+        }
+        #[cfg(target_os = "android")]
+        if automatic {
+            self.schedule.submitted(|done| {
+                self.queue.on_submitted_work_done(move || {
+                    done.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+            });
+        }
         if let Some(timing) = timing {
             timing.submitted();
         }
-        output.present();
+        if let Some(image) = output {
+            image.present();
+        }
 
         Ok(FrameRenderStats {
             draw_calls,
@@ -2589,6 +3002,36 @@ impl PbrRenderer {
             culled_entities: scene.last_culling_stats().culled_entities as u32,
             debug_line_count: debug_vertex_count / 2,
         })
+    }
+}
+
+fn acquire_image(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+    retry_timeout: bool,
+) -> Result<Option<wgpu::SurfaceTexture>, RenderError> {
+    let result = if retry_timeout {
+        vulkan::acquire(|| surface.get_current_texture())
+    } else {
+        surface.get_current_texture()
+    };
+    resolve_image(surface, device, config, result)
+}
+
+fn resolve_image(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+    result: Result<wgpu::SurfaceTexture, wgpu::SurfaceError>,
+) -> Result<Option<wgpu::SurfaceTexture>, RenderError> {
+    match result {
+        Ok(image) => Ok(Some(image)),
+        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            surface.configure(device, config);
+            Ok(None)
+        }
+        Err(err) => Err(RenderError::SurfaceError(err.to_string())),
     }
 }
 
@@ -2880,18 +3323,62 @@ pub(crate) struct KawaseBloom {
     prefilter_pipeline: wgpu::RenderPipeline,
     downsample_pipeline: wgpu::RenderPipeline,
     upsample_pipeline: wgpu::RenderPipeline,
-    uniform_buffers: [wgpu::Buffer; 3],
-    _mip0_tex: wgpu::Texture,
-    mip0_view: wgpu::TextureView,
-    _mip1_tex: wgpu::Texture,
-    mip1_view: wgpu::TextureView,
-    bind_groups: [wgpu::BindGroup; 3],
+    targets: BloomTargets,
+}
+
+struct BloomTargets {
+    #[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+    packed: bool,
+    half: wgpu::TextureView,
+    quarter: wgpu::TextureView,
+    groups: [wgpu::BindGroup; 3],
+}
+
+// Prefer a single HDR allocation on Android Vulkan. The two passes that
+// sample one level while writing another require non-overlapping views.
+// Keep separate images for GLES and for 1x1 half targets with no second mip.
+fn bloom_views(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    packed: bool,
+) -> (wgpu::TextureView, wgpu::TextureView) {
+    if packed {
+        let pyramid = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("OgreWM Bloom HDR Pyramid"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 2,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let level = |base_mip_level| {
+            pyramid.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        };
+        (level(0), level(1))
+    } else {
+        (
+            create_scene_color_texture(device, width, height, format).1,
+            create_scene_color_texture(device, (width / 2).max(1), (height / 2).max(1), format).1,
+        )
+    }
 }
 
 impl KawaseBloom {
     pub(crate) fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         width: u32,
         height: u32,
         format: wgpu::TextureFormat,
@@ -2953,7 +3440,7 @@ impl KawaseBloom {
                     entry_point: Some(entry),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
-                        blend: Some(blend),
+                        blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -2973,34 +3460,16 @@ impl KawaseBloom {
             },
             alpha: wgpu::BlendComponent::REPLACE,
         };
-        let prefilter_pipeline = make(
-            "OgreWM Bloom Prefilter",
-            "fs_bloom_prefilter",
-            wgpu::BlendState::REPLACE,
-        );
-        let downsample_pipeline = make(
-            "OgreWM Bloom Downsample",
-            "fs_bloom_downsample",
-            wgpu::BlendState::REPLACE,
-        );
-        let upsample_pipeline = make("OgreWM Bloom Upsample", "fs_bloom_upsample", additive);
+        let prefilter_pipeline = make("OgreWM Bloom Prefilter", "fs_bloom_prefilter", None);
+        let downsample_pipeline = make("OgreWM Bloom Downsample", "fs_bloom_downsample", None);
+        let upsample_pipeline = make("OgreWM Bloom Upsample", "fs_bloom_upsample", Some(additive));
 
-        let uniform_buffers = std::array::from_fn(|_| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("OgreWM Bloom Uniform"),
-                size: size_of::<BloomUniform>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
-        let (mip0_tex, mip0_view, mip1_tex, mip1_view, bind_groups) = Self::build_targets(
+        let targets = Self::build_targets(
             device,
-            queue,
-            width,
-            height,
+            [width, height],
+            cfg!(target_os = "android"),
             format,
             &bind_group_layout,
-            &uniform_buffers,
             scene_view,
             sampler,
         );
@@ -3010,39 +3479,25 @@ impl KawaseBloom {
             prefilter_pipeline,
             downsample_pipeline,
             upsample_pipeline,
-            uniform_buffers,
-            _mip0_tex: mip0_tex,
-            mip0_view,
-            _mip1_tex: mip1_tex,
-            mip1_view,
-            bind_groups,
+            targets,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_targets(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
+        [width, height]: [u32; 2],
+        allow_chain: bool,
         format: wgpu::TextureFormat,
         layout: &wgpu::BindGroupLayout,
-        uniform_buffers: &[wgpu::Buffer; 3],
         scene_view: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
-    ) -> (
-        wgpu::Texture,
-        wgpu::TextureView,
-        wgpu::Texture,
-        wgpu::TextureView,
-        [wgpu::BindGroup; 3],
-    ) {
+    ) -> BloomTargets {
         let w0 = (width / 2).max(1);
         let h0 = (height / 2).max(1);
         let w1 = (w0 / 2).max(1);
         let h1 = (h0 / 2).max(1);
-        let (mip0_tex, mip0_view) = create_scene_color_texture(device, w0, h0, format);
-        let (mip1_tex, mip1_view) = create_scene_color_texture(device, w1, h1, format);
+        let packed = allow_chain && w0.max(h0) > 1 && format == wgpu::TextureFormat::Rgba16Float;
+        let (half, quarter) = bloom_views(device, w0, h0, format, packed);
 
         let uniforms = [
             BloomUniform {
@@ -3060,18 +3515,40 @@ impl KawaseBloom {
                 params: [1.0 / w1 as f32, 1.0 / h1 as f32, 0.0, 1.25],
             },
         ];
-        for (buf, u) in uniform_buffers.iter().zip(uniforms.iter()) {
-            queue.write_buffer(buf, 0, bytemuck::bytes_of(u));
+        // All three filter constants are fixed until the next resize. A
+        // single mapped allocation avoids three queue uploads. Bind only
+        // one aligned record per pass to preserve the public shader ABI.
+        let size = size_of::<BloomUniform>() as u64;
+        let stride = align_up(
+            size,
+            device.limits().min_uniform_buffer_offset_alignment as u64,
+        );
+        let constants = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("OgreWM Bloom Uniforms"),
+            size: 2 * stride + size,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: true,
+        });
+        {
+            let mut bytes = constants.slice(..).get_mapped_range_mut();
+            for (dst, record) in bytes.chunks_mut(stride as usize).zip(&uniforms) {
+                dst[..size as usize].copy_from_slice(bytemuck::bytes_of(record));
+            }
         }
+        constants.unmap();
 
-        let make_bg = |buf: &wgpu::Buffer, view: &wgpu::TextureView| {
+        let make_bg = |offset, view: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("OgreWM Kawase Bloom BindGroup"),
                 layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: buf.as_entire_binding(),
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &constants,
+                            offset,
+                            size: NonZeroU64::new(size),
+                        }),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -3084,46 +3561,58 @@ impl KawaseBloom {
                 ],
             })
         };
-        let bind_groups = [
-            make_bg(&uniform_buffers[0], scene_view),
-            make_bg(&uniform_buffers[1], &mip0_view),
-            make_bg(&uniform_buffers[2], &mip1_view),
+        let groups = [
+            make_bg(0, scene_view),
+            make_bg(stride, &half),
+            make_bg(2 * stride, &quarter),
         ];
-        (mip0_tex, mip0_view, mip1_tex, mip1_view, bind_groups)
+        BloomTargets {
+            #[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+            packed,
+            half,
+            quarter,
+            groups,
+        }
     }
 
     pub(crate) fn resize(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         width: u32,
         height: u32,
         scene_view: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
     ) {
-        let (mip0_tex, mip0_view, mip1_tex, mip1_view, bind_groups) = Self::build_targets(
+        self.targets = Self::build_targets(
             device,
-            queue,
-            width,
-            height,
+            [width, height],
+            cfg!(target_os = "android"),
             self.format,
             &self.bind_group_layout,
-            &self.uniform_buffers,
             scene_view,
             sampler,
         );
-        self._mip0_tex = mip0_tex;
-        self.mip0_view = mip0_view;
-        self._mip1_tex = mip1_tex;
-        self.mip1_view = mip1_view;
-        self.bind_groups = bind_groups;
+    }
+
+    #[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+    pub(crate) fn uses_mip_chain(&self) -> bool {
+        self.targets.packed
     }
 
     pub(crate) fn view(&self) -> &wgpu::TextureView {
-        &self.mip0_view
+        &self.targets.half
     }
 
     pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.encode_timed(encoder, None);
+    }
+
+    fn encode_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        timing: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         let passes: [(
             &str,
             &wgpu::TextureView,
@@ -3133,27 +3622,43 @@ impl KawaseBloom {
         ); 3] = [
             (
                 "OgreWM Bloom Prefilter",
-                &self.mip0_view,
+                &self.targets.half,
                 &self.prefilter_pipeline,
-                &self.bind_groups[0],
+                &self.targets.groups[0],
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
             ),
             (
                 "OgreWM Bloom Downsample",
-                &self.mip1_view,
+                &self.targets.quarter,
                 &self.downsample_pipeline,
-                &self.bind_groups[1],
+                &self.targets.groups[1],
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
             ),
             (
                 "OgreWM Bloom Upsample",
-                &self.mip0_view,
+                &self.targets.half,
                 &self.upsample_pipeline,
-                &self.bind_groups[2],
+                &self.targets.groups[2],
+                // The tent filter adds to the prefilter result. Its tiles
+                // must survive the intervening quarter-resolution pass.
                 wgpu::LoadOp::Load,
             ),
         ];
-        for (label, target, pipeline, bg, load) in passes {
+        // One contiguous span covers all three passes, including transitions.
+        for (index, (label, target, pipeline, bg, load)) in passes.into_iter().enumerate() {
+            let stamps = timing.as_ref().and_then(|t| match index {
+                0 => Some(wgpu::RenderPassTimestampWrites {
+                    query_set: t.query_set,
+                    beginning_of_pass_write_index: t.beginning_of_pass_write_index,
+                    end_of_pass_write_index: None,
+                }),
+                2 => Some(wgpu::RenderPassTimestampWrites {
+                    query_set: t.query_set,
+                    beginning_of_pass_write_index: None,
+                    end_of_pass_write_index: t.end_of_pass_write_index,
+                }),
+                _ => None,
+            });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3165,13 +3670,56 @@ impl KawaseBloom {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: stamps,
                 occlusion_query_set: None,
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bg, &[]);
             pass.draw(0..3, 0..1);
         }
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn bloom_mip_views_preserve_odd_extents_and_do_not_overlap() {
+    use crate::{RenderConfig, WgpuContext};
+    let Ok(ctx) = pollster::block_on(WgpuContext::initialize(&RenderConfig::default(), None))
+    else {
+        assert!(std::env::var_os("OGRE_REQUIRE_GPU_TESTS").is_none());
+        return;
+    };
+    let device = &ctx.device;
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let sampler = device.create_sampler(&Default::default());
+    let (_, scene) = create_scene_color_texture(device, 1280, 720, format);
+    let mut bloom = KawaseBloom::new(device, &ctx.queue, 1280, 720, format, &scene, &sampler);
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    for (width, height, allow_chain, expected) in [
+        (1280, 720, true, true),
+        (77, 41, true, true),
+        (1, 18, true, true),
+        (1, 1, true, false),
+        (1280, 720, false, false),
+    ] {
+        let (_, scene) = create_scene_color_texture(device, width, height, format);
+        bloom.targets = KawaseBloom::build_targets(
+            device,
+            [width, height],
+            allow_chain,
+            format,
+            &bloom.bind_group_layout,
+            &scene,
+            &sampler,
+        );
+        assert_eq!(bloom.uses_mip_chain(), expected);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        bloom.encode(&mut encoder);
+        ctx.queue.submit([encoder.finish()]);
+    }
+    device.poll(wgpu::Maintain::Wait);
+    if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+        panic!("Invalid bloom pass: {error}");
     }
 }
 

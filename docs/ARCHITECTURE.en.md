@@ -77,6 +77,57 @@
    * The pipeline supports inverse-transpose normal matrices for nonuniform scaling (`cofactor_mat3`), 13-bit octahedral packed explicit vertex `TANGENT` inside `@location(9) color_tangent: vec4<f32>` (preserving WebGL 2's 16-attribute limit), `KHR_materials_unlit`, per-slot `KHR_texture_transform` (effective `TEXCOORD_0` only; nonzero UV selections are rejected), clearcoat, dedicated double-sided pipelines, split-sum HDR image-based lighting with an optional skybox pass (`skybox.wgsl`), runtime-toggleable 4× MSAA (falling back to 1× on WebGL 2), back-to-front transparent draws and world-space `LineList` debug overlays.
 3. **Postprocessing and GPU timing.** The compositor runs multi-stage Dual Kawase bloom (`bloom.wgsl`), FXAA and ACES filmic tone mapping on the offscreen texture (`Rgba16Float` or `Rgba8Unorm` on WebGL 2) and writes to the output surface. On backends supporting `TIMESTAMP_QUERY` (WebGPU, Metal and Vulkan), `GpuTimer` records per-pass timings.
 4. **GPU memory.** `unload_mesh`, `unload_texture` and `gc_unused_resources` reclaim unused resources.
+5. **Android Vulkan frame submission.** `PbrRenderer` groups changed joint palettes, instance transforms and shadow parameters in a reusable staging buffer. The default build submits shadows, scene and bloom before acquiring the display image and submitting the compositor. One timeout retries image acquisition without submitting the scene twice. Lost or outdated surfaces are reconfigured and return a zero-draw frame. WebGPU, WebGL 2, Metal and Android GLES keep a single submission. Shared pose computation requires compatible compute and storage limits. Other devices retain vertex skinning.
+
+   The shadow pass binds the shared position buffer once per run of prepared casters. The base vertex selects the actor, and the pass reuses the index binding for shared geometry. Compute shaders read pairs of 32-bit words from the original 120-byte vertex record. All morph, UV, weight and color values keep their original precision.
+
+   For Android builds, set `OGRE_ANDROID_VULKAN_QUEUE=1` when running `bash scripts/build-android.sh` to try the optional queue changes. The build needs Python 3.11.4 or later with `tomllib` and the tar data filter, `patch`, and the locked Cargo archives in the local cache. [The staging helper](../scripts/android-vulkan/stage.py) checks the SDK and consumer locks, then patches private copies of wgpu-core 24.0.5 and wgpu-hal 24.0.4. Ordinary Cargo builds use the upstream dependencies. Revalidate the patches before updating either dependency.
+
+   The optional path encodes shadows, scene and bloom before acquiring a display image. It appends the compositor to the same command buffer and submits once. If acquisition fails, the renderer still submits the pending uploads and offscreen commands once, keeping the GPU and CPU copies consistent. The queue samples its completion fence just before submission, while holding the fence lock. Cleanup can only retire work the driver has already confirmed. A failed query falls back to the normal post-submit poll. Explicit waits still use a live fence. Each timeline semaphore caches its highest observed value, so the swapchain waits only if completion of the previous use is uncertain. A timeout prevents early semaphore reuse.
+
+   Set `OGRE_ANDROID_VULKAN_QUEUE=overlap` to submit the scene before waiting for a display image. This mode uses the same timeline checks and defers at most one cleanup poll, only for the labeled offscreen scene. The compositor performs the poll, or the renderer polls explicitly if image acquisition fails. Both submissions keep their fences and resource tracking.
+
+   `OGRE_ANDROID_VULKAN_QUEUE=adaptive` selects the queue path at runtime. By default, display frames use the two submissions described above. With `PbrRenderer::set_offscreen_capture(true)`, one submission includes the scene, compositor and full-size texture copy. This path skips swapchain acquisition and presentation. The renderer reuses the render target, texture view and snapshot until resize or capture ends. `captured_frame()` exposes the latest snapshot in the surface format after rendering. Copy it before the next frame to keep it. Setting capture to `false` resumes normal display. The methods are Android-only and capture requires Vulkan.
+
+   Set `OGRE_ANDROID_VULKAN_COVERAGE=1` independently to filter triangles in the color pass for opaque animated instances. The compute shader uses the viewport and the device’s subpixel precision, capped at eight bits. It expands the triangle by one grid step plus 0.0075 pixels for projection error. The `portable` setting uses a four-bit grid. The filter preserves index order and the full shadow mesh. It requires standard sample locations, a single sample, even dimensions up to 2048 pixels per side, shared indices for up to 32 instances, support for compute, indirect drawing and full 32-bit draw indices, and sufficient buffer capacity. Other draws use ordinary instancing. `PbrRenderer::coverage_stats()` waits for the GPU and returns input triangles, submitted triangles and scratch bytes. Use it only after a diagnostic run. [ADR 0003](adr/0003-animated-instances.en.md)
+
+   To build for Android Vulkan with a single submission, coverage filtering, asynchronous image acquisition and batched animation, run the following command. These options leave WebGPU, WebGL 2 and Metal unchanged.
+
+   ```bash
+   OGRE_ANDROID_VULKAN_QUEUE=1 OGRE_ANDROID_VULKAN_COVERAGE=1 \
+   OGRE_ANDROID_VULKAN_PACING=1 OGRE_ANDROID_VULKAN_ANIMATION=1 \
+   bash scripts/build-android.sh
+   ```
+
+   With `OGRE_ANDROID_VULKAN_PACING=1`, a worker requests the current frame’s swapchain image during command recording in single-submit mode. Only one request can be pending. The renderer waits for the result before compositing and falls back to synchronous acquisition if the worker cannot start. Calling `set_offscreen_capture(true)` bypasses the swapchain. Read the snapshot through `captured_frame()` after rendering and before the next frame overwrites it.
+
+   With `OGRE_ANDROID_VULKAN_ANIMATION=1`, one 2D GPU dispatch computes 2 to 32 compatible poses sharing a vertex buffer and vertex count. Each instance keeps its own joint matrices, morph weights and model transform. Incompatible data or device limits trigger per-pose processing. The coverage filter generates indirect draw commands for each material during the prefix scan.
+
+   The render graph works backwards from the display or snapshot to select passes and reuses the last matching plan. The scene pass preserves resolved color and marks temporary depth and multisample attachments with `StoreOp::Discard`.
+
+   On Android, HDR bloom uses separate views of two mip levels of one RGBA16Float texture where both levels fit. The prefilter and downsample clear their targets. The upsample loads the half-resolution result for additive blending. The three filter settings share one aligned uniform buffer.
+
+   **Automatic Vulkan scheduling.** Build with both `adaptive` and `auto` to compare split submissions with a single submission that requests the image early.
+
+   ```bash
+   OGRE_ANDROID_VULKAN_QUEUE=adaptive OGRE_ANDROID_VULKAN_PACING=auto \
+   OGRE_ANDROID_VULKAN_ANIMATION=1 OGRE_ANDROID_VULKAN_COVERAGE=1 \
+   bash scripts/build-android.sh
+   ```
+
+   With the above build options, `PbrRenderer::set_android_submission("auto")` selects automatic display scheduling (the default). Use `"single"` for one submission with concurrent acquisition or `"split"` to submit the scene before acquiring the display image. An unsupported build, backend or name returns `false` without changing the policy. Capture always submits once.
+
+   Automatic mode starts with one submission and skips the first eight intervals after a reset. It trials split submission when at least 10 of 20 frames wait 2.5 ms or longer on acquisition after recording and fewer than five frames show delayed completion. It registers at most one outstanding completion callback per sampling period, at least four display frames apart. A callback still missing after two subsequent frames counts as delayed until delivered. Delivery depends on wgpu maintenance, so this signal indicates possible backlog and does not measure GPU execution time. Sampling adds no extra GPU wait or poll.
+
+   After allowing two intervals for the transition, the scheduler scores 20 intervals by twice their median plus their 90th percentile. The trial must reduce this score by more than 8%. It also rejects a split trial with five or more delayed observations. The winner holds for 120 intervals before measurement resumes. A winning split policy always rechecks single submission after the next measurement window. A failed acquisition, a gap of at least 500 ms, a resize, a policy change or toggling capture resets the measurement and preserves any fixed selection.
+
+   `PbrRenderer::android_scheduler_pressure()` returns cumulative counts of exposed acquisition waits of at least 2.5 ms, frames with delayed completion and trials started. Only automatic mode samples completions and runs trials.
+
+   `PbrRenderer::android_schedule_stats()` returns `([combined, split, switches], driver_us)`. The counters survive resets, count successful display acquisitions and include trial switches. The latest driver time includes retries and can overlap command recording. It differs from the render thread’s remaining wait.
+
+   The coverage filter tests a lone candidate pixel center once and alternates two rows during the prefix scan, using one barrier per step. Where vertex storage is available, compatible prepared casters sharing an index buffer and count use instanced depth draws with individual world-position offsets. Other casters retain the existing shadow path.
+
+   If `profile(true)` succeeds, poll `gpu_profile()` without waiting. Count each `times.frame` once. `times.scene_ms` includes `visibility_ms` and `main_ms`. `bloom_ms` spans all three bloom passes and `times.post_ms` measures compositing alone. Optional passes can be absent. Check `pre_skin_recorded` before interpreting a zero, since timestamps can coincide. `skipped_frames` counts busy slots, failed maps and invalid samples. Polling only the latest result can miss additional frames.
 
 ---
 

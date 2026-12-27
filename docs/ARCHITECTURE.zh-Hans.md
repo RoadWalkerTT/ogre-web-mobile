@@ -77,6 +77,57 @@
    * 支持非均匀缩放法线矩阵（`cofactor_mat3` Inverse-Transpose）、13-bit 八面体封装显式顶点 `TANGENT`（于 `@location(9) color_tangent: vec4<f32>` 维持 WebGL 2 16 属性上限）、`KHR_materials_unlit`、四槽位 `KHR_texture_transform`（有效坐标集仅限 `TEXCOORD_0`，其他 UV 坐标选择会明确拒绝）、PBR Clearcoat、Double-Sided 专用管线、Split-Sum HDRI IBL + HDRI Skybox 背景（`skybox.wgsl`）、运行期可选 MSAA 4x（WebGL 2 自动降级 1x），以及透明对象由远至近排序 Pass 与世界空间 `LineList` 调试叠加层。
 3. **Pass 3：Compositor 与 Dual Kawase Bloom 后处理**：将 HDR 离屏纹理（`Rgba16Float`，WebGL 2 自动降级 `Rgba8Unorm`）经由多级 Dual Kawase Bloom（`bloom.wgsl`）、FXAA 与 ACES Filmic Tone Mapping 输出至目标 Surface，并于支持 `TIMESTAMP_QUERY` 之后端（WebGPU / Metal / Vulkan）经由 `GpuTimer` 回报各通道毫秒耗时。
 4. **显存生命周期管理**：提供 `unload_mesh`、`unload_texture` 与 `gc_unused_resources` 主动回收未引用 VRAM。
+5. **Android Vulkan 帧提交**。 `PbrRenderer` 将有变化的骨骼矩阵、实例变换与阴影参数写入可复用的暂存缓冲区。默认先提交阴影、场景与泛光，再获取交换链图像，最后由同一队列提交合成工作。若获取图像超时，只重试一次，不会重复提交场景。若表面丢失或过期，则重新配置并返回绘制次数为零的帧。WebGPU、WebGL 2、Metal 与 Android GLES 维持单次提交。设备须满足计算与存储缓冲区限制才能共享姿势计算，否则沿用顶点蒙皮。
+
+   阴影绘制会在连续使用预先计算的位置时复用同一个位置缓冲区，通过基准顶点选择角色。共享几何数据时也能复用索引缓冲区。计算着色器每次读取两个 32 位数值，保持原有的每个顶点 120 字节布局和变形、UV、权重及颜色的精度。
+
+   执行 `bash scripts/build-android.sh` 时设置 `OGRE_ANDROID_VULKAN_QUEUE=1` 即可试用 Android 队列优化。需要支持 `tomllib` 和 tar 数据过滤器的 Python 3.11.4 或更高版本、`patch` 及 Cargo 本地缓存中锁定的包。[构建辅助脚本](../scripts/android-vulkan/stage.py) 比对 SDK 和应用的锁定文件，在临时目录中为 wgpu-core 24.0.5 和 wgpu-hal 24.0.4 的副本应用补丁。常规 Cargo 构建沿用上游依赖。更新依赖时需重新验证补丁。
+
+   启用后会先记录阴影、场景与泛光指令，获取交换链图像后将合成指令加入同一个命令缓冲区，只提交一次。如果获取图像失败，仍会提交一次已记录的上传和离屏指令，保持 GPU 和 CPU 副本一致。队列在提交前持有栅栏锁并查询进度，清理时只回收驱动程序已确认完成的工作。查询失败时沿用常规的提交后轮询。主动等待仍会查询实时进度。每个时间线信号量都会缓存已确认的最大完成值，只有无法确认上一次使用结束时才会等待，超时则避免过早复用信号量。
+
+   设置 `OGRE_ANDROID_VULKAN_QUEUE=overlap` 后会先提交场景，再等待交换链图像。此模式沿用时间线检查，只允许带有标记的离屏场景延后一次资源清理轮询。合成时会执行轮询，若无法获取图像则由渲染器主动轮询。两次提交都保留栅栏和资源跟踪。
+
+   `OGRE_ANDROID_VULKAN_QUEUE=adaptive` 会在运行时选择提交方式。显示帧默认沿用上述两次提交。调用 `PbrRenderer::set_offscreen_capture(true)` 后，场景、合成和全尺寸纹理复制会一起提交，省去交换链图像的获取与呈现。渲染器会复用目标、纹理视图和快照，直到尺寸变化或停止捕获。绘制后可通过 `captured_frame()` 访问使用表面格式的最新快照。如需保留快照，请在下一帧之前复制。将捕获设置为 `false` 即可恢复显示。这些方法仅适用于 Android，捕获需要 Vulkan。
+
+   可独立设置 `OGRE_ANDROID_VULKAN_COVERAGE=1`，在颜色通道过滤不透明动画实例的三角形。计算着色器依据视口大小和设备的亚像素精度计算覆盖范围，精度上限为 8 位。每个方向预留一格的距离，另加 0.0075 像素容纳投影误差。`portable` 设置使用 4 位网格。过滤时保留索引顺序，阴影沿用完整网格。此功能需要标准采样位置、单个样本、宽高均为偶数且每边不超过 2048 像素、最多 32 个实例共享索引、支持计算、间接绘制和完整的 32 位绘制索引，以及足够的缓冲区容量。其他情况沿用普通实例绘制。`PbrRenderer::coverage_stats()` 会等待 GPU 完成，返回输入和提交的三角形数量及临时缓冲区字节数，仅供诊断结束后使用。 [ADR 0003](adr/0003-animated-instances.zh-Hans.md)
+
+   在 Android Vulkan 构建中，可同时启用单次提交、覆盖范围过滤、异步图像获取和批量动画。这些选项不影响 WebGPU、WebGL 2 或 Metal。
+
+   ```bash
+   OGRE_ANDROID_VULKAN_QUEUE=1 OGRE_ANDROID_VULKAN_COVERAGE=1 \
+   OGRE_ANDROID_VULKAN_PACING=1 OGRE_ANDROID_VULKAN_ANIMATION=1 \
+   bash scripts/build-android.sh
+   ```
+
+   设置 `OGRE_ANDROID_VULKAN_PACING=1` 后，单次提交模式会在录制命令时由后台线程获取当前帧的交换链图像。一次只允许一个待处理的请求，合成前才等待结果。如果无法创建线程，则改用同步获取。调用 `set_offscreen_capture(true)` 后会跳过交换链，绘制后可通过 `captured_frame()` 读取快照。下一帧会覆盖快照。
+
+   设置 `OGRE_ANDROID_VULKAN_ANIMATION=1` 后，共享同一顶点缓冲区且顶点数相同的 2 至 32 个兼容姿势可通过一次二维 GPU 调度计算。每个实例保留各自的骨骼矩阵、变形权重和模型变换。如果数据或设备限制不符，则逐一计算姿势。覆盖范围过滤会在计算前缀和时一并生成各材质的间接绘制命令。
+
+   渲染图从显示或快照输出回溯所需的通道，并复用最近一次的执行计划。场景通道结束时保留解析后的颜色，并以 `StoreOp::Discard` 丢弃临时的深度和多重采样附件。
+
+   Android 的 HDR 泛光在尺寸足够时，使用同一张 RGBA16Float 纹理上两个 mip 层级的独立视图。预过滤与降采样时会清除各自的目标，升采样时则加载半分辨率的结果进行加法混合。三组滤镜参数共用一个按设备要求对齐的 uniform 缓冲区。
+
+   **Vulkan 自动调度。** 构建时搭配 `adaptive` 和 `auto`，即可比较分两次提交与提前获取图像后单次提交的效果。
+
+   ```bash
+   OGRE_ANDROID_VULKAN_QUEUE=adaptive OGRE_ANDROID_VULKAN_PACING=auto \
+   OGRE_ANDROID_VULKAN_ANIMATION=1 OGRE_ANDROID_VULKAN_COVERAGE=1 \
+   bash scripts/build-android.sh
+   ```
+
+   启用以上构建选项后，`PbrRenderer::set_android_submission("auto")` 选择默认的自动调度。传入 `"single"` 可在录制指令时并行获取图像，再一次提交。传入 `"split"` 则先提交场景，再获取显示图像。构建配置、后端或参数不支持时会返回 `false` 并保留当前策略。离屏捕获始终只提交一次。
+
+   自动模式从单次提交开始，重置后跳过前 8 个间隔。每 20 帧中，若至少 10 帧在录制指令后仍需等待获取图像达 2.5 毫秒，且完成通知延迟少于 5 帧，就试用分段提交。采样间隔至少 4 帧，同一轮采样最多只有一个未完成的回调。若再提交两帧仍未收到通知，就逐帧计为延迟，直到收到为止。通知时间受 wgpu 处理回调的时机影响，只能提示队列可能积压，无法直接测量 GPU 执行时间。采样无需额外等待或轮询 GPU。
+
+   切换时留出两个间隔，再取 20 个间隔，以中位数的两倍加上第 90 百分位数评分。试用策略的分数须降低超过 8% 才会胜出。试用分段提交时若有至少 5 帧完成通知延迟，也会回到单次提交。选定后保持 120 个间隔再恢复测量。若分段提交胜出，下一轮测量后会再次试用单次提交。获取图像失败、间隔达到 500 毫秒、调整尺寸、更改策略或切换捕获模式会重置测量并保留手动选择。
+
+   `PbrRenderer::android_scheduler_pressure()` 依次返回录制后等待获取图像至少 2.5 毫秒的帧数、完成通知延迟的帧数和试用次数。计数跨重置累积。只有自动模式会采样完成通知并试用其他策略。
+
+   `PbrRenderer::android_schedule_stats()` 返回 `([combined, split, switches], driver_us)`。前三项分别累计单次和两次提交模式下成功获取显示图像的次数，以及策略切换次数（含试用切换）。重新采样会保留计数。最近一次驱动程序获取图像的耗时以微秒计，包含重试，可能与命令录制重叠，与渲染线程剩余的等待时间有别。
+
+   覆盖范围过滤在仅有一个候选像素中心时只测试一次。前缀和扫描交替使用两行暂存数据，每步同步一次。如果顶点着色器可以读取存储缓冲区，已备好姿势且共用索引缓冲区和索引数的兼容投影物体可用实例化方式绘制深度，各自保留世界坐标位置的偏移量。其他物体沿用原有阴影路径。
+
+   `profile(true)` 成功后，可通过 `gpu_profile()` 非阻塞地读取最新结果。每个 `times.frame` 只计一次。`times.scene_ms` 已包含 `visibility_ms` 和 `main_ms`。`bloom_ms` 涵盖三个泛光通道，`times.post_ms` 仅测量合成。可选通道可能没有样本。两个时间戳可相同，解读零值前请确认 `pre_skin_recorded`。`skipped_frames` 累计回读槽占满、映射失败及时间戳无效造成的样本缺失。仅读取最新结果时还可能漏掉较早完成的样本。
 
 ---
 

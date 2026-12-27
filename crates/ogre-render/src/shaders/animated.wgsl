@@ -16,12 +16,16 @@ struct ActorVarying {
     @location(4) @interpolate(flat) actor: u32,
 };
 @vertex
-fn vs_animated(@builtin(vertex_index) vertex: u32, @builtin(instance_index) id: u32) -> ActorVarying {
+fn vs_animated(@builtin(vertex_index) encoded: u32, @builtin(instance_index) instance: u32) -> ActorVarying {
+    // Compacted indices encode the actor in their high bits. Prepared meshes
+    // are capped at 2^20 vertices. Ordinary indices have zero high bits.
+    let vertex = encoded & 0xfffffu;
+    let id = instance + (encoded >> 20u);
     let base = actors[id].offsets;
     let p = poses[base.x + vertex];
     let n = poses[base.y + vertex];
     let a = poses[base.z + vertex];
-    let sign = select(1.0, -1.0, base.w != 0u);
+    let sign = select(1.0, -1.0, (base.w & 1u) != 0u);
     let world = p * vec4<f32>(1.0, sign, 1.0, 1.0);
     // Cofactor of diag(1,-1,1) is diag(-1,1,-1).
     let normal = n.xyz * vec3<f32>(sign, 1.0, sign);

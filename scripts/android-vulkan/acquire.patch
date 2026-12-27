@@ -1,0 +1,103 @@
+--- a/src/vulkan/mod.rs
++++ b/src/vulkan/mod.rs
+@@ -1036,7 +1036,8 @@
+     ///
+     /// [timeline semaphore]: https://registry.khronos.org/vulkan/specs/1.3-extensions/html/vkspec.html#synchronization-semaphores
+     /// [`wpgu_hal::Api::Fence`]: crate::Api::Fence
+-    TimelineSemaphore(vk::Semaphore),
++    // The counter is monotonic for the lifetime of this specific semaphore.
++    TimelineSemaphore(vk::Semaphore, std::sync::atomic::AtomicU64),
+
+     /// A collection of Vulkan [fence]s, each associated with a [`FenceValue`].
+     ///
+@@ -1098,15 +1099,17 @@
+         extension: Option<&ExtensionFn<khr::timeline_semaphore::Device>>,
+     ) -> Result<crate::FenceValue, crate::DeviceError> {
+         match *self {
+-            Self::TimelineSemaphore(raw) => unsafe {
+-                Ok(match *extension.unwrap() {
++            Self::TimelineSemaphore(raw, ref observed) => unsafe {
++                let value = match *extension.unwrap() {
+                     ExtensionFn::Extension(ref ext) => ext
+                         .get_semaphore_counter_value(raw)
+                         .map_err(map_host_device_oom_and_lost_err)?,
+                     ExtensionFn::Promoted => device
+                         .get_semaphore_counter_value(raw)
+                         .map_err(map_host_device_oom_and_lost_err)?,
+-                })
++                };
++                observed.fetch_max(value, std::sync::atomic::Ordering::Relaxed);
++                Ok(value)
+             },
+             Self::FencePool {
+                 last_completed,
+@@ -1130,7 +1133,7 @@
+     /// [`Queue::submit`]: crate::Queue::submit
+     fn maintain(&mut self, device: &ash::Device) -> Result<(), crate::DeviceError> {
+         match *self {
+-            Self::TimelineSemaphore(_) => {}
++            Self::TimelineSemaphore(..) => {}
+             Self::FencePool {
+                 ref mut last_completed,
+                 ref mut active,
+@@ -1227,7 +1230,7 @@
+         // We need to signal our wgpu::Fence if we have one, this adds it to the signal list.
+         signal_fence.maintain(&self.device.raw)?;
+         match *signal_fence {
+-            Fence::TimelineSemaphore(raw) => {
++            Fence::TimelineSemaphore(raw, _) => {
+                 signal_semaphores.push(raw);
+                 signal_values.push(signal_value);
+             }
+--- a/src/vulkan/device.rs
++++ b/src/vulkan/device.rs
+@@ -2239,7 +2239,7 @@
+             let raw = unsafe { self.shared.raw.create_semaphore(&vk_info, None) }
+                 .map_err(super::map_host_device_oom_err)?;
+
+-            super::Fence::TimelineSemaphore(raw)
++            super::Fence::TimelineSemaphore(raw, std::sync::atomic::AtomicU64::new(0))
+         } else {
+             super::Fence::FencePool {
+                 last_completed: 0,
+@@ -2250,7 +2250,7 @@
+     }
+     unsafe fn destroy_fence(&self, fence: super::Fence) {
+         match fence {
+-            super::Fence::TimelineSemaphore(raw) => {
++            super::Fence::TimelineSemaphore(raw, _) => {
+                 unsafe { self.shared.raw.destroy_semaphore(raw, None) };
+             }
+             super::Fence::FencePool {
+@@ -2597,7 +2597,7 @@
+     ) -> Result<bool, crate::DeviceError> {
+         profiling::scope!("Device::wait");
+         match *fence {
+-            super::Fence::TimelineSemaphore(raw) => {
++            super::Fence::TimelineSemaphore(raw, _) => {
+                 let semaphores = [raw];
+                 let values = [wait_value];
+                 let vk_info = vk::SemaphoreWaitInfo::default()
+--- a/src/vulkan/instance.rs
++++ b/src/vulkan/instance.rs
+@@ -1033,11 +1033,15 @@
+         // thus waited for `locked_swapchain_semaphores.acquire`, wait for all
+         // of them to finish, thus ensuring that it's okay to pass `acquire` to
+         // `vkAcquireNextImageKHR` again.
+-        swapchain.device.wait_for_fence(
+-            fence,
+-            locked_swapchain_semaphores.previously_used_submission_index,
+-            timeout_ns,
+-        )?;
++        // Only reuse the acquire semaphore after confirmed completion on
++        // this fence. Keep the driver wait for unknown timeline values and
++        // binary fences. A timeout must not permit premature reuse.
++        let prior = locked_swapchain_semaphores.previously_used_submission_index;
++        let complete = matches!(*fence, super::Fence::TimelineSemaphore(_, ref observed)
++            if observed.load(std::sync::atomic::Ordering::Relaxed) >= prior);
++        if !complete && !swapchain.device.wait_for_fence(fence, prior, timeout_ns)? {
++            return Ok(None);
++        }
+
+         // will block if no image is available
+         let (index, suboptimal) = match unsafe {
