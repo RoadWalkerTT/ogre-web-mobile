@@ -9,19 +9,32 @@ OgreWM 是跨平台的 3D 渲染 SDK，沿用 OGRE 的場景圖設計。各平�
 
 ## 安裝
 
-在儲存庫根目錄建置目前的 Web SDK。原始碼標籤不保證有可下載的套件。舊版 [1.0.6 套件](https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/ogre-wm-sdk-1.0.6.tgz) 僅支援舊 API。
+**正式發佈暫緩。** 目前版本尚未提供預先建置的套件，部分舊版下載亦已下架。請從 `main` 建置。請先確認已備妥 [Web 建置工具](https://github.com/RoadWalkerTT/ogre-web-mobile/blob/main/README.md#系統需求)。
+
+在舊工作目錄以外的新目錄複製 `main`，不要合併舊分支。請在新儲存庫的根目錄執行建置指令。
 
 ```bash
+git clone --single-branch --branch main --no-tags https://github.com/RoadWalkerTT/ogre-web-mobile.git ogre-web-mobile-clean
+cd ogre-web-mobile-clean
+```
+
+```bash
+rustup target add wasm32-unknown-unknown
 npm ci
 npm run pack:web
 ```
 
-指令會列出套件檔名及 SHA-256。以該檔名替換 FILE.tgz，在儲存庫執行前兩項檢查，再於應用程式中安裝已驗證的套件。本機版本包含內容指紋。清單列出匯出入口、執行期依賴、授權、大小及 SHA-256。使用外部套件前，請與可信來源核對整個檔案的雜湊值。
+將下方的 `FILE.tgz` 換成 `pack:web` 顯示的完整檔名。本機版本包含內容指紋。若要傳送套件，請保留指令顯示的 SHA-256 供核對。在儲存庫根目錄執行下列指令，以 Chromium 驗證封裝後的 SDK。
 
 ```bash
 npx playwright install chromium
 node scripts/verify-packed-web.mjs target/web-sdk/FILE.tgz
-npm install ../ogre-web-mobile/target/web-sdk/FILE.tgz
+```
+
+切換到與 `ogre-web-mobile-clean` 同層的**應用程式目錄**，安裝已驗證的套件。若目錄結構不同，請調整相對路徑。
+
+```bash
+npm install ../ogre-web-mobile-clean/target/web-sdk/FILE.tgz
 ```
 
 ## 快速入門

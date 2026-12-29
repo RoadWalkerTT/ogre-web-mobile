@@ -50,3 +50,9 @@ Rust 使用 `PROPTEST_RNG_SEED`。SDK 使用 `FC_SEED` 和 `FC_RUNS`。`OGRE_GPU
 ```sh
 FC_SEED=42 FC_PATH=0 node --test --test-name-pattern='per-instance linear tints' packages/sdk/dist/procedural/renderer.test.js
 ```
+
+## 正式发布审批
+
+暂缓发布期间，请勿设置仓库变量 `OGREWM_RELEASE_APPROVAL`。只有在正式发布获得明确批准后，才可按已审核的标签和提交设置为 `vX.Y.Z@<完整提交 SHA>`，并在流程结束后清除。切勿移动现有标签或恢复已下架的文件。
+
+[发布流程](.github/workflows/release.yml) 会在每次发布前重新核对标签。四个 GitHub 下载文件须与已批准的清单一致，才可发布到软件包仓库。每个软件包发布后，流程会重新下载并比对。如有差异，相关任务会停止，已上传的文件仍会保留。请先私下调查再决定是否重试。

@@ -9,19 +9,32 @@ OgreWM 是跨平台的 3D 渲染 SDK，沿用 OGRE 的场景图设计。各平�
 
 ## 安装
 
-在仓库根目录构建当前的 Web SDK。源码标签不保证有可下载的软件包。旧版 [1.0.6 软件包](https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/ogre-wm-sdk-1.0.6.tgz) 仅支持旧 API。
+**正式发布暂缓。** 当前版本尚未提供预构建的软件包，部分旧版下载也已下架。请从 `main` 构建。请先确认已备齐 [Web 构建工具](https://github.com/RoadWalkerTT/ogre-web-mobile/blob/main/README.zh-Hans.md#系统需求)。
+
+在旧工作目录以外的新目录克隆 `main`，不要合并旧分支。请在新仓库的根目录运行构建命令。
 
 ```bash
+git clone --single-branch --branch main --no-tags https://github.com/RoadWalkerTT/ogre-web-mobile.git ogre-web-mobile-clean
+cd ogre-web-mobile-clean
+```
+
+```bash
+rustup target add wasm32-unknown-unknown
 npm ci
 npm run pack:web
 ```
 
-命令会列出包文件名及 SHA-256。用该文件名替换 FILE.tgz，在仓库执行前两项检查，再在应用中安装已验证的软件包。本地版本包含内容指纹。清单列出导出入口、运行时依赖、许可证、大小及 SHA-256。使用外部软件包前，请与可信来源核对整个文件的哈希值。
+将下方的 `FILE.tgz` 换成 `pack:web` 显示的完整文件名。本地版本包含内容指纹。如果需要传输软件包，请保留命令显示的 SHA-256 以便核对。在仓库根目录运行以下命令，使用 Chromium 验证打包后的 SDK。
 
 ```bash
 npx playwright install chromium
 node scripts/verify-packed-web.mjs target/web-sdk/FILE.tgz
-npm install ../ogre-web-mobile/target/web-sdk/FILE.tgz
+```
+
+切换到与 `ogre-web-mobile-clean` 同级的**应用目录**，安装已验证的软件包。如果目录结构不同，请调整相对路径。
+
+```bash
+npm install ../ogre-web-mobile-clean/target/web-sdk/FILE.tgz
 ```
 
 ## 快速入门

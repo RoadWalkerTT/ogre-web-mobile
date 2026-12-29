@@ -37,6 +37,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Install Lavapipe software Vulkan for headless GPU tests
         run: |
           sudo apt-get update
@@ -80,6 +82,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
@@ -119,6 +123,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
@@ -144,6 +150,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
@@ -171,6 +179,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
@@ -218,6 +228,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: release-assets
@@ -230,14 +242,19 @@ jobs:
           name: OgreWM-Verified-Release
           path: verified-release
 
+  # A tag alone never authorizes publication. Set the repository variable
+  # OGREWM_RELEASE_APPROVAL to the reviewed vX.Y.Z@<full commit SHA> only for
+  # an approved release, then clear it. Registries require GitHub readback.
   publish-web-npm:
     name: Publish Verified @ogre-wm/sdk Tarball to npm
-    needs: [release-gate]
+    needs: [release-gate, create-github-release]
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: OgreWM-Verified-Release
@@ -250,17 +267,23 @@ jobs:
       - name: Publish verified tarball to npm
         if: env.NODE_AUTH_TOKEN != ''
         env:
+          OGREWM_RELEASE_APPROVAL: ${{ vars.OGREWM_RELEASE_APPROVAL }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish verified-release/*.tgz --access public
+        run: |
+          python3 -B scripts/release_policy.py
+          npm publish verified-release/*.tgz --access public
+          python3 -B scripts/release-gate.py readback verified-release npm
 
   publish-crates-io:
     name: Publish Verified Rust Crates to crates.io
-    needs: [release-gate]
+    needs: [release-gate, create-github-release]
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.1"
@@ -275,23 +298,32 @@ jobs:
       - name: Publish crates in dependency order
         if: env.CARGO_REGISTRY_TOKEN != ''
         env:
+          OGREWM_RELEASE_APPROVAL: ${{ vars.OGREWM_RELEASE_APPROVAL }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
+          python3 -B scripts/release_policy.py
           cargo publish --locked -p ogre-core
+          python3 -B scripts/release-gate.py readback "${RUNNER_TEMP}/verified-release" ogre-core
           sleep 25
+          python3 -B scripts/release_policy.py
           cargo publish --locked -p ogre-assets
+          python3 -B scripts/release-gate.py readback "${RUNNER_TEMP}/verified-release" ogre-assets
           sleep 25
+          python3 -B scripts/release_policy.py
           cargo publish --locked -p ogre-render
+          python3 -B scripts/release-gate.py readback "${RUNNER_TEMP}/verified-release" ogre-render
 
   publish-android-maven:
     name: Publish Verified Android :ogre-sdk to GitHub Packages Maven
-    needs: [release-gate]
+    needs: [release-gate, create-github-release]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
@@ -312,9 +344,13 @@ jobs:
           python3 scripts/release-gate.py verify verified-release --maven "${HOME}/.m2/repository/org/ogrewm/ogre-sdk/${GITHUB_REF_NAME#v}"
       - name: Publish Android :ogre-sdk to GitHub Packages Maven Registry
         env:
+          OGREWM_RELEASE_APPROVAL: ${{ vars.OGREWM_RELEASE_APPROVAL }}
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: (cd apps/mobile-shell/android && ./gradlew :ogre-sdk:publishReleasePublicationToGitHubPackagesRepository --no-daemon)
+        run: |
+          python3 -B scripts/release_policy.py
+          (cd apps/mobile-shell/android && ./gradlew :ogre-sdk:publishReleasePublicationToGitHubPackagesRepository --no-daemon)
+          python3 -B scripts/release-gate.py readback verified-release maven
 
   create-github-release:
     name: Create GitHub Release with Cross-Platform Assets
@@ -324,11 +360,18 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Require approval for this exact tag and commit
+        env:
+          OGREWM_RELEASE_APPROVAL: ${{ vars.OGREWM_RELEASE_APPROVAL }}
+        run: python3 -B scripts/release_policy.py
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: OgreWM-Verified-Release
           path: verified-release
-      - name: Publish only verified immutable release assets
+      - name: Publish and read back the exact verified assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release-gate.py publish verified-release
+          OGREWM_RELEASE_APPROVAL: ${{ vars.OGREWM_RELEASE_APPROVAL }}
+        run: python3 -B scripts/release-gate.py publish verified-release

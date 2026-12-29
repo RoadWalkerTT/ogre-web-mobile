@@ -50,3 +50,9 @@ Use `PROPTEST_RNG_SEED` for Rust, `FC_SEED` and `FC_RUNS` for SDK cases, and `OG
 ```sh
 FC_SEED=42 FC_PATH=0 node --test --test-name-pattern='per-instance linear tints' packages/sdk/dist/procedural/renderer.test.js
 ```
+
+## Release approval
+
+Keep the repository variable `OGREWM_RELEASE_APPROVAL` unset during a release hold. For an explicitly approved release only, set it to `vX.Y.Z@<full commit SHA>` for the reviewed tag and commit. Clear it after the run. Never move an existing tag or restore a withdrawn download.
+
+The [release workflow](.github/workflows/release.yml) checks the tag again before each publish. It verifies the four GitHub downloads against the approved manifest before publishing to registries, then downloads each published package for comparison. A mismatch stops the affected job. It cannot undo an earlier upload. Investigate privately before retrying.

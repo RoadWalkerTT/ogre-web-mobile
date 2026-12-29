@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { mountOgreForReact, type GpuPassTimings, type MountedOgreSession } from "@ogre-wm/sdk";
+import { mountOgreForReact, type GpuPassTimings, type OgreMountOptions } from "@ogre-wm/sdk";
 
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -9,10 +9,9 @@ export function App() {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    let session: MountedOgreSession | null = null;
-    let cancelled = false;
-
-    void mountOgreForReact(canvas, {
+    let animate: OgreMountOptions["onFrame"];
+    const session = mountOgreForReact(canvas, {
+      orbit: { yaw: 0.6, pitch: 0.35, distance: 5 },
       preferredBackend: "auto",
       strictRendering: true,
       loadWebGpuWasm: () => import("@ogre-wm/sdk/wasm-webgpu"),
@@ -20,8 +19,7 @@ export function App() {
       onCanvasReplaced: (fresh) => {
         canvasRef.current = fresh;
       },
-      onReady: (root, orbit) => {
-        if (cancelled) return;
+      onReady: (root) => {
         root.setCompositor({
           shadowsEnabled: true,
           toneMappingEnabled: true,
@@ -38,11 +36,10 @@ export function App() {
         const sm = root.getSceneManager();
         const hero = sm.getRootSceneNode().createChildSceneNode("Hero");
         hero.attachNewEntity("HeroCube", 0, 0);
-        orbit.reset(0.6, 0.35, 5.0);
 
         let angle = 0;
         let hudTimer = 0;
-        root.startRenderingLoop((stats, dt) => {
+        animate = (stats, dt) => {
           angle += dt * 0.7;
           hudTimer += dt;
           hero.setRotationEuler(0.15, angle, 0);
@@ -54,27 +51,18 @@ export function App() {
               setTimings(root.getGpuTimings());
             }
           }
-        });
+        };
       },
-    })
-      .then((mounted) => {
-        if (cancelled) {
-          mounted.dispose();
-        } else {
-          session = mounted;
-        }
-      })
-      .catch((err) => setStatus(`Init failed: ${String(err)}`));
+      onFrame: (stats, dt) => animate?.(stats, dt),
+      onError: () => setStatus("Unable to initialize WebGPU or WebGL 2."),
+    });
 
-    return () => {
-      cancelled = true;
-      session?.dispose();
-    };
+    return () => session.dispose();
   }, []);
 
   return (
     <main style={{ position: "relative", width: "100vw", height: "100vh", margin: 0 }}>
-      <canvas ref={canvasRef} style={{ width: "100%", height: "100%", display: "block" }} />
+      <canvas ref={canvasRef} aria-label="Rotating 3D cube" />
       <aside style={{ position: "fixed", top: 12, left: 12, color: "#e2e8f0", background: "#0f172acc", padding: "8px 12px", borderRadius: 8, fontFamily: "monospace", fontSize: 12 }}>
         <div>{status}</div>
         {timings && (

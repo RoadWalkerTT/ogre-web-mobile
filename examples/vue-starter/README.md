@@ -4,8 +4,10 @@ Minimal Vue 3 + Vite template registering the `vOgreViewport` directive (`create
 
 ## Quick Start
 
+First [build and verify the local SDK](../../README.en.md#1-web-ogre-wmsdk) from a fresh `main` checkout. In this starter directory, replace `FILE.tgz` with the filename printed by `npm run pack:web`. The local archive supplies `@ogre-wm/sdk` while releases are paused.
+
 ```bash
-npm install
+npm install --no-save ../../target/web-sdk/FILE.tgz
 npm run dev
 ```
 

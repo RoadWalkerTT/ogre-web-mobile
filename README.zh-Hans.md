@@ -4,7 +4,6 @@
 
 [![CI](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/ci.yml/badge.svg)](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/ci.yml)
 [![Deploy Playground](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/pages.yml/badge.svg)](https://roadwalkertt.github.io/ogre-web-mobile/)
-[![Release](https://img.shields.io/github/v/release/RoadWalkerTT/ogre-web-mobile)](https://github.com/RoadWalkerTT/ogre-web-mobile/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 OgreWM 是一个采用 Rust（`wgpu`）单一内核与 TypeScript / Swift / Kotlin 高级封装的开源跨平台 3D 渲染引擎（源码版本为 `v1.3.0`）。
@@ -12,11 +11,12 @@ OgreWM 是一个采用 Rust（`wgpu`）单一内核与 TypeScript / Swift / Kotl
 [第一个 3D 场景](docs/tutorials/01-hello-cube.zh-Hans.md) · [TypeScript SDK](packages/sdk/README.zh-Hans.md) · [iOS 与 Android](apps/mobile-shell/README.zh-Hans.md) · [API 参考](docs/API.zh-Hans.md)
 
 * **在线交互 WebGPU / WebGL 2 Playground**：https://roadwalkertt.github.io/ogre-web-mobile/
-* **各平台发行包**：https://github.com/RoadWalkerTT/ogre-web-mobile/releases
+
+> **正式发布暂缓。** 当前版本尚未提供预构建的软件包，部分旧版下载也已下架。请从 `main` 构建。
 
 ## 工作原理
 
-1. **对外开发接口**：沿用经典 OGRE 场景图概念（`OgreRoot`、`SceneManager`、`SceneNode`、`Entity`、`Camera`、`Light`），面向 Web 开发者提供类型安全的 TypeScript SDK（`@ogre-wm/sdk`，内含 React / Vue 组件封装、`OffscreenCanvas` Web Worker 与 WebXR 控制器），并向移动端提供原生 Swift（SPM `XCFramework`）与 Kotlin（多 ABI Android `.aar`）。
+1. **对外开发接口**：沿用经典 OGRE 场景图概念（`OgreRoot`、`SceneManager`、`SceneNode`、`Entity`、`Camera`、`Light`），面向 Web 开发者提供类型安全的 TypeScript SDK（`@ogre-wm/sdk`，内含 React / Vue 组件封装、`OffscreenCanvas` Web Worker 与 WebXR 控制器），并向移动端提供原生 Swift（本地构建的 `XCFramework`）与 Kotlin（多 ABI Android `.aar`）。
 2. **内部现代渲染管线**：借鉴 Ogre-Next 的面向数据设计（DOD，SoA 连续内存布局、64-bit 世代 Handle、视锥裁剪、距离 LOD 与 GPU Instancing）与 Cook-Torrance GGX PBR 管线，支持 4 分区阴影图集（3 级联方向光 CSM + 聚光灯透视阴影）、动态偏移多骨架 GPU 蒙皮、Split-Sum HDRI IBL + HDRI Skybox、Clearcoat / Unlit / Double-Sided / Morph Targets、可选 MSAA 4x（WebGL 2 自动降级 1x）、GPU 调试线框叠加层、跨平台 GPU `TIMESTAMP_QUERY` 耗时剖析与 Compositor 后处理（ACES / Dual Kawase Bloom / FXAA）。
 3. **资产兼容策略**：以 glTF 2.0（含 `KHR_materials_clearcoat`、`KHR_materials_unlit`、四槽位 `KHR_texture_transform`（有效坐标集仅限 `TEXCOORD_0`，其他 UV 坐标选择会明确拒绝）、显式顶点 `TANGENT`、多骨架动画与零 WASM 解码膨胀之平台原生贴图桥接）与 KTX2 硬件压缩纹理（另附可选 Feature `ktx2-transcode` 支持 Zstd 超压缩）为一等公民，并通过统一大括号词法器深度兼容经典 OGRE `.material`、`.mesh.xml`、二进制 `.mesh`、`.scene`、`.skeleton.xml` / `.skeleton`、`.particle` 与 `.compositor`。
 
@@ -56,70 +56,79 @@ ogre-web-mobile/
 
 ## 系统需求
 
-1. **Web / TypeScript 开发**：Node.js 20 以上（npm workspaces）。
-2. **Rust 内核与 WASM 编译**：Rust 1.87 以上、`wasm32-unknown-unknown` target 与 `wasm-pack`。
-3. **移动端构建（选用）**：
-   * iOS：macOS + Xcode + `aarch64-apple-ios` / `aarch64-apple-ios-sim` target。
-   * Android：JDK 17 + Android NDK 27 + `cargo-ndk` + `aarch64-linux-android` / `armv7-linux-androideabi` target。
+* 安装 Git、Bash，并使用 `rustup` 安装 Rust。CI 使用 Rust 1.100.1。
+* Web SDK 需要 Node.js 和 npm（CI 使用 Node.js 24）、Python 3、`tar` 及 `wasm-pack` 0.15.2。
+* iOS 需要 macOS 和 Xcode。Android 需要 JDK 17、Android SDK Platform 36 及 NDK 27。将 `ANDROID_HOME` 和 `ANDROID_NDK_HOME` 分别设为 SDK 和 NDK 目录。
 
 ---
 
 ## 安装方式（Web / Rust / iOS / Android）
 
-### 1. Web（`@ogre-wm/sdk`）
-
-在仓库根目录构建当前的 Web SDK。源码标签不保证有可下载的软件包。旧版 [1.0.6 软件包](https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/ogre-wm-sdk-1.0.6.tgz) 仅支持旧 API。
+在旧工作目录以外的新目录克隆 `main`，不要合并旧分支。请在新仓库的根目录运行构建命令。
 
 ```bash
+git clone --single-branch --branch main --no-tags https://github.com/RoadWalkerTT/ogre-web-mobile.git ogre-web-mobile-clean
+cd ogre-web-mobile-clean
+```
+
+### 1. Web（`@ogre-wm/sdk`）
+
+```bash
+rustup target add wasm32-unknown-unknown
 npm ci
 npm run pack:web
 ```
 
-命令会列出包文件名及 SHA-256。用该文件名替换 FILE.tgz，在仓库执行前两项检查，再在应用中安装已验证的软件包。本地版本包含内容指纹。清单列出导出入口、运行时依赖、许可证、大小及 SHA-256。使用外部软件包前，请与可信来源核对整个文件的哈希值。
+将下方的 `FILE.tgz` 换成 `pack:web` 显示的完整文件名。本地版本包含内容指纹。如果需要传输软件包，请保留命令显示的 SHA-256 以便核对。在仓库根目录运行以下命令，使用 Chromium 验证打包后的 SDK。
 
 ```bash
 npx playwright install chromium
 node scripts/verify-packed-web.mjs target/web-sdk/FILE.tgz
-npm install ../ogre-web-mobile/target/web-sdk/FILE.tgz
 ```
 
-### 2. Rust 内核（`ogre-core` / `ogre-assets` / `ogre-render`）
+切换到与 `ogre-web-mobile-clean` 同级的**应用目录**，安装已验证的软件包。如果目录结构不同，请调整相对路径。
+
+```bash
+npm install ../ogre-web-mobile-clean/target/web-sdk/FILE.tgz
+```
+
+### 2. Rust
+
+如果项目与 `ogre-web-mobile-clean` 同级，可在项目的 `Cargo.toml` 中加入本地依赖。请以该清单文件所在的目录为基准调整路径。
 
 ```toml
 [dependencies]
-ogre-core = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.3.0" }
-ogre-assets = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.3.0" }
-ogre-render = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.3.0" }
+ogre-core = { path = "../ogre-web-mobile-clean/crates/ogre-core" }
+ogre-assets = { path = "../ogre-web-mobile-clean/crates/ogre-assets" }
+ogre-render = { path = "../ogre-web-mobile-clean/crates/ogre-render" }
 ```
 
-### 3. iOS（Swift Package Manager，支持 Metal）
+### 3. iOS（Metal）
 
-于 Xcode `Package Dependencies` 或 `Package.swift` 加入：
+SwiftPM 清单指向尚未发布的 ZIP。请在本地构建静态框架，支持 arm64 设备及 Apple 芯片的模拟器。
 
-```swift
-dependencies: [
-    .package(url: "https://github.com/RoadWalkerTT/ogre-web-mobile.git", from: "1.3.0")
-]
+```bash
+./scripts/build-ios.sh
 ```
 
-> `Package.swift` 通过远程 `.binaryTarget(url:checksum:)` 自动下载已验证之 `OgreMobile.xcframework.zip`，无须于本机构建 Rust 工具链。
+在 Xcode 中链接 `apps/mobile-shell/ios/build/OgreMobile.xcframework`，选择 **Do Not Embed**。参照 [iOS 示例](apps/mobile-shell/README.zh-Hans.md) 添加 `OgreMetalView.swift` 并设置桥接头文件。
 
-### 4. Android（Gradle Maven / 多 ABI `.aar`，支持 Vulkan 与 GLES 降级）
+### 4. Android（Vulkan 和 GLES）
 
-可从 GitHub Release 直接下载 `ogre-sdk-release.aar`（内含 16 KB 分页对齐 `arm64-v8a` 与 `armeabi-v7a`），或通过 GitHub Packages Maven Registry 引用：
+使用 Gradle Wrapper 在本地构建支持 `arm64-v8a` 及 `armeabi-v7a` 的 AAR，无需从 Maven 下载 OgreWM。
+
+```bash
+./scripts/build-android.sh
+(cd apps/mobile-shell/android && ./gradlew :ogre-sdk:assembleRelease)
+```
+
+将 `apps/mobile-shell/android/ogre-sdk/build/outputs/aar/ogre-sdk-release.aar` 复制到应用模块的 `libs/` 目录，在该模块的 `build.gradle.kts` 中添加本地依赖。
 
 ```kotlin
-repositories {
-    maven {
-        url = uri("https://maven.pkg.github.com/RoadWalkerTT/ogre-web-mobile")
-    }
-}
 dependencies {
-    implementation("org.ogrewm:ogre-sdk:1.3.0")
+    implementation(files("libs/ogre-sdk-release.aar"))
 }
 ```
-
-> 自动化公网同步说明：[release.yml](.github/workflows/release.yml) 每次推送 `v*.*.*` Tag 会自动发布 GitHub Release 资产与 Android GitHub Packages；于仓库 Secrets 补齐 `NPM_TOKEN` 与 `CARGO_REGISTRY_TOKEN` 后，将同步自动发布至 npmjs 与 crates.io。
 
 ---
 
@@ -129,29 +138,21 @@ dependencies {
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-cargo test --workspace --all-features
+cargo test --locked --workspace --all-features -- --test-threads=1
 cargo run --release -p ogre-render --example bench_v08_stress
 ```
 
 ### 2. 编译双 WASM 包、验证 TypeScript SDK 并启动 Web Playground
 
 ```bash
+rustup target add wasm32-unknown-unknown
 ./scripts/build-wasm.sh
-npm install
+npm ci
 npm run typecheck
 npm run test:ts
 npm run dev:web
-```
-
-### 3. 构建移动端原生库与跨平台版本同步
-
-```bash
-./scripts/build-ios.sh
-./scripts/package-ios-xcframework.sh
-./scripts/build-android.sh
-./scripts/sync-version.sh 1.3.0
 ```
 
 ---

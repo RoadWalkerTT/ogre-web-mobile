@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { MountedOgreSession } from "@ogre-wm/sdk";
+import type { FrameStats, MountedOgreSession } from "@ogre-wm/sdk";
 
 /**
  * SSR-safe Next.js App Router client component that dynamically imports `@ogre-wm/sdk`
@@ -17,9 +17,17 @@ export function OgreCanvas() {
     let session: MountedOgreSession | null = null;
     let cancelled = false;
 
+    const report = (err: unknown) => {
+      if (!cancelled) setHud(`Renderer error: ${String(err)}`);
+    };
     void import("@ogre-wm/sdk")
-      .then(({ mountOgreForReact }) =>
-        mountOgreForReact(canvas, {
+      .then(({ mountOgreForReact }) => {
+        if (cancelled) return;
+        let update: (stats: FrameStats, dt: number) => void;
+        session = mountOgreForReact(canvas, {
+          orbit: { yaw: 0.55, pitch: 0.4, distance: 5.2 },
+          onError: report,
+          onFrame: (stats, dt) => update(stats, dt),
           preferredBackend: "auto",
           strictRendering: true,
           loadWebGpuWasm: () => import("@ogre-wm/sdk/wasm-webgpu"),
@@ -27,7 +35,7 @@ export function OgreCanvas() {
           onCanvasReplaced: (fresh) => {
             canvasRef.current = fresh;
           },
-          onReady: (root, orbit) => {
+          onReady: (root) => {
             if (cancelled) return;
             root.setCompositor({
               shadowsEnabled: true,
@@ -44,11 +52,10 @@ export function OgreCanvas() {
             root.setGpuProfilingEnabled(true);
             const hero = root.getSceneManager().getRootSceneNode().createChildSceneNode("NextHero");
             hero.attachNewEntity("HeroCube", 0, 0);
-            orbit.reset(0.55, 0.4, 5.2);
 
             let t = 0;
             let hudTimer = 0;
-            root.startRenderingLoop((stats, dt) => {
+            update = (stats, dt) => {
               t += dt;
               hudTimer += dt;
               hero.setRotationEuler(0.15, t * 0.6, 0);
@@ -62,18 +69,11 @@ export function OgreCanvas() {
                     : `${stats.backend.toUpperCase()} | MSAA ${res.activeMsaaSamples}x | DC ${stats.queuedDrawCalls}`
                 );
               }
-            });
+            };
           },
-        })
-      )
-      .then((mounted) => {
-        if (cancelled) {
-          mounted.dispose();
-        } else {
-          session = mounted;
-        }
+        });
       })
-      .catch((err) => setHud(`Renderer error: ${String(err)}`));
+      .catch(report);
 
     return () => {
       cancelled = true;

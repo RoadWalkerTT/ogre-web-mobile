@@ -9,19 +9,32 @@ Cross-platform OGRE-style 3D rendering SDK powered by a single Rust `wgpu` WebAs
 
 ## Installation
 
-Build the current Web SDK from the repository root. A source tag does not guarantee a downloadable release. The older [1.0.6 archive](https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/ogre-wm-sdk-1.0.6.tgz) supports the legacy API only.
+**Releases are paused.** Build from `main` while the current prebuilt packages are unavailable. Some older downloads have been withdrawn. Use the [Web build requirements](https://github.com/RoadWalkerTT/ogre-web-mobile/blob/main/README.en.md#requirements) for this repository.
+
+Clone `main` into a new directory outside any previous checkout. Keep old branches separate. Run the build commands from the new repository root.
 
 ```bash
+git clone --single-branch --branch main --no-tags https://github.com/RoadWalkerTT/ogre-web-mobile.git ogre-web-mobile-clean
+cd ogre-web-mobile-clean
+```
+
+```bash
+rustup target add wasm32-unknown-unknown
 npm ci
 npm run pack:web
 ```
 
-The command prints the exact archive name and SHA-256. Replace FILE.tgz with that name. Run the first two checks in the repository and install the verified archive in your app. Local versions include a content fingerprint. The manifest lists exports, runtime dependencies, licences, byte sizes and SHA-256 digests. Verify the archive digest against a trusted source before using an external build.
+Replace `FILE.tgz` below with the exact filename printed by `pack:web`. The local version includes a content fingerprint. Keep the printed SHA-256 for comparison if you transfer the archive. From the repository root, verify the packaged SDK in Chromium.
 
 ```bash
 npx playwright install chromium
 node scripts/verify-packed-web.mjs target/web-sdk/FILE.tgz
-npm install ../ogre-web-mobile/target/web-sdk/FILE.tgz
+```
+
+From your **application directory** alongside `ogre-web-mobile-clean`, install the verified archive. Adjust the relative path for other layouts.
+
+```bash
+npm install ../ogre-web-mobile-clean/target/web-sdk/FILE.tgz
 ```
 
 ## Quick Start

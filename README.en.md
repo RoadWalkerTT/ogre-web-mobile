@@ -4,7 +4,6 @@
 
 [![CI](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/ci.yml/badge.svg)](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/ci.yml)
 [![Deploy Playground](https://github.com/RoadWalkerTT/ogre-web-mobile/actions/workflows/pages.yml/badge.svg)](https://roadwalkertt.github.io/ogre-web-mobile/)
-[![Release](https://img.shields.io/github/v/release/RoadWalkerTT/ogre-web-mobile)](https://github.com/RoadWalkerTT/ogre-web-mobile/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 OgreWM is an open-source 3D renderer for the web, iOS and Android. TypeScript, Swift and Kotlin applications share a Rust core built on `wgpu`. The source tree version is `v1.3.0`.
@@ -12,10 +11,11 @@ OgreWM is an open-source 3D renderer for the web, iOS and Android. TypeScript, S
 [Hello Cube](docs/tutorials/01-hello-cube.en.md) · [TypeScript SDK](packages/sdk/README.md) · [iOS and Android](apps/mobile-shell/README.en.md) · [API reference](docs/API.en.md)
 
 * [Try the WebGPU and WebGL 2 playground](https://roadwalkertt.github.io/ogre-web-mobile/)
-* [Download release packages](https://github.com/RoadWalkerTT/ogre-web-mobile/releases)
+
+> **Releases are paused.** Build from `main` while the current prebuilt packages are unavailable. Some older downloads have been withdrawn.
 
 ## How it works
-1. **Scene graph.** Build scenes with `OgreRoot`, `SceneManager`, `SceneNode`, `Entity`, `Camera` and `Light`. The TypeScript SDK (`@ogre-wm/sdk`) includes React and Vue adapters, a Web Worker for `OffscreenCanvas` and a WebXR controller. Swift apps can use the SPM `XCFramework` and Kotlin apps can use the multi-ABI Android `.aar`.
+1. **Scene graph.** Build scenes with `OgreRoot`, `SceneManager`, `SceneNode`, `Entity`, `Camera` and `Light`. The TypeScript SDK (`@ogre-wm/sdk`) includes React and Vue adapters, a Web Worker for `OffscreenCanvas` and a WebXR controller. Swift apps can use the local `XCFramework` and Kotlin apps can use the multi-ABI Android `.aar`.
 2. **Rendering.** The engine stores scene data in contiguous arrays with 64-bit generational handles. Frustum culling, distance-based LOD and GPU instancing reduce work per frame. The Cook–Torrance GGX pipeline supports a 4-tile shadow atlas (three directional cascades with a 15% blend region plus perspective spot-light shadows), dynamic offsets for multiple skeletons, split-sum HDR lighting with an optional HDRI skybox pass, clearcoat, unlit and double-sided materials, morph targets, optional 4× MSAA (falling back to 1× on WebGL 2), cross-platform GPU `TIMESTAMP_QUERY` pass profiling, debug lines and ACES, multi-stage Dual Kawase bloom and FXAA postprocessing.
 3. **Assets.** Import glTF 2.0 with `KHR_materials_clearcoat`, `KHR_materials_unlit`, per-slot `KHR_texture_transform` (effective `TEXCOORD_0` only; nonzero UV selections are rejected), explicit vertex `TANGENT`, multiple skeletons and native texture decoding, or use hardware-compressed KTX2 textures (plus optional feature `ktx2-transcode` for Zstd supercompression). The OGRE importers support `.material`, `.mesh.xml`, binary `.mesh`, `.scene`, `.skeleton.xml`, `.skeleton`, `.particle` and `.compositor`, with a shared lexer for script formats.
 
@@ -55,70 +55,79 @@ ogre-web-mobile/
 
 ## Requirements
 
-1. **Web and TypeScript** use Node.js 20 or later with npm workspaces.
-2. **Rust and WASM** require Rust 1.87 or later, the `wasm32-unknown-unknown` target and `wasm-pack`.
-3. **Optional mobile builds** require the following tools.
-   * iOS uses macOS, Xcode and the `aarch64-apple-ios` and `aarch64-apple-ios-sim` targets.
-   * Android uses JDK 17, Android NDK 27, `cargo-ndk` and the `aarch64-linux-android` and `armv7-linux-androideabi` targets.
+* Install Git, Bash and Rust with `rustup`. CI uses Rust 1.100.1.
+* For the Web SDK, install Node.js with npm (CI uses Node.js 24), Python 3, `tar` and `wasm-pack` 0.15.2.
+* For iOS, use macOS and Xcode. For Android, use JDK 17, Android SDK Platform 36 and NDK 27. Set `ANDROID_HOME` and `ANDROID_NDK_HOME` to your SDK and NDK directories.
 
 ---
 
 ## Installation
 
-### 1. Web (`@ogre-wm/sdk`)
-
-Build the current Web SDK from the repository root. A source tag does not guarantee a downloadable release. The older [1.0.6 archive](https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/ogre-wm-sdk-1.0.6.tgz) supports the legacy API only.
+Clone `main` into a new directory outside any previous checkout. Keep old branches separate. Run the build commands from the new repository root.
 
 ```bash
+git clone --single-branch --branch main --no-tags https://github.com/RoadWalkerTT/ogre-web-mobile.git ogre-web-mobile-clean
+cd ogre-web-mobile-clean
+```
+
+### 1. Web (`@ogre-wm/sdk`)
+
+```bash
+rustup target add wasm32-unknown-unknown
 npm ci
 npm run pack:web
 ```
 
-The command prints the exact archive name and SHA-256. Replace FILE.tgz with that name. Run the first two checks in the repository and install the verified archive in your app. Local versions include a content fingerprint. The manifest lists exports, runtime dependencies, licences, byte sizes and SHA-256 digests. Verify the archive digest against a trusted source before using an external build.
+Replace `FILE.tgz` below with the exact filename printed by `pack:web`. The local version includes a content fingerprint. Keep the printed SHA-256 for comparison if you transfer the archive. From the repository root, verify the packaged SDK in Chromium.
 
 ```bash
 npx playwright install chromium
 node scripts/verify-packed-web.mjs target/web-sdk/FILE.tgz
-npm install ../ogre-web-mobile/target/web-sdk/FILE.tgz
 ```
 
-### 2. Rust (`ogre-core`, `ogre-assets` and `ogre-render`)
+From your **application directory** alongside `ogre-web-mobile-clean`, install the verified archive. Adjust the relative path for other layouts.
+
+```bash
+npm install ../ogre-web-mobile-clean/target/web-sdk/FILE.tgz
+```
+
+### 2. Rust
+
+For a sibling project, add local dependencies to its `Cargo.toml`. Adjust each path relative to that manifest.
 
 ```toml
 [dependencies]
-ogre-core = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.3.0" }
-ogre-assets = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.3.0" }
-ogre-render = { git = "https://github.com/RoadWalkerTT/ogre-web-mobile", tag = "v1.3.0" }
+ogre-core = { path = "../ogre-web-mobile-clean/crates/ogre-core" }
+ogre-assets = { path = "../ogre-web-mobile-clean/crates/ogre-assets" }
+ogre-render = { path = "../ogre-web-mobile-clean/crates/ogre-render" }
 ```
 
-### 3. iOS with Swift Package Manager and Metal
+### 3. iOS (Metal)
 
-Add the dependency in Xcode under `Package Dependencies` or in `Package.swift`.
+The SwiftPM manifest points to an unpublished ZIP. Build the static framework locally for arm64 devices and Apple silicon simulators.
 
-```swift
-dependencies: [
-    .package(url: "https://github.com/RoadWalkerTT/ogre-web-mobile.git", from: "1.3.0")
-]
+```bash
+./scripts/build-ios.sh
 ```
 
-> `Package.swift` uses a remote `.binaryTarget(url:checksum:)` to download and verify `OgreMobile.xcframework.zip`. You can skip installing Rust locally.
+Link `apps/mobile-shell/ios/build/OgreMobile.xcframework` in Xcode with **Do Not Embed**. Add `OgreMetalView.swift` and configure the bridging header as shown in the [iOS example](apps/mobile-shell/README.en.md).
 
-### 4. Android with Maven or a multi-ABI `.aar`
+### 4. Android (Vulkan and GLES)
 
-The renderer uses Vulkan with a GLES fallback. Download `ogre-sdk-release.aar` from GitHub Releases for `arm64-v8a` (16 KB page alignment) and `armeabi-v7a`, or reference the package through the GitHub Packages Maven registry.
+Build the local AAR for `arm64-v8a` and `armeabi-v7a`. This step uses the Gradle wrapper and requires no OgreWM Maven download.
+
+```bash
+./scripts/build-android.sh
+(cd apps/mobile-shell/android && ./gradlew :ogre-sdk:assembleRelease)
+```
+
+Copy `apps/mobile-shell/android/ogre-sdk/build/outputs/aar/ogre-sdk-release.aar` into your app module’s `libs/` directory. In that module’s `build.gradle.kts`, add the local dependency.
 
 ```kotlin
-repositories {
-    maven {
-        url = uri("https://maven.pkg.github.com/RoadWalkerTT/ogre-web-mobile")
-    }
-}
 dependencies {
-    implementation("org.ogrewm:ogre-sdk:1.3.0")
+    implementation(files("libs/ogre-sdk-release.aar"))
 }
 ```
-
-> On a `v*.*.*` tag, [release.yml](.github/workflows/release.yml) publishes GitHub Release assets and the Android package. The optional repository secrets `NPM_TOKEN` and `CARGO_REGISTRY_TOKEN` enable publication to npm and crates.io.
 
 ---
 
@@ -128,29 +137,21 @@ dependencies {
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-cargo test --workspace --all-features
+cargo test --locked --workspace --all-features -- --test-threads=1
 cargo run --release -p ogre-render --example bench_v08_stress
 ```
 
 ### 2. Build both WASM packages, check TypeScript and start the playground
 
 ```bash
+rustup target add wasm32-unknown-unknown
 ./scripts/build-wasm.sh
-npm install
+npm ci
 npm run typecheck
 npm run test:ts
 npm run dev:web
-```
-
-### 3. Build mobile libraries and synchronize project versions
-
-```bash
-./scripts/build-ios.sh
-./scripts/package-ios-xcframework.sh
-./scripts/build-android.sh
-./scripts/sync-version.sh 1.3.0
 ```
 
 ---

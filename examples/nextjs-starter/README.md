@@ -4,8 +4,10 @@ Minimal Next.js 15 App Router template loading `@ogre-wm/sdk` v1.3.0 strictly on
 
 ## Quick Start
 
+First [build and verify the local SDK](../../README.en.md#1-web-ogre-wmsdk) from a fresh `main` checkout. In this starter directory, replace `FILE.tgz` with the filename printed by `npm run pack:web`. The local archive supplies `@ogre-wm/sdk` while releases are paused.
+
 ```bash
-npm install
+npm install --no-save ../../target/web-sdk/FILE.tgz
 npm run dev
 ```
 
