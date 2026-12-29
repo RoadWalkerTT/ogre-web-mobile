@@ -33,6 +33,12 @@ fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
 
 #[test]
 fn preserve_winding_order_and_mirrors() {
+    for fused in [false, true] {
+        check_preserve_winding_order_and_mirrors(fused);
+    }
+}
+
+fn check_preserve_winding_order_and_mirrors(fused: bool) {
     let Some((device, queue)) = gpu() else {
         return;
     };
@@ -97,7 +103,10 @@ fn preserve_winding_order_and_mirrors() {
     }
     let rows = init(bytemuck::cast_slice(&actor_rows), Usage::UNIFORM);
     let poses = init(bytemuck::cast_slice(&vertices), Usage::STORAGE);
-    let grid = Grid::for_surface(1280, 720, 1, 4).unwrap();
+    let grid = Grid {
+        fused,
+        ..Grid::for_surface(1280, 720, 1, 4).unwrap()
+    };
     // Exercise partial workgroups, 32-bit mask boundaries, and a scan
     // spanning all 128 lanes. Also exercise all-visible and all-empty draws.
     for (triangles, pattern) in [
@@ -136,8 +145,13 @@ fn preserve_winding_order_and_mirrors() {
             grid,
         )
         .unwrap();
+        assert_eq!(filter.project.is_none(), fused);
         assert!(filter.matches(&indices, &poses, src.len() as u32, 4, grid));
         for other in [
+            Grid {
+                fused: !fused,
+                ..grid
+            },
             Grid { bits: 8, ..grid },
             Grid {
                 width: 1024,
@@ -182,6 +196,12 @@ fn preserve_winding_order_and_mirrors() {
 
 #[test]
 fn compact_unequal_actor_ranges_including_empty_leads() {
+    for fused in [false, true] {
+        check_compact_unequal_actor_ranges_including_empty_leads(fused);
+    }
+}
+
+fn check_compact_unequal_actor_ranges_including_empty_leads(fused: bool) {
     let Some((device, queue)) = gpu() else {
         return;
     };
@@ -244,7 +264,10 @@ fn compact_unequal_actor_ranges_including_empty_leads() {
         &indices,
         6,
         32,
-        Grid::for_surface(2, 2, 1, 8).unwrap(),
+        Grid {
+            fused,
+            ..Grid::for_surface(2, 2, 1, 8).unwrap()
+        },
     )
     .unwrap();
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -254,6 +277,8 @@ fn compact_unequal_actor_ranges_including_empty_leads() {
         usage: Usage::COPY_DST | Usage::MAP_READ,
         mapped_at_creation: false,
     });
+    // Reuse all 32 rows, including both empty group leads.
+    filter.encode(&mut encoder, None);
     filter.encode(&mut encoder, None);
     encoder.copy_buffer_to_buffer(filter.test_indices(), 0, &read, 0, read.size());
     queue.submit([encoder.finish()]);
@@ -300,6 +325,12 @@ fn hits_center(vertices: &[[f32; 4]], scale: f32) -> bool {
 
 #[test]
 fn never_drop_a_covered_sample() {
+    for fused in [false, true] {
+        check_never_drop_a_covered_sample(fused);
+    }
+}
+
+fn check_never_drop_a_covered_sample(fused: bool) {
     let Some((device, queue)) = gpu() else {
         return;
     };
@@ -341,7 +372,10 @@ fn never_drop_a_covered_sample() {
         (720, 1280, 8),
         (1920, 1080, 6),
     ] {
-        let grid = Grid::for_surface(width, height, 1, bits).unwrap();
+        let grid = Grid {
+            fused,
+            ..Grid::for_surface(width, height, 1, bits).unwrap()
+        };
         let mut proj = [0f32; 16];
         proj[0] = 2. / width as f32;
         proj[5] = 2. / height as f32;

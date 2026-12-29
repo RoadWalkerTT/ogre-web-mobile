@@ -21,6 +21,17 @@ struct Transfers {
     index_buffers: u32,
 }
 
+impl Transfers {
+    // The original index allocation is rewritten. Only an extra depth buffer
+    // adds resident bytes, covered by the outgoing u32 CPU index reservation.
+    fn record_reorder(&mut self, vertices: usize, before: usize, after: usize) -> usize {
+        self.bytes += vertices + after;
+        let added = after - before;
+        self.index_buffers += u32::from(added != 0);
+        added
+    }
+}
+
 #[wasm_bindgen]
 pub struct MeshRenderer {
     scene: SceneManager,
@@ -32,6 +43,8 @@ pub struct MeshRenderer {
     texture_bytes: Vec<usize>,
     // Static meshes need no CPU copy. Independent morph instances share one source.
     meshes: Vec<Option<Rc<Source>>>,
+    #[cfg(all(feature = "native-shadow-batch", not(target_arch = "wasm32")))]
+    immutable: ogre_render::pipeline::ImmutableUploads,
     scratch: Vec<StreamVertex>,
     pending: Transfers,
     last: Transfers,
@@ -306,8 +319,19 @@ fn decode(
                 if skin[4..].iter().any(|&w| w < 0.) || !skin[4..].iter().sum::<f32>().is_finite() {
                     return Err("Invalid skin weights");
                 }
-                item.vertex.joints = std::array::from_fn(|i| skin[i] as u16);
-                item.vertex.weights.copy_from_slice(&skin[4..]);
+                // Every backend has a leading single-joint fast path. Many
+                // authoring tools leave a rigid weight in lane 2 or 3.
+                // Preserve the order and exact bits of all nonzero weights.
+                item.vertex.joints = [0; 4];
+                item.vertex.weights = [0.; 4];
+                let mut lane = 0;
+                for (&joint, &weight) in skin[..4].iter().zip(&skin[4..]) {
+                    if weight != 0. {
+                        item.vertex.joints[lane] = joint as u16;
+                        item.vertex.weights[lane] = weight;
+                        lane += 1;
+                    }
+                }
             }
             Ok(item)
         })
@@ -322,17 +346,26 @@ impl MeshRenderer {
             .and_then(Option::as_mut)
             .ok_or("Expected dynamic mesh")?;
         if let Some(source) = Rc::get_mut(base) {
+            let cpu_bytes = size_of_val(source.indices.as_slice());
+            let mut retained = 0;
             if source.compact() {
-                if !self
-                    .gpu
-                    .reorder_stream(id, &source.vertices, &source.indices)
-                {
+                let before = self.gpu.index_buffer_bytes(id).ok_or("Missing stream")? as usize;
+                let reorder = if source.active == Some(0) {
+                    PbrRenderer::reorder_immutable_stream
+                } else {
+                    PbrRenderer::reorder_stream
+                };
+                if !reorder(&mut self.gpu, id, &source.vertices, &source.indices) {
                     return Err("Mesh reorder failed".into());
                 }
-                self.pending.bytes += size_of_val(source.vertices.as_slice())
-                    + size_of_val(source.indices.as_slice());
+                let after = self.gpu.index_buffer_bytes(id).expect("reordered stream") as usize;
+                retained = self.pending.record_reorder(
+                    size_of_val(source.vertices.as_slice()),
+                    before,
+                    after,
+                );
             }
-            self.asset_bytes -= size_of_val(source.indices.as_slice());
+            self.asset_bytes -= cpu_bytes - retained;
             source.indices = Vec::new();
         }
         Ok(())
@@ -371,6 +404,8 @@ impl MeshRenderer {
             texture_count: 0,
             texture_bytes: vec![],
             meshes: vec![],
+            #[cfg(all(feature = "native-shadow-batch", not(target_arch = "wasm32")))]
+            immutable: Default::default(),
             scratch: vec![],
             pending: Transfers::default(),
             last: Transfers::default(),
@@ -440,6 +475,10 @@ impl MeshRenderer {
         }
         for id in 0..self.texture_count {
             self.gpu.unload_texture(id);
+        }
+        #[cfg(all(feature = "native-shadow-batch", not(target_arch = "wasm32")))]
+        {
+            self.immutable = Default::default();
         }
         self.meshes.clear();
         self.materials.clear();
@@ -572,6 +611,18 @@ impl MeshRenderer {
         colored: bool,
     ) -> Result<u32, JsValue> {
         let vertices = decode(data, indices, skinned, colored)?;
+        #[cfg(all(feature = "native-shadow-batch", not(target_arch = "wasm32")))]
+        if !dynamic && !skinned {
+            if let Some(source) = self.immutable.find(&vertices, indices) {
+                let id = self.meshes.len() as u32;
+                if !self.gpu.share_stream(id, source) {
+                    return Err("Missing immutable stream".into());
+                }
+                self.required_joints.push(0);
+                self.meshes.push(None);
+                return Ok(id);
+            }
+        }
         let n = size_of_val(vertices.as_slice());
         self.asset_bytes = reserve_bytes(
             self.asset_bytes,
@@ -590,9 +641,16 @@ impl MeshRenderer {
         self.required_joints.push(joints);
         let id = self.meshes.len() as u32;
         self.gpu.upload_stream(id, &vertices, indices);
-        self.pending.bytes += size_of_val(vertices.as_slice()) + size_of_val(indices);
+        self.pending.bytes += size_of_val(vertices.as_slice())
+            + self.gpu.index_buffer_bytes(id).expect("uploaded stream") as usize;
         self.pending.vertex_buffers += 1;
         self.pending.index_buffers += 1;
+        #[cfg(all(feature = "native-shadow-batch", not(target_arch = "wasm32")))]
+        if !dynamic && !skinned {
+            self.immutable.remember(id, vertices, indices);
+            self.meshes.push(None);
+            return Ok(id);
+        }
         self.meshes.push(dynamic.then(|| {
             Rc::new(Source {
                 active: None,
@@ -770,6 +828,18 @@ impl MeshRenderer {
         Ok(())
     }
 
+    /// Send independent skeletons in slot order in a single JS/WASM call.
+    /// Counts cover slots 1..=N. No matrix padding is needed from JavaScript.
+    pub fn skin_batch(&mut self, counts: &[u8], matrices: &[f32]) -> Result<(), JsValue> {
+        let bytes = self
+            .gpu
+            .update_skin_batch(counts, matrices)
+            .ok_or("Invalid skin batch")?;
+        self.palettes[1..=counts.len()].copy_from_slice(counts);
+        self.pending.bytes += bytes;
+        Ok(())
+    }
+
     /// Enable asynchronous GPU pass timestamps. False when disabled or unsupported.
     pub fn profile(&mut self, enabled: bool) -> bool {
         self.gpu.profile(enabled)
@@ -788,6 +858,22 @@ impl MeshRenderer {
                 t.post_ms,
             ],
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    /// Same record as WasmOgreEngine::gpu_profile, read in one poll.
+    pub fn gpu_profile(&mut self) -> Vec<f64> {
+        self.gpu
+            .gpu_profile()
+            .map_or_else(Vec::new, super::profile_values)
+    }
+
+    /// Unique u16 and u32 buffers, allocated index bytes and equivalent u32 bytes.
+    pub fn index_buffer_stats(&self) -> Vec<f64> {
+        self.gpu
+            .index_buffer_stats()
+            .map(|value| value as f64)
+            .to_vec()
     }
 
     /// Mesh and skin transfers between the previous two successful submissions.
@@ -813,6 +899,10 @@ impl MeshRenderer {
             || !finite(objects)
         {
             return Err("Invalid frame layout".into());
+        }
+        #[cfg(all(feature = "native-shadow-batch", not(target_arch = "wasm32")))]
+        {
+            self.immutable = Default::default();
         }
         let camera = self.scene.active_camera_mut().ok_or("Missing camera")?;
         if !camera.set_perspective(view[9], view[10], view[11], [view[12], view[13]]) {
@@ -866,6 +956,36 @@ impl MeshRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decode_packs_influences_without_reordering_or_renormalizing() {
+        let mut v = [0.; 16];
+        v[8..12].copy_from_slice(&[9., 0., 3., 63.]);
+        for mask in 0..16 {
+            let mut expected = [(0u16, 0f32); 4];
+            let mut next = 0;
+            for i in 0..4 {
+                v[i + 12] = if mask & (1 << i) == 0 {
+                    -0.
+                } else {
+                    0.3 * (i + 1) as f32
+                };
+                if v[i + 12] != 0. {
+                    expected[next] = (v[i + 8] as u16, v[i + 12]);
+                    next += 1;
+                }
+            }
+            let item = decode(&v, &[0], true, false).unwrap()[0].vertex;
+            for (i, (joint, weight)) in expected.into_iter().enumerate() {
+                assert_eq!(item.joints[i], joint);
+                assert_eq!(item.weights[i].to_bits(), weight.to_bits());
+            }
+        }
+        // Even unused lanes remain subject to the original validation.
+        v[12..].fill(0.);
+        v[9] = 64.;
+        assert!(decode(&v, &[0], true, false).is_err());
+    }
+
     #[test]
     fn layered_paint_validation() {
         let mut p = [0.; 55];
@@ -945,6 +1065,18 @@ mod tests {
             bad[i] = x;
             assert!(decode_material(&bad, 2).is_err());
         }
+    }
+
+    #[test]
+    fn depth_allocation_uses_the_released_cpu_index_budget_once() {
+        let mut pending = Transfers::default();
+        let cpu = 120000;
+        assert_eq!(pending.record_reorder(400000, cpu, cpu * 2), cpu);
+        assert_eq!(pending.index_buffers, 1);
+        assert_eq!(pending.bytes, 640000);
+        assert_eq!(pending.record_reorder(400000, cpu, cpu), 0);
+        assert_eq!(pending.index_buffers, 1);
+        assert_eq!(pending.bytes, 1160000);
     }
 
     #[test]

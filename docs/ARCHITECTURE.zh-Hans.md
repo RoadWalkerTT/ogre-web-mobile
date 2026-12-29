@@ -73,7 +73,15 @@
 ### 3. `ogre-render`：多通道 PBR 与后处理管线
 1. **Pass 1：4 分区 CSM + 聚光灯阴影图集（`2048 x 512` `Depth32Float`）**：于单一 `RenderPass` 内通过动态偏移 `ShadowCascadeUniform` 与 `set_viewport` 绘制方向光 3 级联（分区 0..2）与首盏聚光灯透视阴影（分区 3），略过 `cast_shadows == false` 批量，并于片元着色器运行 3x3 PCF 与 15% 级联边界平滑混合。
 2. **Pass 2：Cook-Torrance GGX PBR、HDRI Skybox、可选 MSAA 4x 与调试叠加层**：
+   * 两种 WASM 中的 WebGPU 后端都会为三盏平行光按需创建片元着色器。常规表面按不透明、双面和透明分组。只有同一组所有材质的清漆强度均为零时才移除第二层反射运算。改变光源类型、数量或不透明组的清漆状态会使不兼容的预录指令失效。仅当动画实例的材质标志正好为 72 时才固定采样分支。光照、纹理、颜色、花纹和阴影仍会实时更新。运行 `node scripts/verify-packed-web.mjs --lighting archive.tgz` 可验证直接绘制、画面复用和预录指令的切换效果。
+   * Android Vulkan 可选用 `ogre-render/android-specialized-lights`。此 Cargo 功能为三盏平行光下的常规表面及标志为 72 的动画实例按需创建含常量的着色器。其他光源或动画材质会使用通用管线。WebGL 2、Metal 以及未启用此功能的 Vulkan 使用通用管线。
+   * 整个场景的网格都符合条件且未使用骨骼或形变时，WebGL 2 仅读取绘制所需的顶点属性。Metal 和 Vulkan 可通过 Cargo 功能 `ogre-render/native-rigid` 启用相同路径，并同时启用 `native-paint`。此功能仅适用于单次采样，MSAA 沿用原有管线。若所有材质都只用法线贴图（标志 13）、不透明表面没有透明涂层，而且场景使用一盏平行光和一盏点光，则会缓存专用的不透明着色器。即使材质数据未变，仍会逐帧确认条件。相机、法线贴图、颜色、灯光和阴影仍可更新。
+   * 上述平行光与点光的组合，以及三盏平行光的场景，在 WebGL 2 会展开直接光照循环。只有数组索引固定，位置、颜色、强度、衰减、阴影过滤和累加顺序均维持原有处理方式。其他组合沿用动态循环。打包测试会同时核对生成的 GLSL 索引。
+   * 仅 iOS Metal 模拟器会在首次绘制成组动画网格时，先用同一组材质绘制一次，丢弃颜色和深度，再等待该次提交完成，以稳定首帧的纹理坐标梯度。启动测试须计入这次等待。实体设备不会执行该步骤。
+   * WASM 使用 14 个无需对齐的 64 位整数逐位比较每条 112 字节的实例数据，优先检查平移。画面复用和差异上传共用上次提交的实例副本。重新分配缓冲区会清空副本。排序、材质、相机、光源和提交成功与否仍需分别验证。
    * `u_skin` 采动态偏移多骨架调色板缓冲（槽位 `0` 为单位矩阵，槽位 `1..N` 为独立角色骨架，自动倍增扩容），批量器依 `(material_id, mesh_id, skin_index, cast_shadows)` 分群减少状态切换。
+   * WebGPU 在 2 至 32 个角色共用顶点缓冲区且顶点数相同时，每个工作组使用 64 个线程。每个线程仅读取一次顶点，依次应用每个角色独立的骨骼矩阵、形变权重和模型变换。首项任务在 256 字节的行内偏移 132 处记录有效任务数，列表缩短后不会处理旧数据。来源不同或只绘制阴影时沿用逐姿势路径。
+   * 对符合条件的单次采样刚性场景，渲染器会检查所有接收阴影的物体边界，包括不投射阴影的物体。只有整个场景超出第一层阴影的分界和安全距离，才略过最近一层。两层的混合在分界前完成，每次深度比较均限制在该层的范围。遇到未知边界、形变、聚光灯阴影或接近分界的物体时保留完整贴图。要捕获所有层，可调用 `set_shadow_receiver_culling(false)`。
    * 支持非均匀缩放法线矩阵（`cofactor_mat3` Inverse-Transpose）、13-bit 八面体封装显式顶点 `TANGENT`（于 `@location(9) color_tangent: vec4<f32>` 维持 WebGL 2 16 属性上限）、`KHR_materials_unlit`、四槽位 `KHR_texture_transform`（有效坐标集仅限 `TEXCOORD_0`，其他 UV 坐标选择会明确拒绝）、PBR Clearcoat、Double-Sided 专用管线、Split-Sum HDRI IBL + HDRI Skybox 背景（`skybox.wgsl`）、运行期可选 MSAA 4x（WebGL 2 自动降级 1x），以及透明对象由远至近排序 Pass 与世界空间 `LineList` 调试叠加层。
 3. **Pass 3：Compositor 与 Dual Kawase Bloom 后处理**：将 HDR 离屏纹理（`Rgba16Float`，WebGL 2 自动降级 `Rgba8Unorm`）经由多级 Dual Kawase Bloom（`bloom.wgsl`）、FXAA 与 ACES Filmic Tone Mapping 输出至目标 Surface，并于支持 `TIMESTAMP_QUERY` 之后端（WebGPU / Metal / Vulkan）经由 `GpuTimer` 回报各通道毫秒耗时。
 4. **显存生命周期管理**：提供 `unload_mesh`、`unload_texture` 与 `gc_unused_resources` 主动回收未引用 VRAM。
@@ -90,6 +98,8 @@
    `OGRE_ANDROID_VULKAN_QUEUE=adaptive` 会在运行时选择提交方式。显示帧默认沿用上述两次提交。调用 `PbrRenderer::set_offscreen_capture(true)` 后，场景、合成和全尺寸纹理复制会一起提交，省去交换链图像的获取与呈现。渲染器会复用目标、纹理视图和快照，直到尺寸变化或停止捕获。绘制后可通过 `captured_frame()` 访问使用表面格式的最新快照。如需保留快照，请在下一帧之前复制。将捕获设置为 `false` 即可恢复显示。这些方法仅适用于 Android，捕获需要 Vulkan。
 
    可独立设置 `OGRE_ANDROID_VULKAN_COVERAGE=1`，在颜色通道过滤不透明动画实例的三角形。计算着色器依据视口大小和设备的亚像素精度计算覆盖范围，精度上限为 8 位。每个方向预留一格的距离，另加 0.0075 像素容纳投影误差。`portable` 设置使用 4 位网格。过滤时保留索引顺序，阴影沿用完整网格。此功能需要标准采样位置、单个样本、宽高均为偶数且每边不超过 2048 像素、最多 32 个实例共享索引、支持计算、间接绘制和完整的 32 位绘制索引，以及足够的缓冲区容量。其他情况沿用普通实例绘制。`PbrRenderer::coverage_stats()` 会等待 GPU 完成，返回输入和提交的三角形数量及临时缓冲区字节数，仅供诊断结束后使用。 [ADR 0003](adr/0003-animated-instances.zh-Hans.md)
+
+   构建时设置 `OGRE_ANDROID_VULKAN_COVERAGE=fused`，可在分类三角形时直接投影，并在计算前缀和时重置每个实例的计数器。这会把计算调度次数由四次减至三次，也省去暂存屏幕坐标的读写。共享顶点可能需要多次投影，建议在目标设备上比较两种模式。`1` 和 `portable` 仍使用投影缓存。采样位置、裁剪规则、保留边界和输出顺序均保持不变。
 
    在 Android Vulkan 构建中，可同时启用单次提交、覆盖范围过滤、异步图像获取和批量动画。这些选项不影响 WebGPU、WebGL 2 或 Metal。
 

@@ -3,6 +3,7 @@
 override HALF_WIDTH: f32 = 640.0;
 override HALF_HEIGHT: f32 = 360.0;
 override MARGIN: f32 = 0.07;
+override FUSED: bool = false;
 struct Camera { view_projection: mat4x4<f32> }
 struct Row { offsets: vec4<u32>, paint: array<vec4<f32>, 18> }
 // Scalar mask words permit a 20-byte stride instead of a padded 32-byte block.
@@ -96,14 +97,14 @@ fn visible(i: u32, instance: u32) -> bool {
     var v0: vec2<f32>;
     var v1: vec2<f32>;
     var v2: vec2<f32>;
-    if (max(a,max(b,c)) < cache_count(base,words)) {
+    if (!FUSED && max(a,max(b,c)) < cache_count(base,words)) {
         let start = instance * words;
         v0 = cached_position(start,a);
         v1 = cached_position(start,b);
         v2 = cached_position(start,c);
     } else {
-        // Keep the direct projection path when the mesh cannot fit or the
-        // reported vertex span does not include every referenced index.
+        // Fused projection also serves the cached path's fallback for
+        // sparse meshes and indices outside the reported vertex span.
         v0 = screen_position(a,base);
         v1 = screen_position(b,base);
         v2 = screen_position(c,base);
@@ -186,7 +187,15 @@ fn scan(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group
         var total = 0u;
         for (var i = lead; i < grid.y; i++) {
             if ((rows[i].offsets.w >> 1u) != lead) { break; }
-            let n = atomicLoad(&temp.counts[i]);
+            // The lead exclusively owns each row after classify. Without a
+            // project dispatch, reset counts for the next frame here. The
+            // first dispatch sees WebGPU's zero-initialized storage.
+            var n: u32;
+            if (FUSED) {
+                n = atomicExchange(&temp.counts[i], 0u);
+            } else {
+                n = atomicLoad(&temp.counts[i]);
+            }
             temp.commands[i] = Draw(n, 1u, first + total, 0u, 0u);
             total += n;
         }

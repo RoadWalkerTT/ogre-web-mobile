@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/RoadWalkerTT/ogre-web-mobile)](https://github.com/RoadWalkerTT/ogre-web-mobile/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-OgreWM is an open-source 3D renderer for the web, iOS and Android. TypeScript, Swift and Kotlin applications share a Rust core built on `wgpu`. The current stable release is `v1.3.0`.
+OgreWM is an open-source 3D renderer for the web, iOS and Android. TypeScript, Swift and Kotlin applications share a Rust core built on `wgpu`. The source tree version is `v1.3.0`.
 
 [Hello Cube](docs/tutorials/01-hello-cube.en.md) · [TypeScript SDK](packages/sdk/README.md) · [iOS and Android](apps/mobile-shell/README.en.md) · [API reference](docs/API.en.md)
 
@@ -67,12 +67,19 @@ ogre-web-mobile/
 
 ### 1. Web (`@ogre-wm/sdk`)
 
-```bash
-# Install the prebuilt package without a local Rust toolchain.
-npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.3.0/ogre-wm-sdk-1.3.0.tgz
+Build the current Web SDK from the repository root. A source tag does not guarantee a downloadable release. The older [1.0.6 archive](https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/ogre-wm-sdk-1.0.6.tgz) supports the legacy API only.
 
-# If published to the npm registry, use the package name.
-# npm install @ogre-wm/sdk
+```bash
+npm ci
+npm run pack:web
+```
+
+The command prints the exact archive name and SHA-256. Replace FILE.tgz with that name. Run the first two checks in the repository and install the verified archive in your app. Local versions include a content fingerprint. The manifest lists exports, runtime dependencies, licences, byte sizes and SHA-256 digests. Verify the archive digest against a trusted source before using an external build.
+
+```bash
+npx playwright install chromium
+node scripts/verify-packed-web.mjs target/web-sdk/FILE.tgz
+npm install ../ogre-web-mobile/target/web-sdk/FILE.tgz
 ```
 
 ### 2. Rust (`ogre-core`, `ogre-assets` and `ogre-render`)

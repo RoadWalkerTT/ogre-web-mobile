@@ -29,7 +29,7 @@ interface MinimalXrFrame {
 export class WebXrController {
   private readonly root: OgreRoot;
   private session: MinimalXrSession | null = null;
-  private refSpace: unknown = null;
+  private startup = 0;
 
   constructor(root: OgreRoot) {
     this.root = root;
@@ -52,27 +52,51 @@ export class WebXrController {
     if (!nav?.xr) {
       return false;
     }
+    // Browser startup promises cannot be cancelled. Only the most recent
+    // start may adopt a session, and an explicit stop invalidates it too.
+    const attempt = ++this.startup;
     const supported = await WebXrController.isSupported(mode);
-    if (!supported) {
+    if (!supported || attempt !== this.startup) return false;
+    if (this.session) {
+      await this.closeCurrent();
+      if (attempt !== this.startup) return false;
+    }
+    let session: MinimalXrSession;
+    try {
+      session = await nav.xr.requestSession(mode);
+    } catch (error) {
+      if (attempt !== this.startup) return false;
+      throw error;
+    }
+    if (attempt !== this.startup) {
+      await session.end();
       return false;
     }
-    if (this.session) {
-      await this.endSession();
-    }
-    const session = await nav.xr.requestSession(mode);
     this.session = session;
     session.addEventListener?.("end", () => {
-      if (this.session === session) {
-        this.session = null;
-        this.refSpace = null;
-      }
+      if (this.session === session) this.session = null;
     });
-    this.refSpace = await session.requestReferenceSpace("local");
+    let refSpace: unknown;
+    try {
+      refSpace = await session.requestReferenceSpace("local");
+    } catch (error) {
+      if (this.session !== session) return false;
+      await this.closeCurrent();
+      if (attempt !== this.startup) return false;
+      throw error;
+    }
+    if (this.session !== session) return false;
+    // A replacement may still be probing support and thus have left this
+    // pending session installed. Retire it before touching the normal loop.
+    if (attempt !== this.startup) {
+      await this.closeCurrent();
+      return false;
+    }
     this.root.stopRenderingLoop();
 
     const onXrFrame = (_time: number, frame: MinimalXrFrame) => {
-      if (!this.session) return;
-      const pose = frame.getViewerPose(this.refSpace);
+      if (this.session !== session) return;
+      const pose = frame.getViewerPose(refSpace);
       if (pose) {
         const p = pose.transform.position;
         const q = pose.transform.orientation;
@@ -84,13 +108,18 @@ export class WebXrController {
         this.root.setCameraTarget(p.x + fx, p.y + fy, p.z + fz);
       }
       this.root.renderOneFrame();
-      this.session.requestAnimationFrame(onXrFrame);
+      if (this.session === session) session.requestAnimationFrame(onXrFrame);
     };
-    this.session.requestAnimationFrame(onXrFrame);
+    session.requestAnimationFrame(onXrFrame);
     return true;
   }
 
-  async endSession(): Promise<void> {
+  endSession(): Promise<void> {
+    this.startup++;
+    return this.closeCurrent();
+  }
+
+  private async closeCurrent(): Promise<void> {
     if (this.session) {
       const s = this.session;
       this.session = null;

@@ -98,6 +98,20 @@ impl Default for RenderConfig {
 mod tests {
     use super::*;
     #[test]
+    fn insufficient_webgl_limit_reports_the_required_and_available_values() {
+        let required = BackendPreference::Auto.required_limits(BackendKind::WebGl2);
+        let available = Limits {
+            max_color_attachments: 0,
+            ..Limits::downlevel_webgl2_defaults()
+        };
+        let mut failure = None;
+        required.check_limits_with_fail_fn(&available, true, |name, need, have| {
+            failure = Some((name.to_owned(), need, have));
+        });
+        assert_eq!(failure, Some(("max_color_attachments".into(), 1, 0)));
+    }
+
+    #[test]
     fn webgl_passes_fit_a_six_attachment_adapter() {
         let available = Limits {
             max_color_attachments: 6,

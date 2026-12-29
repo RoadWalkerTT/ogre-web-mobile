@@ -23,3 +23,6 @@ wgpu.workspace = true
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true
 ndk-sys.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest.workspace = true

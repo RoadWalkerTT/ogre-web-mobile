@@ -8,13 +8,16 @@
     "apps/*"
   ],
   "scripts": {
+    "pack:web": "bash scripts/build-wasm.sh && npm run build:sdk && python3 -B scripts/package-web-sdk.py",
     "build:sdk": "npm --workspace=@ogre-wm/sdk run build",
     "typecheck": "npm --workspace=@ogre-wm/sdk run build && npm --workspace=@ogre-wm/sdk run typecheck && npm --workspace=@ogre-wm/web-demo run typecheck",
+    "test:properties": "bash scripts/test-properties.sh",
     "test:ts": "npm --workspace=@ogre-wm/sdk run test",
     "dev:web": "npm --workspace=@ogre-wm/web-demo run dev",
     "build:web": "npm --workspace=@ogre-wm/sdk run build && npm --workspace=@ogre-wm/web-demo run build"
   },
   "devDependencies": {
+    "playwright": "1.62.1",
     "typescript": "^5.8.0"
   }
 }

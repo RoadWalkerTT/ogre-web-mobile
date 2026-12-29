@@ -9,16 +9,19 @@ OgreWM 是跨平台的 3D 渲染 SDK，沿用 OGRE 的场景图设计。各平�
 
 ## 安装
 
-> 本指南对应 `@ogre-wm/sdk` `v1.3.0`（包含程序化 API、沙圈、HDRI Skybox、Dual Kawase Bloom、可选 MSAA 4x 与 GPU Pass 剖析）。
+在仓库根目录构建当前的 Web SDK。源码标签不保证有可下载的软件包。旧版 [1.0.6 软件包](https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/ogre-wm-sdk-1.0.6.tgz) 仅支持旧 API。
 
 ```bash
-npm install @ogre-wm/sdk
+npm ci
+npm run pack:web
 ```
 
-也可以直接安装 GitHub Release 提供的压缩包。
+命令会列出包文件名及 SHA-256。用该文件名替换 FILE.tgz，在仓库执行前两项检查，再在应用中安装已验证的软件包。本地版本包含内容指纹。清单列出导出入口、运行时依赖、许可证、大小及 SHA-256。使用外部软件包前，请与可信来源核对整个文件的哈希值。
 
 ```bash
-npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.3.0/ogre-wm-sdk-1.3.0.tgz
+npx playwright install chromium
+node scripts/verify-packed-web.mjs target/web-sdk/FILE.tgz
+npm install ../ogre-web-mobile/target/web-sdk/FILE.tgz
 ```
 
 ## 快速入门
@@ -44,6 +47,27 @@ root.startRenderingLoop((_stats, dt) => {
   cube.setRotationEuler(0.2, performance.now() * 0.001, 0);
   sm.stepAnimation(dt);
 });
+```
+
+## 交互场景
+
+用最后完成的帧定位标签和选择对象。坐标从画布左上角起算，单位为 CSS 像素，矩阵按列存储。掩码为零可禁用选取。蒙皮网格以未变形顶点查询三角形。缩放或旋转后，将 `frame.panToAnchor(anchor, x, y)` 的位移同时加到相机和目标。手势由应用管理。
+
+使用不同且有效的实体句柄调用 `sm.updateInstances(handles, patch)`，更新指定实例。欧拉角模式每行有九个浮点数，依次为 XYZ 位置、俯仰／偏航／翻滚弧度、XYZ 缩放。可选填可见性和材质列。`sm.getInstanceUploadStats()` 报告上次提交的打包行数、字节和写入次数。删除子树会同步移除 JS 子节点。解除所有引用后才释放托管网格。
+
+传入 `signal` 可取消启动，使用 `onDeviceLost` 接收设备丢失通知。页面隐藏时可调用 `root.suspend()`。若 `root.resume()` 返回 `"recreate"`，请在新的绘图表面重建场景。仅对专用画布启用 `releaseContextOnDispose`。绘制已知非纯色图像后立即调用 `root.diagnoseFrame()`。
+
+```ts
+const entity = cube.attachNewEntity("Marker", 0, 0);
+sm.setEntityQuery(entity.handle, { id: "marker", mask: 2 });
+root.renderOneFrame();
+const frame = root.getFrameProjection(canvas.clientWidth, canvas.clientHeight);
+const pixel = frame?.worldToScreen({ x: 0, y: 0, z: 0 });
+if (frame && pixel && !pixel.clipped) {
+  const ray = frame.screenToRay(pixel.x, pixel.y);
+  const hits = sm.pickEntitiesAtScreen(pixel.x, pixel.y, { frame, mask: 2, radius: 4, limit: 8 });
+  console.log(ray, hits.map(hit => hit.id));
+}
 ```
 
 ## 离线启动
@@ -97,6 +121,36 @@ sm.setNodeTransforms(
 );
 ```
 
+## 调度界面更新和导入地图
+
+如果应用程序自行运行主循环，每帧开始时调用 `root.frameBudget.beginFrame()`，绘制后调用 `finishFrame()`。内置循环会自动调用两者。用固定键名安排小型独立任务，例如面板更新或诊断。新任务会替换同名的待办任务。每帧最多执行一项，优先处理绘制，连续繁忙三帧后让最早的任务运行。每项任务都同步执行到完成。输入、模拟、绘制提交和存档应保留在主循环中。
+
+```ts
+const group = sm.createBoxInstances(sm.getRootSceneNode(), [
+  { id: "path-7", material: 0, position: [0, 0, 0], scale: [1, 0.1, 1] },
+  { id: "rail-7", material: 0, position: [0, 2, 0], scale: [1, 0.1, 0.2], mask: 2 },
+]);
+root.frameBudget.beginFrame();
+root.renderOneFrame();
+root.frameBudget.enqueue("inspector", () => {
+  const hit = sm.pickEntitiesAtScreen(80, 80, { mask: 2, limit: 1 })[0];
+  if (hit) console.log(hit.id);
+});
+root.frameBudget.finishFrame();
+```
+
+用 `group.handles` 和 `sm.updateInstances()` 修改对象。组内 ID 必须唯一。可选的旋转向量依次为俯仰、偏航和翻滚，单位为弧度。切换画面时调用 `root.frameBudget.cancel("inspector")` 和 `group.dispose()`，其他节点仍可使用。
+
+WebGPU 可以重放稳定的不透明对象和级联阴影的绘制指令。场景或后端不支持时会直接提交。程序化渲染器能一次上传多组连续的关节矩阵。共用骨架的角色仍可保留各自的姿势。
+
+WebGPU 默认使用 `root.setBundlePolicy("adaptive")`。少量或经常变动的对象直接提交，稳定的中型场景可重用阴影指令，大型场景还可重用主绘制指令。使用 `"direct"`、`"shadows"` 或 `"full"` 比较三种策略。后端不支持时返回 false，所有模式都保留资源和适用条件检查。共享网格可在一次计算中处理多组独立姿势，并以实例方式绘制阴影。
+
+刚性场景的更新频率低于屏幕刷新率时，可用 `root.setSceneReuse(true)` 开启场景复用，默认关闭。输入完全相同时会保留 HDR 画面与泛光，再执行最终合成与显示。`root.lastSceneReused()` 报告上次提交是否复用，复用时场景绘制次数为零。相机、灯光、材质、实例或目标变动会触发重绘。骨骼模型、调试视图、超过 4,096 批次或实例数据超过 8 MiB 的场景都会完整绘制。
+
+下一帧开始前调用 `const trace = root.frameBudget.startProfiling(8192)`。主循环可在各阶段完成时调用 `trace.mark("simulation")`、`trace.mark("hud")` 及 `trace.mark("save")`，引擎会记录准备和提交。离开绘制循环后读取 `trace.snapshot()`，用 `root.frameBudget.stopProfiling()` 停止记录。可保留最近 1 至 65,536 个完成的帧间隔，单位为毫秒。百分位数按保留的样本计算，次数和最大值涵盖整段测试。每个间隔包括起始回调的工作及测量范围以外的时间，例如浏览器调度。GPU 时间戳单独测量。
+
+WebGPU 最多可筛选 32 组连续、边界已确认在单位立方体内的不透明刚性绘制，每组至少 128 个实例，共计 2,048 至 16,384 个。局部更新只重新计算涉及的绘制范围，镜头变化则重新检查全部。阴影和拾取保留原始数据。其他场景沿用普通绘制路径。
+
 ## WebGPU 帧调度
 
 若已配置的浏览器画布提供 GPU 队列，`OgreRoot.startRenderingLoop()` 可同时保留两帧尚未完成的工作。收到完成通知后会释放槽位，下次动画请求仍使用浏览器提供的时间戳。WebGL 2 和无法访问队列的浏览器会沿用一般动画循环。手动调用 `renderOneFrame()` 仍为同步操作。
@@ -117,7 +171,9 @@ function frame(timestamp: number) {
 requestAnimationFrame(frame);
 ```
 
-每帧最后一次提交后才调用 `submitted()`。`inFlight` 表示尚待 GPU 完成的提交数。`await pacer.drain()` 等待调用当下尚未完成的通知。这样可以限制队列长度，避免同步读回数据或在每帧结束时强制 GPU 等待。
+离线回放时，`FramePacer.forCanvas(canvas, 12, 3)` 最多允许 12 帧在途，每提交三帧请求一次完成通知。未满三帧仍计入上限。结束计时或更换队列前执行 `await pacer?.drain()`。交互模式默认上限仍为两帧，逐帧通知。
+
+每帧最后一次提交后才调用 `submitted()`。`inFlight` 表示已提交但尚未确认完成的帧数。`await pacer.drain()` 会为最后未满一组的帧设置完成通知，并等待调用前已提交的所有帧完成。这样可以限制队列长度，避免同步读回数据或在每帧结束时强制 GPU 等待。
 
 若场景适合让 GPU 重叠处理更多帧，可在 `FramePacer.forCanvas(canvas, 3)` 指定上限。对延迟敏感的画面，可通过 `pacer.requestFrame(frame, 2)` 在同一队列暂时降低上限。数值须为正整数，且不可超过设置上限。切换画面时，尚未完成的提交仍会计入。默认上限为两帧。
 

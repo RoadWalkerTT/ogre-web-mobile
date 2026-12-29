@@ -9,16 +9,19 @@ Cross-platform OGRE-style 3D rendering SDK powered by a single Rust `wgpu` WebAs
 
 ## Installation
 
-> This guide covers `@ogre-wm/sdk` `v1.3.0` (including the procedural API, parade ring, HDRI skybox, Dual Kawase bloom, optional 4× MSAA, and GPU pass profiling).
+Build the current Web SDK from the repository root. A source tag does not guarantee a downloadable release. The older [1.0.6 archive](https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/ogre-wm-sdk-1.0.6.tgz) supports the legacy API only.
 
 ```bash
-npm install @ogre-wm/sdk
+npm ci
+npm run pack:web
 ```
 
-Or install directly from a GitHub Release tarball:
+The command prints the exact archive name and SHA-256. Replace FILE.tgz with that name. Run the first two checks in the repository and install the verified archive in your app. Local versions include a content fingerprint. The manifest lists exports, runtime dependencies, licences, byte sizes and SHA-256 digests. Verify the archive digest against a trusted source before using an external build.
 
 ```bash
-npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.3.0/ogre-wm-sdk-1.3.0.tgz
+npx playwright install chromium
+node scripts/verify-packed-web.mjs target/web-sdk/FILE.tgz
+npm install ../ogre-web-mobile/target/web-sdk/FILE.tgz
 ```
 
 ## Quick Start
@@ -44,6 +47,27 @@ root.startRenderingLoop((_stats, dt) => {
   cube.setRotationEuler(0.2, performance.now() * 0.001, 0);
   sm.stepAnimation(dt);
 });
+```
+
+## Interactive scenes
+
+Use the last completed frame for labels and selection. Coordinates start at the top left of the canvas in CSS pixels. Matrix storage is column-major. A zero mask disables picking. Triangle queries use undeformed vertices for skinned geometry. After zoom or rotation, add the translation from `frame.panToAnchor(anchor, x, y)` to both eye and target. The app controls its gestures.
+
+For sparse edits use `sm.updateInstances(handles, patch)` with distinct live entity handles. Euler transforms use nine floats per row (XYZ position, pitch/yaw/roll in radians, XYZ scale). Visibility and material columns are optional. `sm.getInstanceUploadStats()` reports packed rows, bytes and writes for the last submission. Destroying a subtree unlinks its JS children. Release managed mesh handles only after detaching their users.
+
+Pass `signal` to cancel startup and `onDeviceLost` to handle renderer loss. Use `root.suspend()` while hidden. If `root.resume()` returns `"recreate"`, rebuild the scene on a fresh surface. Use `releaseContextOnDispose` only for a dedicated canvas. Sample `root.diagnoseFrame()` immediately after drawing a known non-uniform image.
+
+```ts
+const entity = cube.attachNewEntity("Marker", 0, 0);
+sm.setEntityQuery(entity.handle, { id: "marker", mask: 2 });
+root.renderOneFrame();
+const frame = root.getFrameProjection(canvas.clientWidth, canvas.clientHeight);
+const pixel = frame?.worldToScreen({ x: 0, y: 0, z: 0 });
+if (frame && pixel && !pixel.clipped) {
+  const ray = frame.screenToRay(pixel.x, pixel.y);
+  const hits = sm.pickEntitiesAtScreen(pixel.x, pixel.y, { frame, mask: 2, radius: 4, limit: 8 });
+  console.log(ray, hits.map(hit => hit.id));
+}
 ```
 
 ## Offline startup
@@ -97,6 +121,36 @@ sm.setNodeTransforms(
 );
 ```
 
+## Scheduling panel updates and importing maps
+
+When the application owns its loop, call `root.frameBudget.beginFrame()` at the start of each tick and `finishFrame()` after drawing. The built-in loop does both. Queue small independent panel or diagnostic updates under stable keys. A newer update replaces the pending one. The scheduler starts at most one job per tick, gives priority to rendering and lets the oldest job run after three busy ticks. Jobs run synchronously to completion. Keep input, simulation, submission and saving on the main loop.
+
+```ts
+const group = sm.createBoxInstances(sm.getRootSceneNode(), [
+  { id: "path-7", material: 0, position: [0, 0, 0], scale: [1, 0.1, 1] },
+  { id: "rail-7", material: 0, position: [0, 2, 0], scale: [1, 0.1, 0.2], mask: 2 },
+]);
+root.frameBudget.beginFrame();
+root.renderOneFrame();
+root.frameBudget.enqueue("inspector", () => {
+  const hit = sm.pickEntitiesAtScreen(80, 80, { mask: 2, limit: 1 })[0];
+  if (hit) console.log(hit.id);
+});
+root.frameBudget.finishFrame();
+```
+
+Use `group.handles` with `sm.updateInstances()` for later edits. IDs must be unique within the group. The optional rotation is pitch, yaw and roll in radians. Call `root.frameBudget.cancel("inspector")` and `group.dispose()` when replacing this view. Unrelated scene nodes remain live.
+
+WebGPU records eligible stable opaque draws and shadow cascades as render bundles. Backends and scenes without this support retain their direct path. The procedural renderer can upload a contiguous set of independent joint palettes in one call. Characters sharing a rig can retain different poses.
+
+`root.setBundlePolicy("adaptive")` is the WebGPU default. Small or changing layouts submit directly. Stable medium layouts can reuse cascade commands and large layouts can also reuse the main pass. To compare strategies, request `"direct"`, `"shadows"` or `"full"`. The call returns false on unsupported backends. Eligibility and resource checks still apply. Compatible shared meshes can process multiple independent poses in one compute dispatch and instance the shadow draw.
+
+Use `root.setSceneReuse(true)` for rigid scenes that change less often than the display refreshes. The default is off. On an exact match the renderer keeps the HDR scene and bloom, runs the final compositor and presents. `root.lastSceneReused()` reports whether the last submission took this path. A reused frame has zero queued scene draws. A changed camera, light, material, instance or target forces a redraw. Skinned meshes, debug views and scenes over 4,096 batches or 8 MiB of instance data use the full path.
+
+Call `const trace = root.frameBudget.startProfiling(8192)` before the next frame. A host loop may call `trace.mark("simulation")`, `trace.mark("hud")` and `trace.mark("save")` immediately after each stage. The root marks preparation and submission. Use `trace.snapshot()` off the render path and `root.frameBudget.stopProfiling()` when finished. The profiler retains the latest 1–65,536 completed intervals, in milliseconds. Percentiles cover this window. Counts and maximum cover the entire session. Each interval includes work after its first callback and time outside measured stages, including browser scheduling. GPU timestamps are independent.
+
+WebGPU can compact up to 32 consecutive eligible rigid opaque draws of at least 128 instances each, totalling 2,048–16,384 instances with verified unit bounds. Sparse updates reprocess the touched draw ranges. Camera changes recheck the whole stream. Shadows and picking keep the original data. Other workloads remain on the normal path.
+
 ## WebGPU frame pacing
 
 `OgreRoot.startRenderingLoop()` allows two WebGPU frames in flight when the configured browser canvas exposes its queue. A completion notification releases each slot and the next animation request keeps the browser’s real timestamp. The normal animation loop remains available on WebGL 2 and browsers without queue access. Manual calls to `renderOneFrame()` keep their synchronous semantics.
@@ -117,7 +171,9 @@ function frame(timestamp: number) {
 requestAnimationFrame(frame);
 ```
 
-Call `submitted()` only after the last submission of each rendered frame. `inFlight` counts unresolved GPU completions. `await pacer.drain()` waits for the pending notifications at that moment. This bounds the queue without synchronously blocking on a readback or forcing the GPU to idle after every frame.
+For offline playback, `FramePacer.forCanvas(canvas, 12, 3)` allows up to 12 frames in flight and requests one completion for every three submissions. Partial groups count towards the limit until fenced. Use `await pacer?.drain()` before timing ends or the queue is replaced. Interactive defaults remain two frames and one notification per submission.
+
+Call `submitted()` only after the last submission of each rendered frame. `inFlight` counts submitted frames whose completion has yet to be confirmed. `await pacer.drain()` fences any partial group and waits for all earlier submissions. This bounds the queue without synchronously blocking on a readback or forcing the GPU to idle after every frame.
 
 Pass a ceiling to `FramePacer.forCanvas(canvas, 3)` if a view benefits from additional GPU overlap. Use `pacer.requestFrame(frame, 2)` to tighten the limit on the same queue for a more latency-sensitive view. The limit must be a positive integer up to the configured ceiling. Pending submissions continue to count when switching views. The default ceiling remains two.
 

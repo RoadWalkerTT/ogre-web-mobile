@@ -17,6 +17,7 @@ pub(super) struct Grid {
     width: u32,
     height: u32,
     bits: u32,
+    fused: bool,
 }
 
 impl Grid {
@@ -26,6 +27,7 @@ impl Grid {
             width,
             height,
             bits: bits.min(8),
+            fused: option_env!("OGRE_ANDROID_VULKAN_COVERAGE") == Some("fused"),
         })
     }
 
@@ -43,7 +45,8 @@ pub(super) struct Coverage {
     count: u32,
     actors: u32,
     blocks: u32,
-    pipelines: [wgpu::ComputePipeline; 4],
+    project: Option<wgpu::ComputePipeline>,
+    pipelines: [wgpu::ComputePipeline; 3],
     group: wgpu::BindGroup,
     compact: Buffer,
     scratch: Buffer,
@@ -177,8 +180,9 @@ impl Coverage {
             ("HALF_WIDTH".to_owned(), f64::from(grid.width) / 2.0),
             ("HALF_HEIGHT".to_owned(), f64::from(grid.height) / 2.0),
             ("MARGIN".to_owned(), grid.margin()),
+            ("FUSED".to_owned(), f64::from(u8::from(grid.fused))),
         ]);
-        let pipelines = ["project", "classify", "scan", "emit"].map(|name| {
+        let compile = |name| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(name),
                 layout: Some(&pipeline_layout),
@@ -190,9 +194,12 @@ impl Coverage {
                 },
                 cache: None,
             })
-        });
+        };
+        let project = (!grid.fused).then(|| compile("project"));
+        let pipelines = ["classify", "scan", "emit"].map(compile);
         Some(Self {
             grid,
+            project,
             source: indices.clone(),
             poses: poses.clone(),
             count,
@@ -214,17 +221,17 @@ impl Coverage {
             timestamp_writes,
         });
         pass.set_bind_group(0, &self.group, &[]);
-        // The first dispatch borrows the index allocation for projected XY.
-        // Classification finishes reading it before emit writes the indices.
+        // Cached projection borrows the output allocation until emit.
+        // Fused projection instead reads poses directly in classify, trading
+        // repeated matrix multiplies for one less dispatch and storage barrier.
+        if let Some(project) = &self.project {
+            pass.set_pipeline(project);
+            pass.dispatch_workgroups(self.blocks, self.actors, 1);
+        }
         // Classification counts visible indices per actor. The scan builds
         // all material draw commands and prefixes in parallel. Each emit
         // lane walks the set bits of an eight-triangle window in order.
-        let dispatches = [
-            self.blocks,
-            self.blocks,
-            1,
-            self.blocks.div_ceil(EMIT_WIDTH),
-        ];
+        let dispatches = [self.blocks, 1, self.blocks.div_ceil(EMIT_WIDTH)];
         for (pipeline, x) in self.pipelines.iter().zip(dispatches) {
             pass.set_pipeline(pipeline);
             pass.dispatch_workgroups(x, self.actors, 1);

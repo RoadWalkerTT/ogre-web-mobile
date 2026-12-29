@@ -43,6 +43,35 @@ describe("OgreWM procedural scene", () => {
     }
   });
 
+  it("isolates nested visitors and restores the walker after mutations and failures", () => {
+    const root = new Group(), branch = new Group(), leaf = new Spatial(), last = new Group();
+    root.add(branch.add(leaf), last);
+    const order: Spatial[] = [];
+    root.traverse(node => {
+      order.push(node);
+      if (node === branch) {
+        const inner: Spatial[] = [];
+        root.traverseVisible(child => inner.push(child));
+        assert.deepEqual(inner, [root, branch, leaf, last]);
+        root.remove(last);
+      }
+    });
+    assert.deepEqual(order, [root, branch, leaf]);
+    assert.throws(() => root.traverse(() => { throw Error("stop"); }), /stop/);
+    branch.children.push(leaf);
+    assert.throws(() => root.traverse(n => {
+      if (n === leaf) leaf.updateMatrixWorld();
+    }), /cyclic or shared/i);
+    branch.children.pop();
+    root.children.push(last);
+    assert.throws(() => root.updateMatrixWorld(), /invalid scene parent/i);
+    root.children.pop();
+    root.updateMatrixWorld();
+    const version = leaf.worldVersion;
+    root.updateMatrixWorld();
+    assert.equal(leaf.worldVersion, version);
+  });
+
   it("projects the closest surface in world space from either side", () => {
     const geometry = new BufferGeometry();
     geometry.setAttribute("position", new Float32BufferAttribute([-1,-1,0, 1,-1,0, 0,1,0],3));

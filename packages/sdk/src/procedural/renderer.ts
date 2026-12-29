@@ -67,7 +67,14 @@ export class ProceduralRenderer {
   resources() {
     this.check();
     const stats = this.api.resource_stats();
-    return { meshes: stats[0]!, materials: stats[1]!, textures: stats[2]!, residentAssetBytes: stats[3]! };
+    const indices = this.api.index_buffer_stats?.();
+    return {
+      meshes: stats[0]!, materials: stats[1]!, textures: stats[2]!, residentAssetBytes: stats[3]!,
+      ...(indices && {
+        indexBuffers16: indices[0]!, indexBuffers32: indices[1]!,
+        indexBytes: indices[2]!, equivalentIndexBytes32: indices[3]!,
+      }),
+    };
   }
   /** Free all resident user resources. Next use re-uploads visible assets. */
   reset() {
@@ -143,13 +150,17 @@ export class ProceduralRenderer {
         this.used = this.instances.append(obj, id, this.materials, this.frustum, this.objects, this.used);
         return;
       }
+      // Dynamic visibility can reorder the tint slots from a previous static bake.
+      this.instances.invalidate(obj);
+      const materials = obj.instanceColor && this.materials.forInstances
+        ? this.materials.forInstances(obj) : this.materials;
       for (let i = 0; i < obj.count; i++) {
         obj.getMatrixAt(i, this.local);
         this.matrix.multiplyMatrices(obj.matrixWorld, this.local);
         this.sphere.copy(obj.geometry.boundingSphere!).applyMatrix4(this.matrix);
         if (!this.frustum.intersectsSphere(this.sphere)) continue;
         if (obj.instanceColor) obj.getColorAt(i, this.tint);
-        const material = this.materials.id(mat, obj.instanceColor ? this.tint : undefined);
+        const material = materials.id(mat, obj.instanceColor ? this.tint : undefined);
         this.add(id, material, 0, obj.castShadow, this.matrix);
       }
       return;
@@ -183,6 +194,7 @@ export class ProceduralRenderer {
     this.view[12] = -projection[8]!;
     this.view[13] = -projection[9]!;
     this.used = 0;
+    this.geometry.beginFrame();
     let light = 0;
     scene.traverseVisible((obj) => {
       if (obj instanceof DirectionalLight || obj instanceof PointLight) {
@@ -216,6 +228,7 @@ export class ProceduralRenderer {
       foreground.scene.traverseVisible((obj) => this.collect(obj, camera, true));
     }
 
+    this.geometry.flushSkins();
     const submitting = this.profiler.active ? performance.now() : 0;
     const draws = this.api.draw(
       this.view,

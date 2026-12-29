@@ -101,8 +101,9 @@ jobs:
       - name: Verify and scan npm tarball contents
         run: |
           mkdir -p "${RUNNER_TEMP}/sdk-pack"
-          (cd packages/sdk && npm pack --pack-destination "${RUNNER_TEMP}/sdk-pack")
+          python3 -B scripts/package-web-sdk.py --output "${RUNNER_TEMP}/sdk-pack"
           python3 -B scripts/privacy-scan.py "${RUNNER_TEMP}/sdk-pack"
+          python3 -B scripts/test_web_sdk_archive.py "${RUNNER_TEMP}/sdk-pack"/*.tgz
 
   android-ndk:
     name: Android Multi-ABI Vulkan/GLES .so & .aar Build

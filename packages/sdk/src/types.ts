@@ -1,3 +1,6 @@
+/** Scene-scoped opaque identity. Use the returned object, even after slot reuse. */
+export interface MeshHandle { readonly id: number }
+
 export interface Vec3Tuple {
   readonly x: number;
   readonly y: number;
@@ -56,8 +59,24 @@ export interface GpuPassTimings {
   preSkinMs: number;
   shadowMs: number;
   sceneMs: number;
+  /** Final composite only. Bloom has its own timestamp pair. */
   postMs: number;
 }
+
+/** GPU stage information from the same sample as the four legacy timers. */
+export interface GpuProfileDetails {
+  /** Main scene rendering alone. sceneMs also includes visibility when active. */
+  mainMs: number;
+  /** Null when no visibility dispatch was recorded. */
+  visibilityMs: number | null;
+  /** Span from prefilter through upsample, or null when the chain was skipped. */
+  bloomMs: number | null;
+  preSkinRecorded: boolean;
+  /** Cumulative readback skips and invalid samples in this profiling session. */
+  skippedFrames: number;
+}
+
+export interface GpuProfile extends GpuPassTimings, GpuProfileDetails {}
 
 /** Snapshot of resident CPU/GPU asset counts, byte budgets, and active MSAA configuration. */
 export interface EngineResourceStats {
@@ -65,6 +84,8 @@ export interface EngineResourceStats {
   activeMaterials: number;
   activeTextures: number;
   residentAssetBytes: number;
+  /** Live logical vertex/index buffer bytes. Excludes driver and in-flight allocations. */
+  gpuMeshBytes?: number;
   residentDecodedTextureBytes: number;
   activeMsaaSamples: number;
 }
@@ -89,7 +110,30 @@ export interface WasmModuleExports {
   };
 }
 
+export interface RendererLoss {
+  readonly backend: GraphicsBackend;
+  readonly sceneName: string;
+  readonly source: "context-lost" | "device-lost" | "submission";
+  readonly reason: string;
+  readonly retryable: boolean;
+}
+
+export interface RendererReady {
+  readonly backend: GraphicsBackend;
+  readonly sceneName: string;
+  readonly stage: "surface" | "first-frame";
+  readonly frameIndex: number;
+}
+
 export interface EngineOptions {
+  /** Cancels startup only. A bridge that completes after cancellation is freed without drawing. */
+  signal?: AbortSignal;
+  /** Called once per failed renderer, after its animation loop stops. */
+  onDeviceLost?: (event: RendererLoss) => void;
+  /** Separate surface setup and first successfully presented scene notifications. */
+  onReady?: (event: RendererReady) => void;
+  /** Opt in only for a dedicated canvas. By default the caller retains its context. */
+  releaseContextOnDispose?: boolean;
   /** Target HTMLCanvasElement for browser rendering; omit for headless tests. */
   canvas?: HTMLCanvasElement;
   /** Optional scene name shown in diagnostics. */
@@ -119,6 +163,34 @@ export interface EngineOptions {
   createFallbackCanvas?: (failedCanvas: HTMLCanvasElement) => HTMLCanvasElement;
 }
 
+/** Each supplied column has one row per Entity.handle passed to updateInstances. */
+export interface InstancePatch {
+  /** Local position XYZ, rotation, scale XYZ. Omit to preserve the node pose. */
+  readonly transforms?: Float32Array;
+  /** Default XYZW quaternion. Euler rows use pitch, yaw, roll in radians, as in SceneNode. */
+  readonly rotation?: "quaternion" | "euler";
+  /** Registered material IDs, including materials with emissive colors. */
+  readonly materialIds?: Uint32Array;
+  /** 0 hides the entity, 1 shows it. Hidden instances do not draw, cast shadows or pick. */
+  readonly visibility?: Uint8Array;
+}
+
+export interface InstanceUploadStats {
+  /** Changed visible rows after sorting, culling and animation. */
+  readonly changedInstances: number;
+  /** Host bytes sent, including any coalesced gaps. Device copies are reported separately. */
+  readonly uploadedBytes: number;
+  readonly writes: number;
+}
+
+export interface InstanceCopyStats {
+  /** Changed draw rows reproduced from the previous GPU stream. */
+  readonly relocatedInstances: number;
+  /** Bytes copied on the GPU, including both passes through the staging buffer. */
+  readonly copiedBytes: number;
+  readonly copies: number;
+}
+
 /**
  * Low-level bridge contract satisfied by `ogre-wasm` (`WasmOgreEngine`) or the headless fallback.
  */
@@ -127,6 +199,19 @@ export interface WasmEngineBridge {
   root_scene_node(): bigint;
   create_child_scene_node(parentRaw: bigint, name: string): bigint;
   set_node_transforms?(handles: BigUint64Array, transforms: Float32Array): void;
+  update_instances?(
+    handles: BigUint64Array,
+    transforms: Float32Array,
+    euler: boolean,
+    materials: Uint32Array,
+    visibility: Uint8Array
+  ): number;
+  instance_upload_stats?(): Uint32Array;
+  set_instance_relocation?(enabled: boolean): boolean;
+  instance_copy_stats?(): Uint32Array;
+  /** Scalar success status for XYZ position (0), Euler rotation (1) or scale (2).
+   * False leaves the node unchanged. Older bridges use the individual setters. */
+  try_set_node_component?(nodeRaw: bigint, column: 0 | 1 | 2, x: number, y: number, z: number): boolean;
   set_node_position(nodeRaw: bigint, x: number, y: number, z: number): void;
   translate_node(nodeRaw: bigint, dx: number, dy: number, dz: number): void;
   set_node_rotation_euler(
@@ -158,8 +243,13 @@ export interface WasmEngineBridge {
     skyboxRoughness: number,
     msaaSamples: number
   ): void;
+  set_shadow_receiver_culling?(enabled: boolean): boolean;
+  set_scene_reuse?(enabled: boolean): boolean;
+  last_scene_reused?(): boolean;
+  set_bundle_policy?(mode: number): boolean;
   set_gpu_profiling_enabled?(enabled: boolean): boolean;
   gpu_timings?(): Float64Array;
+  gpu_profile?(): Float64Array;
   active_msaa_samples?(): number;
   upload_texture_rgba(
     name: string,
@@ -195,6 +285,11 @@ export interface WasmEngineBridge {
   take_last_gltf_spawned_root_nodes?(): BigUint64Array | bigint[];
   take_last_gltf_import_id?(): bigint;
   rollback_gltf_import?(importId: bigint): number;
+  load_managed_mesh_xml?(xml: string): Uint32Array;
+  release_managed_mesh?(id: number): boolean;
+  replace_managed_mesh_xml?(id: number, xml: string): void;
+  last_frame_presented?(): boolean;
+  gpu_mesh_bytes?(): number;
   destroy_node_subtree?(nodeRaw: bigint): number;
   set_resident_asset_budget_bytes?(maxBytes: number): void;
   resident_asset_bytes?(): number;
@@ -244,6 +339,12 @@ export interface WasmEngineBridge {
   skin_matrices?(skinSlot: number): Float32Array;
   load_hdr_environment(bytes: Uint8Array): void;
   load_ktx2_texture(name: string, bytes: Uint8Array): number;
+  frame_projection?(): Float32Array;
+  set_camera_orthographic?(height: number, near: number, far: number): boolean;
+  set_entity_query?(entity: bigint, mask: number, id: string): boolean;
+  pick_entities_at_screen?(
+    x: number, y: number, cssWidth: number, cssHeight: number, radius: number, mask: number, limit: number
+  ): string;
   pick_entity_at_screen(normX: number, normY: number): string;
   set_mesh_morph_weight(meshId: number, weight: number): boolean;
   gc_unused_gpu_resources(): number;

@@ -43,15 +43,23 @@ if count != 1:
 cargo_path.write_text(cargo_updated, encoding="utf-8")
 
 # 1b. Workspace internal crate path+version dependencies
-for rel in ("crates/ogre-render/Cargo.toml", "crates/ogre-wasm/Cargo.toml", "crates/ogre-mobile/Cargo.toml", "crates/ogre-physics-rapier/Cargo.toml"):
-    p = root / rel
+for p in (root / "crates").glob("*/Cargo.toml"):
     text = p.read_text(encoding="utf-8")
     text = re.sub(
-        r'(ogre-(?:core|assets|render) = \{ version = ")([^"]+)(", path = "\.\./ogre-(?:core|assets|render)" \})',
+        r'(ogre-(?:core|assets|render) = \{ version = ")([^"]+)(", path = "\.\./ogre-(?:core|assets|render)"(?=,| \}))',
         rf'\g<1>{version}\g<3>',
         text,
     )
     p.write_text(text, encoding="utf-8")
+
+# Local workspace records have no registry source. Preserve third-party pins.
+lock = root / "Cargo.lock"
+locked = re.sub(
+    r'(\[\[package\]\]\nname = "ogre-[\w-]+"\nversion = ")[^"]+(")(?!\nsource = )',
+    rf'\g<1>{version}\g<2>',
+    lock.read_text(encoding="utf-8"),
+)
+lock.write_text(locked, encoding="utf-8")
 
 # 2. package.json files
 for rel in ("package.json", "packages/sdk/package.json", "apps/web-demo/package.json"):
@@ -61,6 +69,15 @@ for rel in ("package.json", "packages/sdk/package.json", "apps/web-demo/package.
     if isinstance(data.get("dependencies"), dict) and "@ogre-wm/sdk" in data["dependencies"]:
         data["dependencies"]["@ogre-wm/sdk"] = version
     p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+# Update only workspace entries. A third-party package may have the same version.
+npm_lock = root / "package-lock.json"
+data = json.loads(npm_lock.read_text(encoding="utf-8"))
+data["version"] = version
+for name in ("", "packages/sdk", "apps/web-demo"):
+    data["packages"][name]["version"] = version
+data["packages"]["apps/web-demo"]["dependencies"]["@ogre-wm/sdk"] = version
+npm_lock.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 # 3. Android app/build.gradle.kts & ogre-sdk/build.gradle.kts
 gradle_path = root / "apps/mobile-shell/android/app/build.gradle.kts"

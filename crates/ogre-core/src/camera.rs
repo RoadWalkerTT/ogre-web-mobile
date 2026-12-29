@@ -51,7 +51,11 @@ impl Camera {
             up: Vec3::Y,
             projection: ProjectionType::Perspective {
                 fov_y_radians: 45.0_f32.to_radians(),
-                aspect_ratio: aspect_ratio.max(0.001),
+                aspect_ratio: if aspect_ratio.is_finite() {
+                    aspect_ratio.max(0.001)
+                } else {
+                    1.0
+                },
                 z_near: 0.1,
                 z_far: 1000.0,
             },

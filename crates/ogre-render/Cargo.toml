@@ -12,7 +12,23 @@ description = "Unified wgpu PBR renderer targeting WebGPU, WebGL 2, Metal, and V
 
 [features]
 default = []
+# Use aligned u16 indices on small, non-compute renderer meshes.
+compact-indices = []
 webgl = ["wgpu/webgl"]
+# Batch adjacent rigid, opaque meshes with differing base colour on Metal and Vulkan.
+native-paint = []
+# Single-sample Metal and Vulkan. Only eligible static mesh draws use reduced layouts.
+native-rigid = ["native-paint"]
+# Experimental per-mesh depth indices for small rigid native casters.
+native-caster-seams = ["native-paint"]
+# Share immutable stream buffers during loading and group matching rigid casters.
+native-shadow-batch = []
+# Optional smaller compute groups for Metal crowd skinning.
+metal-crowd-32 = []
+# Opt in to a second, locality-ordered index stream for large native depth draws.
+depth-locality = []
+# Lazy Vulkan variants for three directional lights and painted characters.
+android-specialized-lights = []
 
 [dependencies]
 bytemuck.workspace = true
@@ -28,3 +44,6 @@ web-sys = { workspace = true, features = ["HtmlCanvasElement", "OffscreenCanvas"
 
 [dev-dependencies]
 pollster.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest.workspace = true

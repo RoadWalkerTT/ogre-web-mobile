@@ -10,14 +10,26 @@ struct Actor {
     offsets: [u32; 4],
     paint: MaterialUniform,
 }
-const _: () = assert!(size_of::<Actor>() == 304);
+const _: () = assert!(size_of::<Actor>() == 304 && std::mem::offset_of!(Actor, offsets) == 0);
+
+// The coverage filter encodes the actor in the index stream. In builds
+// without it the vertex stage can fetch offsets directly per instance.
+fn instance_offsets() -> bool {
+    !cfg!(target_os = "android")
+}
+const OFFSET_LAYOUT: [wgpu::VertexBufferLayout<'static>; 1] = [wgpu::VertexBufferLayout {
+    array_stride: size_of::<Actor>() as u64,
+    step_mode: wgpu::VertexStepMode::Instance,
+    attributes: &wgpu::vertex_attr_array![0 => Uint32x4],
+}];
+
 struct Group {
     lead: usize,
     start: u32,
     count: u32,
 }
 pub(super) struct Animated {
-    pipelines: [wgpu::RenderPipeline; 2],
+    pipelines: [lighting::Variant; 2],
     layout: wgpu::BindGroupLayout,
     rows: wgpu::Buffer,
     binding: Option<(wgpu::Buffer, wgpu::BindGroup)>,
@@ -26,6 +38,8 @@ pub(super) struct Animated {
     pending: Vec<usize>,
     data: Vec<Actor>,
     uploaded: Vec<Actor>,
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    pub(super) needs_metal_setup: bool,
     #[cfg(target_os = "android")]
     filter: Option<coverage::Coverage>,
 }
@@ -36,6 +50,7 @@ impl Animated {
         material: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
         sample_count: u32,
+        backend: BackendKind,
     ) -> Self {
         let entry = |binding, visibility, size| wgpu::BindGroupLayoutEntry {
             binding,
@@ -53,7 +68,11 @@ impl Animated {
                 entry(0, wgpu::ShaderStages::VERTEX, 16),
                 entry(
                     1,
-                    wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    if instance_offsets() {
+                        wgpu::ShaderStages::FRAGMENT
+                    } else {
+                        wgpu::ShaderStages::VERTEX_FRAGMENT
+                    },
                     size_of::<Actor>() as u64,
                 ),
             ],
@@ -63,7 +82,9 @@ impl Animated {
             size: (CAPACITY * size_of::<Actor>()) as u64,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
-                | if vulkan::coverage_enabled() {
+                | if instance_offsets() {
+                    wgpu::BufferUsages::VERTEX
+                } else if vulkan::coverage_enabled() {
                     wgpu::BufferUsages::UNIFORM
                 } else {
                     wgpu::BufferUsages::empty()
@@ -80,49 +101,62 @@ impl Animated {
             source: wgpu::ShaderSource::Wgsl(
                 format!(
                     "{}\n{}",
-                    PBR_WGSL_SOURCE,
+                    lighting::shader(backend),
                     include_str!("../shaders/animated.wgsl")
                 )
                 .into(),
             ),
         });
         let pipeline = |cull_mode| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("Animated instances"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_animated"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_animated"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: sample_count,
-                    ..Default::default()
-                },
-                multiview: None,
-                cache: None,
+            let module = module.clone();
+            let pipeline_layout = pipeline_layout.clone();
+            lighting::Variant::new(device, backend, move |device, options, variant| {
+                let module = variant.unwrap_or(&module);
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("Animated instances"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some(if instance_offsets() {
+                            "vs_animated_instances"
+                        } else {
+                            "vs_animated"
+                        }),
+                        buffers: if instance_offsets() {
+                            &OFFSET_LAYOUT
+                        } else {
+                            &[]
+                        },
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some("fs_animated"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState::REPLACE),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: options,
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        cull_mode,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: true,
+                        depth_compare: wgpu::CompareFunction::Less,
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState {
+                        count: sample_count,
+                        ..Default::default()
+                    },
+                    multiview: None,
+                    cache: None,
+                })
             })
         };
         Self {
@@ -135,6 +169,8 @@ impl Animated {
             pending: vec![],
             data: vec![],
             uploaded: vec![],
+            #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            needs_metal_setup: backend == BackendKind::Metal,
             #[cfg(target_os = "android")]
             filter: None,
         }
@@ -155,7 +191,7 @@ impl Animated {
         poses: Option<&ShadowCache>,
         frame: &MaterialFrame,
         stride: usize,
-        meshes: &HashMap<u32, GpuMesh>,
+        meshes: &HashMap<u32, ResidentMesh>,
         batches: &[InstancedBatch],
     ) {
         self.groups.clear();
@@ -272,7 +308,7 @@ impl Animated {
         &mut self,
         device: &wgpu::Device,
         camera: &wgpu::Buffer,
-        meshes: &HashMap<u32, GpuMesh>,
+        meshes: &HashMap<u32, ResidentMesh>,
         batches: &[InstancedBatch],
         grid: Option<coverage::Grid>,
     ) -> Option<&coverage::Coverage> {
@@ -312,9 +348,11 @@ impl Animated {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &self,
+        device: &wgpu::Device,
+        three_directional: bool,
         pass: &mut wgpu::RenderPass<'_>,
         frame: &MaterialFrame,
-        meshes: &HashMap<u32, GpuMesh>,
+        meshes: &HashMap<u32, ResidentMesh>,
         bindings: &HashMap<MaterialTextureKey, wgpu::BindGroup>,
         global: &wgpu::BindGroup,
         stride: u64,
@@ -324,12 +362,22 @@ impl Animated {
             return;
         }
 
+        if instance_offsets() {
+            pass.set_vertex_buffer(0, self.rows.slice(..));
+        }
         for group in &self.groups {
             let mesh = &meshes[&batches[group.lead].mesh_id.0];
             let slot = frame.batch_slot[group.lead];
             let material = &bindings[&frame.keys[slot]];
             let double = self.data[group.start as usize].paint.clearcoat_params[2] > 0.;
-            pass.set_pipeline(&self.pipelines[double as usize]);
+            // prepare() compares bytes 16..64 of every material in this group,
+            // including the entire flag word at byte offset 60.
+            let mask = self.data[group.start as usize].paint.clearcoat_params[3];
+            pass.set_pipeline(self.pipelines[double as usize].animated(
+                device,
+                three_directional,
+                mask,
+            ));
             pass.set_bind_group(0, global, &[0]);
             pass.set_bind_group(1, material, &[slot as u32 * stride as u32]);
             pass.set_bind_group(2, &self.binding.as_ref().unwrap().1, &[]);
@@ -338,7 +386,7 @@ impl Animated {
                 filter.draw(pass, group.start);
                 continue;
             }
-            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.format);
             pass.draw_indexed(
                 0..mesh.index_count,
                 0,

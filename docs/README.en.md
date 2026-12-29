@@ -25,4 +25,5 @@
 
 - [Architecture](ARCHITECTURE.en.md) · [Benchmarks](BENCHMARKS.en.md) · [Roadmap](ROADMAP.en.md) · [Changelog](../CHANGELOG.en.md)
 - [Why Rust and wgpu](adr/0001-rust-wgpu-core.en.md) · [How the scene graph maps to the renderer](adr/0002-hybrid-ogre-api.en.md)
+- [GPU layout for animated instances](adr/0003-animated-instances.en.md) · [Instance updates and shared mesh lifetimes](adr/0004-instance-updates.en.md)
 - [Contributing](../CONTRIBUTING.en.md) · [Security policy](../SECURITY.md) · [MIT license](../LICENSE)

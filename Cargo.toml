@@ -24,6 +24,7 @@ jni = "0.21"
 log = "0.4"
 ndk-sys = "0.5"
 pollster = "0.4"
+proptest = { version = "~1.11.0", default-features = false, features = ["std"] }
 rapier3d = "0.36"
 raw-window-handle = "0.6"
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }

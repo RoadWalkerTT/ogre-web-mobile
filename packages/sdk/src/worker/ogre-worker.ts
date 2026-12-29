@@ -97,6 +97,8 @@ export class OgreOffscreenWorkerClient {
     }
     this.canvas = newCanvas;
     this.onCanvasReplaced?.(newCanvas);
+    // A host callback can unmount or select a different canvas synchronously.
+    if (this.disposed || this.canvas !== newCanvas) return;
     this.transferAndInit(newCanvas, preferredBackend);
   }
 

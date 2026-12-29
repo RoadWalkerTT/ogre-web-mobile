@@ -14,7 +14,9 @@ This guide covers `@ogre-wm/sdk`, framework adapters, Web Workers, WebXR and nat
 * `setCameraPosition(x, y, z)` and `setCameraTarget(x, y, z)` set the camera position and target.
 * `setClearColor(r, g, b, a)` sets the background clear color.
 * `setCompositor(options: CompositorOptions)` controls three directional shadow cascades plus spot-light perspective shadows, ACES tone mapping, exposure, multi-stage Dual Kawase bloom, FXAA, IBL intensity, HDRI skybox (`skyboxEnabled` / `skyboxRoughness`), optional 4× MSAA (`msaaSamples: 1 | 4`, falling back to 1× on WebGL 2) and HDR environment presets (`"studio" | "sunset" | "night"`).
+* `setShadowReceiverCulling(enabled: boolean): boolean` skips the nearest directional shadow draw pass when every rigid opaque receiver is beyond its last sample. Enabled by default. Pass false to capture all three cascades. Returns false when the renderer is unavailable or unsupported.
 * `setGpuProfilingEnabled(enabled: boolean): boolean`, `getGpuTimings(): GpuPassTimings | null` and `getResourceStats(): EngineResourceStats` toggle WebGPU `TIMESTAMP_QUERY` pass timing (pre-skinning, shadow, scene and postprocessing) and report resident asset counts, bytes and active MSAA sample count.
+* `getGpuProfile(): GpuProfile | null` returns one asynchronous sample with the existing four timers plus `mainMs`, `visibilityMs`, `bloomMs`, `preSkinRecorded` and cumulative `skippedFrames`. It returns `null` on older bridges or before a sample arrives. The procedural renderer also reports these extra fields in `profiler.latest?.gpu` when available. The scene span includes visibility. Bloom spans the prefilter through the additive upsample. The final composite has its own `postMs`. Skipped visibility and bloom passes are `null`, while a recorded span can measure zero. Timings may overlap and their sum cannot predict FPS.
 * `loadHdrEnvironment(bytes: Uint8Array)` uploads a Radiance `.hdr` map and rebuilds five prefiltered mip levels on the GPU.
 * `setDebugDraw({ wireframeAabb, lightGizmos })` toggles world-space bounding boxes and light direction indicators.
 * `resize(width, height)` resizes the surface and updates the camera aspect ratio.
@@ -38,6 +40,14 @@ This guide covers `@ogre-wm/sdk`, framework adapters, Web Workers, WebXR and nat
 * `uploadTextureRgba(...)`, `uploadImageBitmap(...)`, `loadTextureFromUrl(url, srgb?)` and `loadKtx2Texture(name, bytes)` load textures. `bindMaterialTextures(...)` binds them to PBR slots.
 * `spawnInstancedGrid(side, spacing, materialId, parent?)` creates a cube grid for a single instanced draw.
 * `gcUnusedGpuResources(): number` releases unreferenced GPU meshes and textures.
+
+For material-only edits, pass the affected handles and material IDs to `updateInstances`. Omit unchanged transforms. The visible rows may still move after sorting. Use the following methods to measure the resulting traffic.
+
+* `setInstanceRelocation(true)` lets WebGPU and WebGL 2 copy long shifted runs from the previous frame on the device. It preserves draw order, returns false when unsupported and defaults to off. Pass false to release the scratch buffer.
+* `getInstanceUploadStats()` reports changed visible rows, bytes sent by the host and write count for the last rendered frame. The fields are `changedInstances`, `uploadedBytes` and `writes`.
+* `getInstanceCopyStats()` returns `relocatedInstances`, `copiedBytes` and `copies`. The copy count and byte total include both legs of staging. Older bridges report zeros. Compare the final GPU wait as well as host traffic when enabling relocation.
+
+The WebGL 2 renderer can use three instance attributes for affine transforms in opaque, single-sided rigid scenes with orthographic shadow cascades. A perspective spot shadow or a non-affine transform selects the full layout. Large GPU-only morph streams can share a second index buffer for depth draws on WebGPU and WebGL 2. Colour draws retain the original indices. A CPU vertex edit invalidates shared depth seams on every alias.
 
 ### 3. Cameras, framework adapters, Web Workers and WebXR
 * `OrbitCameraController` supports dragging, wheel zoom and two-finger pinch gestures.

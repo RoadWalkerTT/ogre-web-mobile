@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/RoadWalkerTT/ogre-web-mobile)](https://github.com/RoadWalkerTT/ogre-web-mobile/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotlin 高階封裝的開源跨平台 3D 渲染引擎（目前正式版本：`v1.3.0`）。
+OgreWM 是一個採用 Rust（`wgpu`）單一核心與 TypeScript / Swift / Kotlin 高階封裝的開源跨平台 3D 渲染引擎（原始碼版本為 `v1.3.0`）。
 
 [第一個 3D 場景](docs/tutorials/01-hello-cube.md) · [TypeScript SDK](packages/sdk/README.zh-Hant.md) · [iOS 與 Android](apps/mobile-shell/README.md) · [API 參考](docs/API.md)
 
@@ -68,12 +68,19 @@ ogre-web-mobile/
 
 ### 1. Web（`@ogre-wm/sdk`）
 
-```bash
-# 直接透過 GitHub Release 產物安裝（零本機 Rust 工具鏈需求）
-npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.3.0/ogre-wm-sdk-1.3.0.tgz
+在儲存庫根目錄建置目前的 Web SDK。原始碼標籤不保證有可下載的套件。舊版 [1.0.6 套件](https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/ogre-wm-sdk-1.0.6.tgz) 僅支援舊 API。
 
-# 若已啟用 npm Registry 同步，亦可直接安裝：
-# npm install @ogre-wm/sdk
+```bash
+npm ci
+npm run pack:web
+```
+
+指令會列出套件檔名及 SHA-256。以該檔名替換 FILE.tgz，在儲存庫執行前兩項檢查，再於應用程式中安裝已驗證的套件。本機版本包含內容指紋。清單列出匯出入口、執行期依賴、授權、大小及 SHA-256。使用外部套件前，請與可信來源核對整個檔案的雜湊值。
+
+```bash
+npx playwright install chromium
+node scripts/verify-packed-web.mjs target/web-sdk/FILE.tgz
+npm install ../ogre-web-mobile/target/web-sdk/FILE.tgz
 ```
 
 ### 2. Rust 核心（`ogre-core` / `ogre-assets` / `ogre-render`）

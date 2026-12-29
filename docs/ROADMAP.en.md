@@ -4,6 +4,39 @@
 
 This document tracks the Rust `wgpu` core and TypeScript SDK from the initial architecture through v1.0, subsequent releases and planned work.
 
+## Next browser work for animated characters and large maps
+
+The local SDK selects a WebGPU submission policy using draw counts and command stability. Actors sharing geometry can share a skinning dispatch while keeping independent poses. Joint uploads skip trailing padding. Use `root.frameBudget.startProfiling()` to record host stages. Measure GPU timestamps separately.
+
+WebGPU can compact up to 32 consecutive eligible rigid opaque draws of at least 128 instances each, totalling 2,048–16,384 instances with verified unit bounds. Sparse updates reprocess the touched draw ranges. Camera changes recheck the whole stream. Shadows and picking keep the original data. Other workloads remain on the normal path. Check two verified packages with `node scripts/verify-packed-web.mjs --indirect "$PREVIOUS" "$CURRENT"`.
+
+For scenes driven by a slower simulation clock, enable `root.setSceneReuse(true)` on the web or `renderer.set_scene_reuse(true)` in Rust. An exact repeat can retain the resolved HDR scene and bloom. Every frame still composites and presents. Track `lastSceneReused()` separately from draw counts. A moving-camera or animated test must include full redraws. Run `node scripts/verify-packed-web.mjs "$CURRENT"` on the built archive to exercise changes in transforms, camera, materials, clear colour, compositor, dimensions and visibility.
+
+Shared skinned meshes retain the order and values of all nonzero joint influences. Adjacent compute workgroups read the same source block across actors. WebGPU uses 32 vertices per block if the dispatch limit permits it. Metal uses 64 by default. Enable `ogre-render/metal-crowd-32` to try 32 on Metal with the same fallback to 64. For rigid applications, the optional Cargo feature `ogre-render/native-paint` enables the web renderer's existing colour batching on Metal and Vulkan. Only contiguous opaque instances with matching mesh, shadow policy, textures and other material bytes can merge. Compare native draw counts, image readbacks, display intervals and GPU completion time separately. Keep the same render-target precision, anti-aliasing and post effects when measuring a change.
+
+WebGL 2 selects smaller vertex layouts in fully rigid scenes. Depth needs only the position and transform. Opaque and painted draws keep normals, UVs, colours and the transform. Skinning, explicit tangents and displacement weights keep the full layout. Range updates through aliases invalidate the classification.
+
+The optional `native-shadow-batch` feature checks immutable, unskinned mesh streams for exact byte equality before sharing buffers. Staging is capped at 8 MiB and 2,048 entries. The depth pass groups only matching geometry with the same cascade mask and retains all main-pass rows. With `native-paint` enabled, the paint path keeps ownership of draw ranges. Test these options independently. On the local 14-actor sample the extra depth grouping showed mixed results across simulators, so it stays off by default.
+
+When the stream adapter finishes binding morph targets, WebGPU can create a second index buffer for large, prepared shadow casters. Native Metal and Vulkan builds can opt in with `ogre-render/depth-locality`. This pass groups neighbouring triangles only if the estimated number of vertex fetches per 64 triangles falls by at least 5% across the mesh. It retains winding, duplicates, all vertex IDs and the original colour draw order. The estimate does not predict FPS. Each qualifying shared topology uses one additional 32-bit index per corner. Measure allocation size, loading time, GPU shadow time and end-to-end frame intervals before adopting it on a device.
+
+For Vulkan profiles, use the stage sample counts alongside the time values. Some emulators assign the same timestamp to both boundaries of a compute pass. On supported Android adapters, encoder-level timestamps span that work without introducing an extra pass or CPU wait. Unavailable or identical readings cannot establish that the work was free.
+
+### Measuring CPU, index storage and queue latency
+
+* Moving objects that cross the camera boundary can refresh the visible set without testing every stationary object again. Changes to the camera or scene structure still require a fresh query. The optional scalar transform bridge avoids returning an array for every successful component write.
+* Web builds use `ogre-render/compact-indices`. Native clients can enable it separately. Eligible meshes use 16-bit indices without reordering triangles. Compute streams, meshes with more than 65,535 vertices and invalid indices keep the original 32-bit representation. At load time, compare `resources().indexBytes` with `equivalentIndexBytes32`, or call `PbrRenderer::index_buffer_stats()`. Both count shared allocations once and include alignment in the physical size.
+* For rigid meshes with at most 192 vertices and 192 indices, the renderer can share shadow vertices at UV or normal seams. It compares position, joints, weights and morph data bit for bit. At least 25% fewer distinct indices must be referenced. The colour indices and triangle order stay intact. The extra depth buffer uses the same index width and is shared by instances. Editing a shared vertex stream discards its derived indices and recorded draws. Run `node scripts/verify-packed-web.mjs --casters "$ARCHIVE"` to compare direct and recorded bindings for a cube. Enable `ogre-render/native-caster-seams` only for native experiments. It implies native paint. The Vulkan simulator was slower with this path.
+* After creating a native capture target, call `set_capture_latency(n)` to cap outstanding submissions. Zero leaves scheduling to the driver. Limits from 1 to 64 can block the render thread. Resizing or replacing the target resets the limit. Record the final wait as part of total time. Measure display pacing separately.
+
+| Priority | Next experiment | Acceptance check |
+| --- | --- | --- |
+| P0 | Replay one minute of building, saves and camera motion with fixed simulation steps. Match host and GPU records by frame. | Compare each save, income and queues. Report P95 and P99 by stage and intervals over 25 and 50 ms. |
+| P0 | Compare the four submission policies and postprocessing costs across GPUs. | Hold resolution, samples, lighting and shadows constant. Alternate order and report valid timestamp counts and latency for the main pass and postprocessing. |
+| P1 | Remove internal padding between joint slots and track actual uploads. | Check poses, markings, reflections, shadows and long frames with 14 independent rigs on both backends. |
+| P1 | Measure multi-mesh culling cost at different visibility ratios. | Verify frames and picks during camera motion and sparse edits. Identify when direct draws are faster. |
+| P1 | Validate snapshot import and incremental changes on multi-level parks. | Preserve tile coordinates and object IDs across edits and verify curved rails, slopes, water and paths against authorised source maps. |
+
 ---
 
 ## 1. Milestones

@@ -1,3 +1,5 @@
+import { gpuDetails } from "../frame-profiler.js";
+import type { GpuProfileDetails } from "../types.js";
 import {
   Color,
   Material,
@@ -22,6 +24,8 @@ export interface RenderDevice {
   shape(id: number, position: Float32Array, normal: Float32Array): void;
   update(id: number, first: number, position: Float32Array, normal: Float32Array): void;
   skin(slot: number, palette: Float32Array): void;
+  /** Optional dense atlas. Joint counts for slots 1..N and packed column-major matrices. */
+  skin_batch?(counts: Uint8Array, matrices: Float32Array): void;
   morph(id: number, weights: number[]): void;
   material(params: Float32Array): number;
   update_material?(id: number, params: Float32Array): void;
@@ -33,14 +37,18 @@ export interface RenderDevice {
   last_vertex_allocations(): number;
   last_index_allocations(): number;
   resource_stats(): Uint32Array;
+  index_buffer_stats?(): Float64Array;
   reset_resources(): void;
   profile(enabled: boolean): boolean;
   gpu_times(): Float64Array;
+  gpu_profile?(): Float64Array;
   free(): void;
 }
 
 export interface MaterialResolver {
   id(material: Material, tint?: Color): number;
+  /** Scope mutable tint slots to one set of instance rows when supported. */
+  forInstances?(owner: object): MaterialResolver;
 }
 
 /** @internal Capture the dependencies shared by cached surfaces and instance rows. */
@@ -80,15 +88,33 @@ export class MaterialSlots {
   }
 }
 
+interface SurfaceSlot {
+  id: number;
+  revision: number;
+  material: Material;
+  tint: Color | undefined;
+}
+
+type Variants = Map<number | string, SurfaceSlot>;
+interface Palette extends MaterialResolver {
+  used: Variants;
+  slots: SurfaceSlot[];
+}
+
+function matches(slot: SurfaceSlot, tint: Color) {
+  return slot.tint?.r === tint.r && slot.tint.g === tint.g && slot.tint.b === tint.b;
+}
+
 /** Cache the default PBR stream by material revision, per-instance tint and image usage. */
 export class SurfaceCache implements MaterialResolver {
   private readonly slots = new MaterialSlots();
+  private readonly palettes = new WeakMap<object, Palette>();
   private readonly surfaces = new WeakMap<
     Material,
     {
       version: number;
       revision: number;
-      variants: Map<number, { id: number; revision: number }>;
+      variants: Variants;
       current: () => boolean;
     }
   >();
@@ -153,7 +179,29 @@ export class SurfaceCache implements MaterialResolver {
     return id;
   };
 
+  forInstances(owner: object): MaterialResolver {
+    if (!this.api.update_material) return this;
+    // Only recycle slots belonging to this batch. Other meshes may still
+    // reference their own IDs in cached draw rows for many frames.
+    const cached = this.palettes.get(owner);
+    if (cached) {
+      cached.used.clear();
+      return cached;
+    }
+    const palette: Palette = {
+      used: new Map(),
+      slots: [],
+      id: (material, tint) => this.resolve(material, tint, tint ? palette : undefined),
+    };
+    this.palettes.set(owner, palette);
+    return palette;
+  }
+
   id(material: Material, tint?: Color): number {
+    return this.resolve(material, tint);
+  }
+
+  private resolve(material: Material, tint?: Color, palette?: Palette): number {
     if (material.paint && !tint)
       return this.slots.resolve(this.api, material, () => packPbrMaterial(material, this.upload));
     let state = this.surfaces.get(material);
@@ -172,19 +220,35 @@ export class SurfaceCache implements MaterialResolver {
         state.variants.clear();
       }
     }
-    const key = tint ? tint.getHex() : -1;
-    let slot = state.variants.get(key);
-    if (!slot) {
+    // Keep the cheap numeric lookup for common tints. Different linear values can
+    // round to the same sRGB byte, so disambiguate those with their exact channels.
+    let key: number | string = tint ? tint.getHex() : -1;
+    const variants = palette?.used ?? state.variants;
+    let slot = variants.get(key);
+    if (tint && slot && !matches(slot, tint)) {
+      key = [tint.r, tint.g, tint.b].join(",");
+      slot = variants.get(key);
+    }
+    const existing = slot ?? palette?.slots[variants.size];
+    if (!existing) {
       const base = tint ? material.color.clone().multiply(tint) : material.color;
       const id = this.api.material(packPbrMaterial(material, this.upload, { base }));
-      slot = { id, revision: state.revision };
-      state.variants.set(key, slot);
-    } else if (slot.revision !== state.revision) {
-      const base = tint ? material.color.clone().multiply(tint) : material.color;
-      this.api.update_material!(slot.id, packPbrMaterial(material, this.upload, { base }));
-      slot.revision = state.revision;
+      const created = { id, revision: state.revision, material, tint: tint?.clone() };
+      palette?.slots.push(created);
+      variants.set(key, created);
+      return id;
     }
-    return slot.id;
+    if (existing.material !== material || existing.revision !== state.revision ||
+        (tint && !matches(existing, tint))) {
+      const base = tint ? material.color.clone().multiply(tint) : material.color;
+      this.api.update_material!(existing.id, packPbrMaterial(material, this.upload, { base }));
+      existing.material = material;
+      existing.revision = state.revision;
+      if (tint) (existing.tint ??= new Color()).copy(tint);
+      else existing.tint = undefined;
+    }
+    if (!slot) variants.set(key, existing);
+    return existing.id;
   }
 }
 
@@ -198,7 +262,13 @@ export interface FrameProfile {
   newVertexBuffers: number;
   newIndexBuffers: number;
   /** Most recently completed GPU sample. May lag the CPU or be unavailable. */
-  gpu: { sequence: number; preSkinMs: number; shadowsMs: number; sceneMs: number; postMs: number } | null;
+  gpu: ({
+    sequence: number;
+    preSkinMs: number;
+    shadowsMs: number;
+    sceneMs: number;
+    postMs: number;
+  } & Partial<GpuProfileDetails>) | null;
 }
 
 /** Opt-in, no synchronous device readback. Timings cover the renderer, excluding game simulation. */
@@ -222,7 +292,8 @@ export class FrameProfiler {
   /** @internal */
   record(start: number, submit: number, draws: number, instances: number) {
     const end = performance.now();
-    const sample = this.api.gpu_times();
+    const sample = this.api.gpu_profile?.() ?? this.api.gpu_times();
+    const details = gpuDetails(sample);
     this.current = {
       frame: ++this.sequence,
       draws,
@@ -233,13 +304,14 @@ export class FrameProfiler {
       newVertexBuffers: this.api.last_vertex_allocations(),
       newIndexBuffers: this.api.last_index_allocations(),
       gpu:
-        sample.length === 5
+        details || sample.length === 5
           ? {
               sequence: sample[0]!,
               preSkinMs: sample[1]!,
               shadowsMs: sample[2]!,
               sceneMs: sample[3]!,
               postMs: sample[4]!,
+              ...details,
             }
           : null,
     };

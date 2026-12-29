@@ -35,3 +35,6 @@ pub use uniforms::{
     MAX_LIGHTS, MAX_SKIN_JOINTS, SHADOW_ATLAS_HEIGHT, SHADOW_ATLAS_WIDTH, SHADOW_CASCADE_COUNT,
     SHADOW_TILE_SIZE,
 };
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod properties;

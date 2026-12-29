@@ -4,6 +4,13 @@
 // Double-Sided Normal Flip, Split-Sum HDRI IBL (Prefiltered EnvMap + GGX BRDF LUT),
 // and Albedo + Normal + ORM + Emissive Textures (7 total textures, WebGL 2 compliant).
 
+// Zero keeps all light types. Only the WebGPU three-directional pipeline
+// overrides this value. Directions, intensities and shadow inputs stay live.
+const FIXED_SUNS: u32 = 0u;
+// Only a WebGPU draw list with no active clearcoat may skip its second lobe.
+const COATED: bool = true;
+// The sentinel is outside the 8-bit material mask. Dynamic maps are the default.
+const FIXED_MAPS: u32 = 256u;
 const PI: f32 = 3.14159265359;
 const IBL_HDR_SCALE: f32 = 4.0;
 const SHADOW_TILE_SIZE: f32 = 512.0;
@@ -120,6 +127,10 @@ fn shape_weight(slot: u32, inst: InstanceInput) -> f32 {
     return inst.blend_c[index];
 }
 
+// In shared crowd jobs, most shape slots displace position alone. A zero
+// low word describes exactly zero normal displacement on all three axes.
+const SKIP_EMPTY_NORMAL: bool = false;
+
 fn shape_normal(packed: u32) -> vec3<f32> {
     let components = bitcast<vec3<i32>>(vec3<u32>(packed << 24u, packed << 16u, packed << 8u));
     return vec3<f32>(components >> vec3<u32>(24u)) * (1.0 / 256.0);
@@ -171,17 +182,23 @@ fn pose_vertex(in: VertexInput, inst: InstanceInput) -> LocalPose {
     if (in.delta_a.w != 0u) {
         let weight = shape_weight(in.delta_a.w >> 24u, inst);
         local_pos += vec4<f32>(bitcast<vec3<f32>>(in.delta_a.xyz) * weight, 0.0);
-        local_normal += shape_normal(in.delta_a.w) * weight;
+        if (!SKIP_EMPTY_NORMAL || (in.delta_a.w & 0xffffffu) != 0u) {
+            local_normal += shape_normal(in.delta_a.w) * weight;
+        }
     }
     if (in.delta_b.w != 0u) {
         let weight = shape_weight(in.delta_b.w >> 24u, inst);
         local_pos += vec4<f32>(bitcast<vec3<f32>>(in.delta_b.xyz) * weight, 0.0);
-        local_normal += shape_normal(in.delta_b.w) * weight;
+        if (!SKIP_EMPTY_NORMAL || (in.delta_b.w & 0xffffffu) != 0u) {
+            local_normal += shape_normal(in.delta_b.w) * weight;
+        }
     }
     if (in.delta_c.w != 0u) {
         let weight = shape_weight(in.delta_c.w >> 24u, inst);
         local_pos += vec4<f32>(bitcast<vec3<f32>>(in.delta_c.xyz) * weight, 0.0);
-        local_normal += shape_normal(in.delta_c.w) * weight;
+        if (!SKIP_EMPTY_NORMAL || (in.delta_c.w & 0xffffffu) != 0u) {
+            local_normal += shape_normal(in.delta_c.w) * weight;
+        }
     }
     let w_sum = in.weights.x + in.weights.y + in.weights.z + in.weights.w;
     if (w_sum > 0.0001) {
@@ -394,7 +411,7 @@ fn sample_csm_shadow_pcf(world_pos: vec3<f32>, bias: f32) -> f32 {
 fn shade_surface(in: VertexOutput, is_front: bool, base: vec4<f32>, tint: vec4<f32>, strength: f32) -> vec4<f32> {
     // The mask is uniform across a draw, so implicit derivatives remain valid.
     // Zero preserves full sampling for callers supplying their own textures.
-    let fallback = u32(u_material.clearcoat_params.w);
+    let fallback = select(u32(u_material.clearcoat_params.w), FIXED_MAPS, FIXED_MAPS < 256u);
     let uv_albedo = apply_uv_transform(in.uv, u_material.uv_transforms[0], u_material.uv_rotations.x);
     let uv_normal = apply_uv_transform(in.uv, u_material.uv_transforms[1], u_material.uv_rotations.y);
     let uv_orm = apply_uv_transform(in.uv, u_material.uv_transforms[2], u_material.uv_rotations.z);
@@ -465,7 +482,7 @@ fn shade_surface(in: VertexOutput, is_front: bool, base: vec4<f32>, tint: vec4<f
     let metallic = clamp(u_material.emissive_metallic.w * tex_orm.b, 0.0, 1.0);
     let roughness = clamp(u_material.pbr_params.x * tex_orm.g, 0.04, 1.0);
     let ao = mix(1.0, tex_orm.r, clamp(u_material.pbr_params.z, 0.0, 1.0));
-    let clearcoat = clamp(u_material.clearcoat_params.x, 0.0, 1.0);
+    let clearcoat = select(0.0, clamp(u_material.clearcoat_params.x, 0.0, 1.0), COATED);
     let clearcoat_roughness = clamp(u_material.clearcoat_params.y, 0.04, 1.0);
 
     let v = safe_normalize(u_camera.camera_pos.xyz - in.world_pos, vec3<f32>(0.0, 0.0, 1.0));
@@ -482,15 +499,15 @@ fn shade_surface(in: VertexOutput, is_front: bool, base: vec4<f32>, tint: vec4<f
     }
 
     var lo = vec3<f32>(0.0);
-    let light_count = u32(clamp(u_lights.ambient_count.w, 0.0, 4.0));
+    let light_count = select(u32(clamp(u_lights.ambient_count.w, 0.0, 4.0)), FIXED_SUNS, FIXED_SUNS != 0u);
 
     for (var i: u32 = 0u; i < 4u; i = i + 1u) {
         if (i >= light_count) {
             break;
         }
         let light = u_lights.lights[i];
-        let is_directional = light.pos_type.w < 0.5;
-        let is_spot = light.pos_type.w > 1.5;
+        let is_directional = FIXED_SUNS != 0u || light.pos_type.w < 0.5;
+        let is_spot = FIXED_SUNS == 0u && light.pos_type.w > 1.5;
         var l = safe_normalize(-light.dir_range.xyz, vec3<f32>(0.0, 1.0, 0.0));
         var attenuation = 1.0;
 
@@ -544,6 +561,7 @@ fn shade_surface(in: VertexOutput, is_front: bool, base: vec4<f32>, tint: vec4<f
         }
         lo = lo + ((diffuse + spec) * base_attenuation + coat_brdf) * radiance * ndotl * vis;
     }
+    // End direct lighting.
 
     let reflected_uv = dir_to_equirect_uv(reflect(-v, n));
     let f_ibl = fresnel_schlick_roughness(ndotv, f0, roughness);

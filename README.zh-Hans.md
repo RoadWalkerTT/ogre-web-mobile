@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/RoadWalkerTT/ogre-web-mobile)](https://github.com/RoadWalkerTT/ogre-web-mobile/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-OgreWM 是一个采用 Rust（`wgpu`）单一内核与 TypeScript / Swift / Kotlin 高级封装的开源跨平台 3D 渲染引擎（目前正式版本：`v1.3.0`）。
+OgreWM 是一个采用 Rust（`wgpu`）单一内核与 TypeScript / Swift / Kotlin 高级封装的开源跨平台 3D 渲染引擎（源码版本为 `v1.3.0`）。
 
 [第一个 3D 场景](docs/tutorials/01-hello-cube.zh-Hans.md) · [TypeScript SDK](packages/sdk/README.zh-Hans.md) · [iOS 与 Android](apps/mobile-shell/README.zh-Hans.md) · [API 参考](docs/API.zh-Hans.md)
 
@@ -68,12 +68,19 @@ ogre-web-mobile/
 
 ### 1. Web（`@ogre-wm/sdk`）
 
-```bash
-# 直接通过 GitHub Release 产物安装（零本机 Rust 工具链需求）
-npm install https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.3.0/ogre-wm-sdk-1.3.0.tgz
+在仓库根目录构建当前的 Web SDK。源码标签不保证有可下载的软件包。旧版 [1.0.6 软件包](https://github.com/RoadWalkerTT/ogre-web-mobile/releases/download/v1.0.6/ogre-wm-sdk-1.0.6.tgz) 仅支持旧 API。
 
-# 若已激活 npm Registry 同步，亦可直接安装：
-# npm install @ogre-wm/sdk
+```bash
+npm ci
+npm run pack:web
+```
+
+命令会列出包文件名及 SHA-256。用该文件名替换 FILE.tgz，在仓库执行前两项检查，再在应用中安装已验证的软件包。本地版本包含内容指纹。清单列出导出入口、运行时依赖、许可证、大小及 SHA-256。使用外部软件包前，请与可信来源核对整个文件的哈希值。
+
+```bash
+npx playwright install chromium
+node scripts/verify-packed-web.mjs target/web-sdk/FILE.tgz
+npm install ../ogre-web-mobile/target/web-sdk/FILE.tgz
 ```
 
 ### 2. Rust 内核（`ogre-core` / `ogre-assets` / `ogre-render`）

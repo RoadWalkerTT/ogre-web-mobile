@@ -1,10 +1,34 @@
+import type { EntityQuery, FrameProjection, ScreenPickHit, ScreenPickOptions } from "./frame-projection.js";
 import { SceneNode } from "./scene-node.js";
 import type {
+  MeshHandle,
   GltfTextureLoadOptions,
+  InstancePatch,
+  InstanceUploadStats,
+  InstanceCopyStats,
   GltfTextureLoadResult,
   RayPickHit,
   WasmEngineBridge,
 } from "./types.js";
+
+const NO_TRANSFORMS = new Float32Array(0);
+const NO_MATERIALS = new Uint32Array(0);
+const NO_VISIBILITY = new Uint8Array(0);
+
+export interface BoxInstance {
+  readonly id: string;
+  readonly material: number;
+  readonly position: readonly [number, number, number];
+  readonly scale: readonly [number, number, number];
+  /** Pitch, yaw and roll, in radians. */
+  readonly rotation?: readonly [number, number, number];
+  readonly mask?: number;
+}
+
+export interface BoxInstanceGroup {
+  readonly handles: BigUint64Array;
+  dispose(): void;
+}
 
 interface DrainedEmbeddedImage {
   readonly texId: number;
@@ -27,7 +51,8 @@ export class SceneManager {
   constructor(
     bridge: WasmEngineBridge,
     name: string,
-    isDisposed: () => boolean = () => false
+    isDisposed: () => boolean = () => false,
+    private readonly currentFrame: () => FrameProjection | null = () => null
   ) {
     this.bridge = bridge;
     this.name = name;
@@ -35,8 +60,61 @@ export class SceneManager {
     this.rootNode = new SceneNode(bridge, bridge.root_scene_node(), "RootSceneNode");
   }
 
+  private assertParent(parent: SceneNode): void {
+    if (this.isDisposed() || !this.rootNode.ownsNode(parent)) throw new Error("Invalid scene parent");
+  }
+
   getRootSceneNode(): SceneNode {
     return this.rootNode;
+  }
+
+  /**
+   * Populate one removable subtree of pickable unit boxes. Stable IDs are
+   * unique within the group. The output handles follow descriptor order.
+   * All poses are submitted together. A failed import leaves no partial group.
+   */
+  createBoxInstances(parent: SceneNode, boxes: readonly BoxInstance[]): BoxInstanceGroup {
+    this.assertParent(parent);
+    if (!this.bridge.update_instances || !this.bridge.destroy_node_subtree || !this.bridge.set_entity_query) {
+      throw new Error("Box instance groups unavailable");
+    }
+    if (!Array.isArray(boxes) || boxes.length > 65536) throw new RangeError("Invalid box count");
+    const materialCount = this.getMaterialCount();
+    const transforms = new Float32Array(9 * boxes.length);
+    const handles = new BigUint64Array(boxes.length);
+    const ids = new Set<string>();
+    for (let i = 0; i < boxes.length; i++) {
+      const { id, material, mask = 1, position, rotation = [0, 0, 0], scale } = boxes[i]!;
+      if (typeof id !== "string" || !id || ids.has(id)) throw new Error("Invalid or duplicate box ID");
+      ids.add(id);
+      if (!Number.isInteger(material) || material < 0 || material >= materialCount ||
+          !Number.isInteger(mask) || mask < 0 || mask > 0xffffffff) throw new RangeError("Invalid box attributes");
+      for (const v of [position, rotation, scale]) {
+        if (!v || v.length !== 3 || !Number.isFinite(v[0]) || !Number.isFinite(v[1]) || !Number.isFinite(v[2])) {
+          throw new RangeError("Invalid box pose");
+        }
+      }
+      transforms.set(position, i * 9);
+      transforms.set(rotation, i * 9 + 3);
+      transforms.set(scale, i * 9 + 6);
+    }
+    if (!transforms.every(Number.isFinite)) throw new RangeError("Box pose out of range");
+    const group = parent.createChildSceneNode("InstanceGroup");
+    const dispose = () => { if (group.isAlive) this.destroyNodeSubtree(group.handle); };
+    try {
+      for (let i = 0; i < boxes.length; i++) {
+        const box = boxes[i]!;
+        const node = group.createChildSceneNode("Box");
+        const entity = node.attachNewEntity("Box", 0, box.material);
+        this.setEntityQuery(entity.handle, box);
+        handles[i] = entity.handle;
+      }
+      if (handles.length) this.updateInstances(handles, { transforms, rotation: "euler" });
+      return { handles, dispose };
+    } catch (error) {
+      dispose();
+      throw error;
+    }
   }
 
   /**
@@ -51,12 +129,99 @@ export class SceneManager {
     this.bridge.set_node_transforms(handles, transforms);
   }
 
+  /**
+   * Apply sparse edits in one WASM call, returning the number of changed entities.
+   * Use distinct live Entity.handle values from this scene. A pose moves the
+   * attached node and its descendants, so each node may have only one pose.
+   * Invalid handles, materials or values reject the entire batch.
+   */
+  updateInstances(handles: BigUint64Array, patch: InstancePatch): number {
+    if (this.isDisposed()) throw new Error("Scene disposed");
+    if (!this.bridge.update_instances) throw new Error("Instance updates unavailable");
+    if (!(handles instanceof BigUint64Array)) throw new TypeError("Expected BigUint64Array handles");
+    const { transforms, rotation = "quaternion", materialIds, visibility } = patch;
+    const euler = rotation === "euler";
+    if (!euler && rotation !== "quaternion") throw new TypeError("Invalid rotation format");
+    const count = handles.length;
+    if (transforms !== undefined &&
+        (!(transforms instanceof Float32Array) || transforms.length !== count * (euler ? 9 : 10))) {
+      throw new RangeError("Invalid instance transform column");
+    }
+    if (materialIds !== undefined &&
+        (!(materialIds instanceof Uint32Array) || materialIds.length !== count)) {
+      throw new RangeError("Invalid instance material column");
+    }
+    if (visibility !== undefined &&
+        (!(visibility instanceof Uint8Array) || visibility.length !== count)) {
+      throw new RangeError("Invalid instance visibility column");
+    }
+    return this.bridge.update_instances(
+      handles, transforms ?? NO_TRANSFORMS, euler, materialIds ?? NO_MATERIALS, visibility ?? NO_VISIBILITY
+    );
+  }
+
+  /** Show or hide an entity without replacing its handle or detaching its node. */
+  setEntityVisible(handle: bigint, visible: boolean): void {
+    if (typeof handle !== "bigint" || BigInt.asUintN(64, handle) !== handle) {
+      throw new RangeError("Invalid entity handle");
+    }
+    this.updateInstances(BigUint64Array.of(handle), { visibility: Uint8Array.of(visible ? 1 : 0) });
+  }
+
+  /** Last rendered instance-buffer upload. Headless and legacy bridges report zeros. */
+  getInstanceUploadStats(): InstanceUploadStats {
+    if (this.isDisposed()) throw new Error("Scene disposed");
+    const stats = this.bridge.instance_upload_stats?.();
+    return { changedInstances: stats?.[0] ?? 0, uploadedBytes: stats?.[1] ?? 0, writes: stats?.[2] ?? 0 };
+  }
+
+  /**
+   * Opt into copying long shifted instance runs on the GPU. Preserves draw
+   * order. Returns false when unsupported. Measure host traffic and copies
+   * separately before enabling this for a dynamic scene.
+   */
+  setInstanceRelocation(enabled: boolean): boolean {
+    if (this.isDisposed()) throw new Error("Scene disposed");
+    return this.bridge.set_instance_relocation?.(enabled) ?? false;
+  }
+
+  /** Last rendered instance-buffer copies, excluding host writes. */
+  getInstanceCopyStats(): InstanceCopyStats {
+    if (this.isDisposed()) throw new Error("Scene disposed");
+    const stats = this.bridge.instance_copy_stats?.();
+    return { relocatedInstances: stats?.[0] ?? 0, copiedBytes: stats?.[1] ?? 0, copies: stats?.[2] ?? 0 };
+  }
+
   loadOgreMaterialScript(script: string): number {
     return this.bridge.load_ogre_material_script(script);
   }
 
   loadOgreMeshXml(xml: string): number {
     return this.bridge.load_ogre_mesh_xml(xml);
+  }
+
+  /** Import explicitly managed XML submeshes. Their handles belong to this scene only. */
+  loadOgreMeshXmlHandles(xml: string): readonly MeshHandle[] {
+    if (this.isDisposed()) throw new Error("Scene disposed");
+    if (!this.bridge.load_managed_mesh_xml) throw new Error("Managed mesh import unavailable");
+    return Array.from(this.bridge.load_managed_mesh_xml(xml), id => this.rootNode.registerMesh(id));
+  }
+
+  /** Release only an unreferenced managed mesh. Shared or stale handles return false. */
+  releaseMesh(mesh: MeshHandle): boolean {
+    if (this.isDisposed() || !this.rootNode.ownsMesh(mesh) || !this.bridge.release_managed_mesh?.(mesh.id)) {
+      return false;
+    }
+    this.rootNode.unregisterMesh(mesh);
+    return true;
+  }
+
+  /** Replace an unreferenced managed mesh atomically. Invalid input leaves the old handle live. */
+  replaceMesh(mesh: MeshHandle, xml: string): MeshHandle {
+    if (this.isDisposed() || !this.rootNode.ownsMesh(mesh)) throw new Error("Invalid or expired mesh handle");
+    if (!this.bridge.replace_managed_mesh_xml) throw new Error("Managed mesh replacement unavailable");
+    this.bridge.replace_managed_mesh_xml(mesh.id, xml);
+    return this.rootNode.registerMesh(mesh.id);
   }
 
   loadOgreBinaryMesh(bytes: Uint8Array): number {
@@ -135,10 +300,12 @@ export class SceneManager {
   }
 
   loadOgreDotSceneXml(xml: string, parent: SceneNode = this.rootNode): number {
+    this.assertParent(parent);
     return this.bridge.load_ogre_dotscene_xml(parent.handle, xml);
   }
 
   loadGltf(bytes: Uint8Array, parent: SceneNode = this.rootNode): number {
+    this.assertParent(parent);
     const meshCount = this.bridge.instantiate_gltf_bytes(parent.handle, bytes);
     // This synchronous API does not decode embedded images. Do not leave its
     // pending queue to be consumed by a later asynchronous import.
@@ -179,7 +346,10 @@ export class SceneManager {
 
   /** Destroys a scene node and its entire descendant subtree (including attached entities). */
   destroyNodeSubtree(nodeHandle: bigint): number {
-    return this.bridge.destroy_node_subtree?.(nodeHandle) ?? 0;
+    if (this.isDisposed() || nodeHandle === this.rootNode.handle) return 0;
+    const removed = this.bridge.destroy_node_subtree?.(nodeHandle) ?? 0;
+    if (removed > 0) this.rootNode.invalidateSubtree(nodeHandle);
+    return removed;
   }
 
   private getCurrentCommittedAndInFlightTextureBytes(): number {
@@ -222,6 +392,7 @@ export class SceneManager {
       throw new Error("Cannot load glTF asset into a disposed OgreRoot");
     }
 
+    this.assertParent(parent);
     const maxTexturePixels = options.maxDecodedTexturePixels ?? 4096 * 4096;
     const maxTextureDimension = options.maxTextureDimension ?? 4096;
     const maxTotalDecodedBytes = options.maxTotalDecodedTextureBytes ?? 128 * 1024 * 1024;
@@ -262,7 +433,7 @@ export class SceneManager {
       }
       let anyRemoved = false;
       for (const rootHandle of spawnedRootNodes) {
-        const removed = this.bridge.destroy_node_subtree?.(rootHandle) ?? 0;
+        const removed = this.destroyNodeSubtree(rootHandle);
         if (removed > 0) {
           anyRemoved = true;
         }
@@ -484,6 +655,7 @@ export class SceneManager {
     materialId = 0,
     parent: SceneNode = this.rootNode
   ): number {
+    this.assertParent(parent);
     return this.bridge.spawn_instanced_grid(parent.handle, side, spacing, materialId);
   }
 
@@ -494,8 +666,9 @@ export class SceneManager {
     materialId = 0,
     parent: SceneNode = this.rootNode
   ): SceneNode {
+    this.assertParent(parent);
     const handle = this.bridge.spawn_skinned_beam(parent.handle, x, y, z, materialId);
-    return new SceneNode(this.bridge, handle, "SkinnedBeamNode");
+    return new SceneNode(this.bridge, handle, "SkinnedBeamNode", parent);
   }
 
   playAnimation(clipIndex: number, blendDurationSec = 0.35): boolean {
@@ -547,6 +720,44 @@ export class SceneManager {
     return this.bridge.load_ktx2_texture(name, bytes);
   }
 
+  /** Replace query metadata independently of entity visibility. */
+  setEntityQuery(entity: bigint, { mask = 1, id = "" }: EntityQuery): void {
+    if (this.isDisposed()) throw new Error("Scene disposed");
+    if (!this.bridge.set_entity_query) throw new Error("Entity queries require a newer bridge");
+    if (!Number.isInteger(mask) || mask < 0 || mask > 0xffffffff || typeof id !== "string") {
+      throw new RangeError("Expected a uint32 layer mask and a string ID");
+    }
+    if (entity < 0n || entity > 0xffffffffffffffffn || !this.bridge.set_entity_query(entity, mask, id)) {
+      throw new Error("Invalid or expired entity handle");
+    }
+  }
+
+  /**
+   * Query triangles in the last completed frame at canvas-local CSS coordinates.
+   * Returns one contact per entity, ordered by depth. Distance is measured from
+   * the near-plane ray origin. Skinned meshes use their undeformed vertices.
+   */
+  pickEntitiesAtScreen(x: number, y: number, options: ScreenPickOptions = {}): ScreenPickHit[] {
+    if (this.isDisposed()) return [];
+    if (!this.bridge.pick_entities_at_screen) throw new Error("Screen picking requires a newer bridge");
+    const latest = this.currentFrame();
+    if (!latest) return [];
+    const { frame = latest, mask = 0xffffffff, limit = 32, radius = 0 } = options;
+    if (!latest.sameFrame(frame)) return [];
+    if (![x, y, radius].every(Number.isFinite) || radius < 0 ||
+        ![mask, limit].every(v => Number.isInteger(v) && v >= 0 && v <= 0xffffffff)) {
+      throw new RangeError("Expected finite coordinates, nonnegative radius and uint32 mask and limit");
+    }
+    const { cssWidth, cssHeight } = frame.viewport;
+    const raw = this.bridge.pick_entities_at_screen(x, y, cssWidth, cssHeight, radius, mask, limit);
+    const hits = JSON.parse(raw) as (Omit<ScreenPickHit, "entity" | "entityHandle" | "frameId"> & {entity: string})[];
+    return hits.map(hit => {
+      const entity = BigInt(hit.entity);
+      return { ...hit, entity, entityHandle: entity, id: hit.id || hit.entity, frameId: frame.frameId };
+    });
+  }
+
+  /** Legacy single-hit query takes normalized canvas coordinates. */
   pickEntityAtScreen(normX: number, normY: number): RayPickHit | null {
     const raw = this.bridge.pick_entity_at_screen(normX, normY);
     if (!raw) return null;
@@ -600,6 +811,7 @@ export class SceneManager {
   }
 
   addPhysicsBody(node: SceneNode, y: number, halfHeight = 0.5): number {
+    this.assertParent(node);
     return this.bridge.add_physics_body(node.handle, y, halfHeight);
   }
 

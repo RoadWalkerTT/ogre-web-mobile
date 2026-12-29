@@ -18,6 +18,22 @@ import type {
 import { OgreRoot } from "./engine.js";
 
 describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
+  it("can force a complete shadow atlas and ignores unsupported or disposed bridges", () => {
+    const calls: boolean[] = [];
+    const wasmEngine = Object.assign(new InMemoryEngineBridge("shadow", 640, 360), {
+      set_shadow_receiver_culling(value: boolean) { calls.push(value); return true; },
+    });
+    const unsupported = new OgreRoot();
+    assert.equal(unsupported.setShadowReceiverCulling(false), false);
+    unsupported.dispose();
+    const root = new OgreRoot({ wasmEngine });
+    assert.equal(root.setShadowReceiverCulling(false), true);
+    assert.equal(root.setShadowReceiverCulling(true), true);
+    root.dispose();
+    assert.equal(root.setShadowReceiverCulling(false), false);
+    assert.deepEqual(calls, [false, true]);
+  });
+
   it("builds a classic OGRE scene graph and batches instanced draw calls", () => {
     const root = new OgreRoot({ sceneName: "UnitTestScene" });
     assert.equal(root.backend, "headless");
@@ -1664,6 +1680,24 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
     }
   });
 
+  it("reads the whole GPU profile in a single poll and keeps zero-tick bloom", () => {
+    let reads = 0;
+    const bridge = Object.assign(new InMemoryEngineBridge("profile", 32, 32), {
+      gpu_timings(): Float64Array { throw Error("second poll"); },
+      gpu_profile() {
+        return ++reads === 1 ? new Float64Array() : Float64Array.of(5, 0, 2, 4, 1, 3, -1, 0, 1, 6);
+      },
+    });
+    const root = new OgreRoot({ wasmEngine: bridge });
+    assert.equal(root.getGpuProfile(), null);
+    assert.deepEqual(root.getGpuProfile(), {
+      frame: 5, preSkinMs: 0, shadowMs: 2, sceneMs: 4, postMs: 1,
+      mainMs: 3, visibilityMs: null, bloomMs: 0, preSkinRecorded: true, skippedFrames: 6,
+    });
+    assert.equal(reads, 2);
+    root.dispose();
+  });
+
   it("forwards v1.2/v1.3 skybox, MSAA, GPU profiler timings, and resource stats", () => {
     const compositorV2Calls: [boolean, number, number][] = [];
     let profilingEnabled = false;
@@ -1702,6 +1736,7 @@ describe("@ogre-wm/sdk OgreRoot and SceneManager", () => {
     assert.equal(root.setGpuProfilingEnabled(true), true);
     assert.equal(profilingEnabled, true);
     assert.equal(root.getGpuTimings(), null);
+    assert.equal(root.getGpuProfile(), null);
 
     timingsSample = Float64Array.from([7, 0.12, 0.45, 1.25, 0.31]);
     assert.deepEqual(root.getGpuTimings(), {

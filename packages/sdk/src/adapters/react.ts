@@ -2,7 +2,9 @@ import { OgreRoot } from "../engine.js";
 import { OrbitCameraController, type OrbitCameraOptions } from "../orbit-camera.js";
 import type { EngineOptions, FrameStats, RayPickHit } from "../types.js";
 
-export interface OgreMountOptions extends Omit<EngineOptions, "canvas"> {
+export interface OgreMountOptions extends Omit<EngineOptions, "canvas" | "onReady"> {
+  /** Low-level surface and first presented frame events. onReady still receives the mounted root. */
+  onRendererReady?: EngineOptions["onReady"];
   orbit?: OrbitCameraOptions | false;
   dprCap?: number;
   /**
@@ -129,11 +131,23 @@ export function mountOgreForReact(
     restoreDefaultDomReplacementIfNeeded();
   };
 
+  // A StrictMode remount may already own the canvas when an old loader
+  // completes. Abort before it can adopt that bridge or emit a ready event.
+  const startup = new AbortController();
+  const signal = options.signal;
+  const cancelStartup = () => startup.abort(signal?.reason);
+  if (signal?.aborted) cancelStartup();
+  else signal?.addEventListener("abort", cancelStartup, { once: true });
+
   const ready = (async (): Promise<OgreRoot | null> => {
     let created: OgreRoot | null = null;
     try {
       syncSize();
-      created = await OgreRoot.create({ ...options, canvas });
+      const { onReady, onRendererReady, ...engineOptions } = options;
+      created = await OgreRoot.create({
+        ...engineOptions, canvas, signal: startup.signal,
+        ...(onRendererReady ? { onReady: onRendererReady } : {}),
+      });
       const resolvedCanvas = created.canvas ?? canvas;
       if (resolvedCanvas !== activeCanvas) {
         activeCanvas = resolvedCanvas;
@@ -164,7 +178,7 @@ export function mountOgreForReact(
         resizeObserver = new ResizeObserver(syncSize);
         resizeObserver.observe(activeCanvas);
       }
-      options.onReady?.(created);
+      onReady?.(created);
       if (disposed) {
         cleanupResources(created);
         return null;
@@ -181,6 +195,8 @@ export function mountOgreForReact(
         options.onError?.(err);
       }
       return null;
+    } finally {
+      signal?.removeEventListener("abort", cancelStartup);
     }
   })();
 
@@ -191,6 +207,7 @@ export function mountOgreForReact(
     },
     dispose() {
       disposed = true;
+      startup.abort();
       cleanupResources();
     },
   };

@@ -190,6 +190,16 @@ impl RenderQueue {
         }
     }
 
+    /// Replace one transform in the existing sorted instance stream. The row
+    /// is a batch offset, not an entity ID. Mesh and material keys are unchanged.
+    pub fn update_instance_world(&mut self, row: usize, world: ogre_core::Mat4) {
+        let cols = world.to_cols_array_2d();
+        self.instances[row] = InstanceData::from_cols_array_2d(cols);
+        if let Some(command) = self.commands.get_mut(row) {
+            command.world_matrix = cols;
+        }
+    }
+
     pub fn commands(&self) -> &[DrawCommand] {
         &self.commands
     }

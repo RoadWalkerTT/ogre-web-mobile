@@ -36,3 +36,6 @@ pub use texture::{
     parse_ktx2_header, parse_ktx2_levels, Ktx2Header, Ktx2Image, Ktx2Level, Ktx2TranscodeTarget,
     TextureData, TextureFormat,
 };
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod properties;

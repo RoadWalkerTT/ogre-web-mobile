@@ -37,6 +37,7 @@ pub struct TransformStorage {
     world_matrices: Vec<Mat4>,
     dirty: Vec<bool>,
     dirty_queue: Vec<u32>,
+    world_revision: u64,
     ancestor_chain: Vec<usize>,
     free_list: Vec<u32>,
 }
@@ -62,6 +63,7 @@ impl TransformStorage {
             world_matrices: Vec::with_capacity(64),
             dirty: Vec::with_capacity(64),
             dirty_queue: Vec::with_capacity(64),
+            world_revision: 0,
             ancestor_chain: Vec::new(),
             free_list: Vec::new(),
         };
@@ -127,6 +129,7 @@ impl TransformStorage {
     }
 
     fn retire(&mut self, idx: usize) {
+        self.world_revision = self.world_revision.wrapping_add(1);
         self.alive[idx] = false;
         self.parents[idx] = None;
         self.generations[idx] = self.generations[idx].wrapping_add(1);
@@ -248,19 +251,45 @@ impl TransformStorage {
             }
         }
         for (&raw, row) in rows {
-            let idx = NodeHandle::from_u64(raw).index() as usize;
-            self.local_positions[idx] = Vec3::from_slice(row);
-            self.local_rotations[idx] = Quat::from_slice(&row[3..7]).normalize();
-            self.local_scales[idx] = Vec3::from_slice(&row[7..]);
-            self.mark_subtree_dirty(idx as u32);
+            self.set_instance_transform(
+                NodeHandle::from_u64(raw),
+                Vec3::from_slice(row),
+                Quat::from_slice(&row[3..7]).normalize(),
+                Vec3::from_slice(&row[7..]),
+            );
         }
         Ok(())
     }
 
+    /// Apply a prevalidated row from the scene manager's atomic instance batch.
+    pub(crate) fn set_instance_transform(
+        &mut self,
+        handle: NodeHandle,
+        position: Vec3,
+        rotation: Quat,
+        scale: Vec3,
+    ) -> bool {
+        debug_assert!(self.is_valid(handle));
+        let idx = handle.index() as usize;
+        if self.local_positions[idx] == position
+            && self.local_rotations[idx] == rotation
+            && self.local_scales[idx] == scale
+        {
+            return false;
+        }
+        self.local_positions[idx] = position;
+        self.local_rotations[idx] = rotation;
+        self.local_scales[idx] = scale;
+        self.mark_subtree_dirty(handle.index());
+        true
+    }
+
     pub fn set_position(&mut self, handle: NodeHandle, position: Vec3) -> Result<(), CoreError> {
         let idx = self.validate(handle)?;
-        self.local_positions[idx] = position;
-        self.mark_subtree_dirty(idx as u32);
+        if self.local_positions[idx] != position {
+            self.local_positions[idx] = position;
+            self.mark_subtree_dirty(idx as u32);
+        }
         Ok(())
     }
 
@@ -273,8 +302,11 @@ impl TransformStorage {
 
     pub fn set_rotation(&mut self, handle: NodeHandle, rotation: Quat) -> Result<(), CoreError> {
         let idx = self.validate(handle)?;
-        self.local_rotations[idx] = rotation.normalize();
-        self.mark_subtree_dirty(idx as u32);
+        let rotation = rotation.normalize();
+        if self.local_rotations[idx] != rotation {
+            self.local_rotations[idx] = rotation;
+            self.mark_subtree_dirty(idx as u32);
+        }
         Ok(())
     }
 
@@ -287,8 +319,10 @@ impl TransformStorage {
 
     pub fn set_scale(&mut self, handle: NodeHandle, scale: Vec3) -> Result<(), CoreError> {
         let idx = self.validate(handle)?;
-        self.local_scales[idx] = scale;
-        self.mark_subtree_dirty(idx as u32);
+        if self.local_scales[idx] != scale {
+            self.local_scales[idx] = scale;
+            self.mark_subtree_dirty(idx as u32);
+        }
         Ok(())
     }
 
@@ -371,6 +405,18 @@ impl TransformStorage {
         }
     }
 
+    pub(crate) fn pending_updates(&self) -> &[u32] {
+        &self.dirty_queue
+    }
+
+    pub(crate) fn world_revision(&self) -> u64 {
+        self.world_revision
+    }
+
+    pub(crate) fn slot_count(&self) -> usize {
+        self.alive.len()
+    }
+
     /// Resolve only queued nodes. Each live dirty node is evaluated once,
     /// including when a child was edited before its parent.
     pub fn update_world_transforms(&mut self) -> usize {
@@ -384,6 +430,9 @@ impl TransformStorage {
             }
         }
         self.dirty_queue.clear();
+        if updated != 0 {
+            self.world_revision = self.world_revision.wrapping_add(1);
+        }
         updated
     }
 

@@ -137,14 +137,38 @@ impl CameraUniform {
     }
 }
 
+// Keep the shadow camera and lighting cone on the same finite parameters.
+// Bound the inner angle first so a wide cone cannot invert the outer interval.
+fn spot_parameters(range: f32, inner: f32, outer: f32) -> (f32, f32, f32) {
+    let range = if range.is_finite() {
+        range.max(0.1)
+    } else {
+        0.1
+    };
+    let inner = if inner.is_finite() {
+        inner.clamp(0.01, 1.5)
+    } else {
+        0.01
+    };
+    let outer = if outer.is_finite() {
+        outer.clamp(inner + 0.01, 1.56)
+    } else {
+        inner + 0.01
+    };
+    (range, inner, outer)
+}
+
 /// Computes the perspective shadow view-projection matrix for a [`LightType::Spot`] light.
 pub fn compute_spot_light_vp(light: &Light) -> Mat4 {
     let (range, outer_angle_rad) = match light.light_type {
         LightType::Spot {
             range,
+            inner_angle_rad,
             outer_angle_rad,
-            ..
-        } => (range.max(0.5), outer_angle_rad.clamp(0.08, 1.52)),
+        } => {
+            let (range, _, outer) = spot_parameters(range, inner_angle_rad, outer_angle_rad);
+            (range.max(0.5), outer.clamp(0.08, 1.52))
+        }
         _ => (20.0, 0.785),
     };
     let dir = light.direction.normalize_or_zero();
@@ -404,9 +428,9 @@ impl LightArrayUniform {
                     inner_angle_rad,
                     outer_angle_rad,
                 } => {
-                    let inner = inner_angle_rad.clamp(0.01, 1.5).cos();
-                    let outer = outer_angle_rad.clamp(inner_angle_rad + 0.01, 1.56).cos();
-                    (2.0, range.max(0.1), inner, outer)
+                    let (range, inner, outer) =
+                        spot_parameters(range, inner_angle_rad, outer_angle_rad);
+                    (2.0, range, inner.cos(), outer.cos())
                 }
             };
             entries[count] = GpuLight {

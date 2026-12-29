@@ -11,7 +11,7 @@ pub(super) fn coverage_enabled() -> bool {
     cfg!(target_os = "android")
         && matches!(
             option_env!("OGRE_ANDROID_VULKAN_COVERAGE"),
-            Some("1" | "portable")
+            Some("1" | "portable" | "fused")
         )
 }
 
@@ -72,56 +72,7 @@ pub(super) fn single_submit(mode: Option<&str>, offscreen: bool) -> bool {
     }
 }
 
-pub(super) struct Capture {
-    target: wgpu::Texture,
-    pub view: wgpu::TextureView,
-    pub snapshot: wgpu::Texture,
-}
-
-impl Capture {
-    pub fn new(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> Self {
-        let texture = |usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Vulkan offscreen frame"),
-                size: wgpu::Extent3d {
-                    width: config.width,
-                    height: config.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: config.format,
-                usage,
-                view_formats: &[],
-            })
-        };
-        let target =
-            texture(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
-        let view = target.create_view(&Default::default());
-        let snapshot = texture(
-            wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        Self {
-            target,
-            view,
-            snapshot,
-        }
-    }
-
-    pub fn copy(&self, encoder: &mut wgpu::CommandEncoder) {
-        encoder.copy_texture_to_texture(
-            self.target.as_image_copy(),
-            self.snapshot.as_image_copy(),
-            self.target.size(),
-        );
-    }
-}
-
 pub(super) struct VulkanFrame {
-    pub capture: Option<Capture>,
     pub belt: StagingBelt,
     pub palettes: PaletteWrites,
     pub instances: Vec<u8>,
@@ -130,7 +81,6 @@ pub(super) struct VulkanFrame {
 impl VulkanFrame {
     pub fn new() -> Self {
         Self {
-            capture: None,
             // A crowd of 48 full joint palettes plus typical per-instance data.
             // The belt allocates lazily and grows for larger frames.
             belt: StagingBelt::new(224 * 1024),
@@ -376,72 +326,54 @@ mod tests {
             assert!(!super::single_submit(None, offscreen));
         }
     }
+}
 
-    #[test]
-    #[cfg(not(target_arch = "wasm32"))]
-    fn capture_copies_every_row_and_reuses_the_snapshot() {
-        use crate::{RenderConfig, WgpuContext};
-        let Ok(ctx) = pollster::block_on(WgpuContext::initialize(&RenderConfig::default(), None))
-        else {
-            assert!(std::env::var_os("OGRE_REQUIRE_GPU_TESTS").is_none());
-            return;
-        };
-        let size = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            width: 64,
-            height: 3,
-            present_mode: wgpu::PresentMode::Fifo,
-            alpha_mode: wgpu::CompositeAlphaMode::Auto,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        };
-        let copy = Capture::new(&ctx.device, &size);
-        let read = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: 3 * 256,
-            mapped_at_creation: false,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        });
-        for (color, expected) in [
-            (wgpu::Color::RED, [255, 0, 0, 255]),
-            (wgpu::Color::GREEN, [0, 255, 0, 255]),
-        ] {
-            let mut encoder = ctx.device.create_command_encoder(&Default::default());
-            drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &copy.view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            }));
-            copy.copy(&mut encoder);
-            encoder.copy_texture_to_buffer(
-                copy.snapshot.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &read,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(256),
-                        rows_per_image: Some(3),
-                    },
-                },
-                copy.snapshot.size(),
-            );
-            ctx.queue.submit([encoder.finish()]);
-            read.slice(..)
-                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
-            ctx.device.poll(wgpu::Maintain::Wait);
-            assert!(read
-                .slice(..)
-                .get_mapped_range()
-                .chunks_exact(4)
-                .all(|p| p == expected));
-            read.unmap();
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::properties::config())]
+
+        #[test]
+        fn transient_timeout_retries_at_most_once(first in 0u8..5, second in 0u8..5) {
+            use wgpu::SurfaceError::{Lost, OutOfMemory, Outdated, Timeout};
+            let result = |i: u8| match i {
+                0 => Ok(1), 1 => Err(Timeout), 2 => Err(Lost), 3 => Err(Outdated), _ => Err(OutOfMemory),
+            };
+            let mut attempts = 0;
+            let actual = acquire(|| {
+                attempts += 1;
+                result(if attempts == 1 { first } else { second })
+            });
+            prop_assert_eq!(actual, result(if first == 1 { second } else { first }));
+            prop_assert_eq!(attempts, if first == 1 { 2 } else { 1 });
+        }
+
+        #[test]
+        fn sparse_palette_flush_replays_queued_edits_without_stale_bytes(
+            edits in prop::collection::vec((1usize..50, any::<[u8; 4]>(), 0u8..8), 1..100)
+        ) {
+            const STRIDE: usize = 16;
+            let mut staged = [0xa5; 50 * STRIDE];
+            let mut device = staged;
+            let mut expected = staged;
+            let mut writes = PaletteWrites::default();
+            for (slot, bytes, action) in edits {
+                writes.stage(&mut staged, STRIDE, slot, &bytes);
+                expected[slot * STRIDE..slot * STRIDE + 4].copy_from_slice(&bytes);
+                if action == 0 {
+                    writes.reset();
+                    device = staged;
+                } else if action == 1 {
+                    writes.flush(STRIDE, 4, |span| device[span.clone()].copy_from_slice(&staged[span]));
+                    prop_assert_eq!(device, expected);
+                }
+            }
+            writes.flush(STRIDE, 4, |span| device[span.clone()].copy_from_slice(&staged[span]));
+            prop_assert_eq!(device, expected);
+            writes.flush(STRIDE, 4, |_| panic!("unchanged data flushed twice"));
         }
     }
 }

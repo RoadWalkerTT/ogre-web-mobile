@@ -1,3 +1,6 @@
+mod instances;
+mod visibility;
+
 use crate::camera::{Camera, CameraHandle, ProjectionType};
 use crate::entity::{Entity, EntityHandle, LodLevel, MaterialId, MeshId};
 use crate::error::CoreError;
@@ -42,6 +45,8 @@ pub struct SceneManager {
     nodes: TransformStorage,
     entities: Vec<Option<Entity>>,
     entity_generations: Vec<u32>,
+    // Keep optional query metadata outside the hot renderable extraction path.
+    queries: std::collections::HashMap<EntityHandle, (u32, String)>,
     cameras: Vec<Option<Camera>>,
     camera_generations: Vec<u32>,
     // None retains the initial fallback. Some(empty) explicitly disables direct light.
@@ -50,6 +55,7 @@ pub struct SceneManager {
     active_camera: Option<CameraHandle>,
     frustum_culling_enabled: bool,
     last_culling_stats: CullingStats,
+    visibility_index: visibility::VisibilityIndex,
 }
 
 impl SceneManager {
@@ -59,6 +65,7 @@ impl SceneManager {
             nodes: TransformStorage::new(),
             entities: Vec::new(),
             entity_generations: Vec::new(),
+            queries: std::collections::HashMap::new(),
             cameras: Vec::new(),
             camera_generations: Vec::new(),
             lights: None,
@@ -66,6 +73,7 @@ impl SceneManager {
             active_camera: None,
             frustum_culling_enabled: true,
             last_culling_stats: CullingStats::default(),
+            visibility_index: visibility::VisibilityIndex::default(),
         }
     }
 
@@ -109,6 +117,7 @@ impl SceneManager {
     /// those nodes while leaving sibling subtrees intact.
     pub fn destroy_node_subtree(&mut self, root: NodeHandle) -> Result<usize, CoreError> {
         let destroyed = self.nodes.destroy_subtree(root)?;
+        self.visibility_index.invalidate();
         let destroyed_set: std::collections::HashSet<NodeHandle> =
             destroyed.iter().copied().collect();
         for (idx, slot) in self.entities.iter_mut().enumerate() {
@@ -117,6 +126,8 @@ impl SceneManager {
                 .and_then(|e| e.attached_node)
                 .is_some_and(|n| destroyed_set.contains(&n));
             if should_remove {
+                self.queries
+                    .remove(&EntityHandle::new(idx as u32, self.entity_generations[idx]));
                 *slot = None;
                 self.entity_generations[idx] = self.entity_generations[idx].wrapping_add(1);
             }
@@ -153,7 +164,36 @@ impl SceneManager {
             cast_shadows: true,
         }));
         self.entity_generations.push(0);
+        self.visibility_index.invalidate();
         EntityHandle::new(index, 0)
+    }
+
+    /// Assign a query layer mask and optional caller ID. A zero mask excludes
+    /// the object from picking without changing visibility or shadows.
+    pub fn set_entity_query(&mut self, handle: EntityHandle, mask: u32, id: String) -> bool {
+        if self.entity_query(handle).is_none() {
+            return false;
+        }
+        if mask == 1 && id.is_empty() {
+            self.queries.remove(&handle);
+        } else {
+            self.queries.insert(handle, (mask, id));
+        }
+        true
+    }
+
+    /// Returns (name, query mask, application ID) for a live entity.
+    pub fn entity_query(&self, handle: EntityHandle) -> Option<(&str, u32, &str)> {
+        let i = handle.index() as usize;
+        if self.entity_generations.get(i) != Some(&handle.generation()) {
+            return None;
+        }
+        let e = self.entities.get(i)?.as_ref()?;
+        let (mask, id) = self
+            .queries
+            .get(&handle)
+            .map_or((1, ""), |(mask, id)| (*mask, id.as_str()));
+        Some((&e.name, mask, id))
     }
 
     pub fn set_entity_material(
@@ -165,6 +205,7 @@ impl SceneManager {
         if idx < self.entities.len() && self.entity_generations[idx] == entity.generation() {
             if let Some(ent) = &mut self.entities[idx] {
                 ent.material_id = material_id;
+                self.visibility_index.invalidate();
                 return Ok(());
             }
         }
@@ -184,6 +225,7 @@ impl SceneManager {
         if idx < self.entities.len() && self.entity_generations[idx] == entity.generation() {
             if let Some(ent) = &mut self.entities[idx] {
                 ent.skin_index = skin_index;
+                self.visibility_index.invalidate();
                 return Ok(());
             }
         }
@@ -203,6 +245,7 @@ impl SceneManager {
         if idx < self.entities.len() && self.entity_generations[idx] == entity.generation() {
             if let Some(ent) = &mut self.entities[idx] {
                 ent.cast_shadows = cast_shadows;
+                self.visibility_index.invalidate();
                 return Ok(());
             }
         }
@@ -223,6 +266,7 @@ impl SceneManager {
         if idx < self.entities.len() && self.entity_generations[idx] == entity.generation() {
             if let Some(ent) = &mut self.entities[idx] {
                 ent.lod_levels = levels;
+                self.visibility_index.invalidate();
                 return Ok(());
             }
         }
@@ -255,6 +299,7 @@ impl SceneManager {
         }
         if let Some(ent) = &mut self.entities[idx] {
             ent.attached_node = Some(node);
+            self.visibility_index.invalidate();
         }
         Ok(())
     }
@@ -497,30 +542,11 @@ impl SceneManager {
             };
             total += 1;
 
-            if let Some(ref f) = frustum {
-                let world_aabb = entity.local_bounds.transform(world_matrix);
-                if !f.intersects_aabb(&world_aabb) {
-                    culled += 1;
-                    continue;
-                }
-            }
-
-            let resolved_mesh = if !entity.lod_levels.is_empty() {
-                if let Some(cp) = cam_pos {
-                    let world_pos = world_matrix.transform_point3(Vec3::ZERO);
-                    let dist = cp.distance(world_pos);
-                    entity
-                        .lod_levels
-                        .iter()
-                        .find(|lvl| dist <= lvl.max_distance)
-                        .or_else(|| entity.lod_levels.last())
-                        .map(|lvl| lvl.mesh_id)
-                        .unwrap_or(entity.mesh_id)
-                } else {
-                    entity.mesh_id
-                }
-            } else {
-                entity.mesh_id
+            let Some(resolved_mesh) =
+                visibility::visible_mesh(entity, world_matrix, frustum.as_ref(), cam_pos)
+            else {
+                culled += 1;
+                continue;
             };
 
             out.push(RenderableInstance {
@@ -559,6 +585,14 @@ impl SceneManager {
             let Ok(world_matrix) = self.nodes.world_matrix(node) else {
                 continue;
             };
+            let handle = EntityHandle::new(idx as u32, self.entity_generations[idx]);
+            if self
+                .queries
+                .get(&handle)
+                .is_some_and(|(mask, _)| *mask == 0)
+            {
+                continue;
+            }
             let world_aabb = entity.local_bounds.transform(world_matrix);
             if let Some(dist) = ray.intersect_aabb(&world_aabb) {
                 let closer = best.as_ref().is_none_or(|b| dist < b.distance);

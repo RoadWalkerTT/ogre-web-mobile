@@ -560,3 +560,6 @@ mod tests {
         assert!(world.raycast(Vec3::ZERO, Vec3::ZERO, 10.0).is_none());
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod properties;

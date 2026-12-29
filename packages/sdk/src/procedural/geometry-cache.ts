@@ -1,5 +1,5 @@
 import { Vector2, Matrix4 } from "./math.js";
-import { Mesh, SkinnedMesh } from "./scene.js";
+import { Mesh, SkinnedMesh, type Skeleton } from "./scene.js";
 import { Material, Texture, MirroredRepeatWrapping } from "./surface.js";
 import { BufferGeometry, BufferAttribute, DynamicDrawUsage } from "./geometry.js";
 import type { RenderDevice } from "./render-device.js";
@@ -24,6 +24,27 @@ function snapshot(g: BufferGeometry) {
   };
 }
 type Snapshot = ReturnType<typeof snapshot>;
+// Shared characters reference the same streams dozens of times per frame.
+// Compare in place on a cache hit, without allocating another set of stamps.
+function matches(stored: AttributeStamp, attr?: BufferAttribute | null): boolean {
+  return stored?.attribute === (attr ?? undefined) && stored?.usage === attr?.usage &&
+    stored?.version === attr?.version;
+}
+function current(s: Snapshot, g: BufferGeometry): boolean {
+  const { position, normal, uv, color, skinIndex, skinWeight } = g.attributes;
+  const { position: ps, normal: ns } = g.morphAttributes;
+  if (s.geometry !== g || s.relative !== g.morphTargetsRelative ||
+      s.hasMorph !== !!ps || s.morphCount !== (ps?.length ?? 0) ||
+      s.other.length !== 5 + s.morphCount + (ns?.length ?? 0) ||
+      !matches(s.pos, position) || !matches(s.normal, normal) ||
+      !matches(s.other[0], uv) || !matches(s.other[1], color) ||
+      !matches(s.other[2], skinIndex) || !matches(s.other[3], skinWeight) || !matches(s.other[4], g.index))
+    return false;
+  let i = 5;
+  if (ps) for (const shape of ps) if (!matches(s.other[i++], shape)) return false;
+  if (ns) for (const shape of ns) if (!matches(s.other[i++], shape)) return false;
+  return true;
+}
 function sameTopology(a: Snapshot, b: Snapshot): boolean {
   return a.geometry === b.geometry && a.morphCount === b.morphCount && a.hasMorph === b.hasMorph &&
     a.relative === b.relative && a.other.length === b.other.length &&
@@ -88,6 +109,12 @@ function upload(api: RenderDevice, g: BufferGeometry, map: Texture | null | unde
   return api.mesh(vertices, indices, !!slot, dynamic, true);
 }
 
+const identity = new Matrix4();
+function matricesEqual(a: Matrix4, b: Matrix4): boolean {
+  for (let i = 0; i < 16; i++) if (a.elements[i] !== b.elements[i]) return false;
+  return true;
+}
+
 export class GeometryCache {
   private meshes = new WeakMap<Mesh | BufferGeometry, Map<string, Resident>>();
   private transforms = new WeakMap<Texture, { version: number; key: string }>();
@@ -105,15 +132,80 @@ export class GeometryCache {
   private uploads = 0;
   private bones = new Float32Array(64 * 16);
   private local = new Matrix4();
-  private slots = 0;
+  private counts = new Uint8Array(256);
+  private links = new Uint16Array(256);
+  private owners: SkinnedMesh[] = [];
+  private rigs = new Map<Skeleton, number>();
+  private used = 0;
   constructor(private api: RenderDevice) {}
+
+  // Slots live for just one draw list. A character may enter or leave the
+  // view without consuming a permanent palette. Discard aborted frames too.
+  beginFrame(): void {
+    this.owners.length = this.used = 0;
+    this.rigs.clear();
+  }
+
+  private pose(mesh: SkinnedMesh): number {
+    const rig = mesh.skeleton;
+    const { bones, boneInverses } = rig;
+    if (!bones.length || bones.length > 64 || bones.length !== boneInverses.length)
+      throw new RangeError("Expected 1–64 joints per skin and matching inverse bind matrices");
+    // A body and its gear may share the pose, but matching bone names alone
+    // never justify sharing. Check the exact rig and both mesh transforms.
+    const head = this.rigs.get(rig) ?? 0;
+    for (let slot = head; slot; slot = this.links[slot - 1]!) {
+      const other = this.owners[slot - 1]!;
+      if (matricesEqual(mesh.bindMatrix, other.bindMatrix) &&
+          matricesEqual(mesh.bindMatrixInverse, other.bindMatrixInverse)) return slot;
+    }
+    if (this.owners.length >= this.counts.length) throw new RangeError("Skin palette limit reached");
+    const slot = this.owners.push(mesh);
+    this.links[slot - 1] = head;
+    this.rigs.set(rig, slot);
+    this.counts[slot - 1] = bones.length;
+    const end = this.used + bones.length * 16;
+    if (end > this.bones.length) {
+      const next = new Float32Array(this.bones.length * 2);
+      next.set(this.bones);
+      this.bones = next;
+    }
+    const rest = !matricesEqual(mesh.bindMatrix, identity);
+    for (let i = 0; i < bones.length; i++) {
+      this.local.multiplyMatrices(mesh.bindMatrixInverse, bones[i]!.matrixWorld).multiply(boneInverses[i]!);
+      if (rest) this.local.multiply(mesh.bindMatrix);
+      this.local.toArray(this.bones, this.used + 16 * i);
+    }
+    this.used = end;
+    return slot;
+  }
+
+  flushSkins(): void {
+    const count = this.owners.length;
+    if (!count) return;
+    try {
+      if (this.api.skin_batch) {
+        this.api.skin_batch(this.counts.subarray(0, count), this.bones.subarray(0, this.used));
+      } else {
+        let start = 0;
+        for (let i = 0; i < count; i++) {
+          const end = start + this.counts[i]! * 16;
+          this.api.skin(i + 1, this.bones.subarray(start, end));
+          start = end;
+        }
+      }
+    } finally {
+      this.beginFrame();
+    }
+  }
 
   get(mesh: Mesh, mat: Material): Resident {
     const g = mesh.geometry,
       pos = g.attributes.position as BufferAttribute;
     const isSkinned = mesh instanceof SkinnedMesh;
     // Each animated mesh has its own pose. Immutable geometry shares its upload.
-    const key = g.morphAttributes.position || isSkinned ? mesh : g;
+    const dynamic = pos?.usage === DynamicDrawUsage || g.attributes.normal?.usage === DynamicDrawUsage;
+    const key = g.morphAttributes.position || (isSkinned && dynamic) ? mesh : g;
     const maps = [mat.map, mat.normalMap, mat.ormMap, mat.roughnessMap, mat.emissiveMap].filter(
       (t): t is Texture => t != null,
     );
@@ -128,9 +220,9 @@ export class GeometryCache {
     }
     let variants = this.meshes.get(key);
     let record = variants?.get(layout);
-    const next = snapshot(g);
+    const next = record && current(record.snapshot, g) ? record.snapshot : snapshot(g);
     if (!pos) throw new Error("Mesh requires positions");
-    if (record && !unchanged(record.snapshot, next) &&
+    if (record && record.snapshot !== next &&
         !next.hasMorph && sameTopology(record.snapshot, next) &&
         sameLayout(record.snapshot.pos, next.pos) && sameLayout(record.snapshot.normal, next.normal) &&
         (pos.usage === DynamicDrawUsage || g.attributes.normal?.usage === DynamicDrawUsage)) {
@@ -138,15 +230,13 @@ export class GeometryCache {
       this.api.update(record.id, 0, xyz(pos, pos.count, false), xyz(g.attributes.normal, pos.count, true));
       record.snapshot = next;
     }
-    if (!record || !unchanged(record.snapshot, next)) {
-      if (isSkinned && !record && this.slots >= 256)
-        throw new RangeError("Skin palette limit reached");
+    if (!record || record.snapshot !== next) {
       if (isSkinned) {
         const { bones } = mesh.skeleton;
         if (!bones.length || bones.length > 64)
           throw new RangeError("Expected 1–64 joints per skin");
       }
-      const slot = isSkinned ? (record?.slot ?? this.slots + 1) : 0;
+      const slot = Number(isSkinned);
       let sources = this.sources.get(g);
       const previousSource = sources?.get(layout);
       const source = previousSource && unchanged(previousSource.snapshot, next) ? previousSource : undefined;
@@ -167,24 +257,14 @@ export class GeometryCache {
         if (!sources) this.sources.set(g, (sources = new Map()));
         sources.set(layout, { id, snapshot: next });
       }
-      if (isSkinned && !record) this.slots = slot;
       record = { id, snapshot: next, slot };
       if (!variants) this.meshes.set(key, (variants = new Map()));
       variants.set(layout, record);
     }
     if (g.morphAttributes.position) this.api.morph(record.id, mesh.morphTargetInfluences!);
-    if (mesh instanceof SkinnedMesh) {
-      const { bones, boneInverses } = mesh.skeleton;
-      if (!bones.length || bones.length > 64) throw new RangeError("Expected 1–64 joints per skin");
-      for (let i = 0; i < bones.length; i++) {
-        this.local
-          .multiplyMatrices(mesh.bindMatrixInverse, bones[i]!.matrixWorld)
-          .multiply(boneInverses[i]!)
-          .multiply(mesh.bindMatrix)
-          .toArray(this.bones, 16 * i);
-      }
-      this.api.skin(record.slot, this.bones.subarray(0, bones.length * 16));
-    }
+    // Capture the slot immediately in the caller's draw row. A static mesh
+    // ID may appear later with another rig and a different frame-local slot.
+    if (mesh instanceof SkinnedMesh) record.slot = this.pose(mesh);
     return record;
   }
 }

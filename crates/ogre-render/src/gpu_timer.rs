@@ -1,5 +1,5 @@
-//! Nonblocking GPU stage timings. All query writes happen at
-//! pass boundaries, using only the portable TIMESTAMP_QUERY feature.
+//! Nonblocking GPU stage timings. Android Vulkan can timestamp the encoder
+//! immediately before compute. All other boundaries use portable pass writes.
 use std::sync::{
     atomic::{AtomicU8, Ordering},
     Arc,
@@ -93,7 +93,13 @@ impl Layout {
             Some(ticks) => Some(Some(span(ticks)?)),
             None => Some(None),
         };
-        let main = pair(RenderStage::Scene as usize)?;
+        // A retained rigid frame encodes only the final composite. Keep its
+        // actual timestamp and do not carry over any earlier scene samples.
+        let main = match pair(RenderStage::Scene as usize) {
+            Some(main) => main,
+            None if self.size() == 16 && pair(RenderStage::Post as usize).is_some() => (0, 0),
+            None => return None,
+        };
         let start = pair(VISIBILITY).map_or(main.0, |v| v.0);
         let pre_skin = optional(PRE_SKIN)?;
         Some(GpuProfile {
@@ -125,14 +131,29 @@ pub(crate) struct GpuTimer {
     resolve: wgpu::Buffer,
     slots: [Readback; 3],
     period_ns: f64,
+    encoder_compute_start: bool,
     frame: u64,
     latest: Option<GpuProfile>,
     skipped: u64,
 }
 
 impl GpuTimer {
+    /// Encoder writes are optional and require the base query capability.
+    pub fn features(available: wgpu::Features, android_vulkan: bool) -> wgpu::Features {
+        let base = available & wgpu::Features::TIMESTAMP_QUERY;
+        if android_vulkan && !base.is_empty() {
+            base | (available & wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+        } else {
+            base
+        }
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
         if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let period_ns = f64::from(queue.get_timestamp_period());
+        if !period_ns.is_finite() || period_ns <= 0. {
             return None;
         }
         let buffer = |label, usage| {
@@ -162,7 +183,10 @@ impl GpuTimer {
                 frame: 0,
                 layout: Layout::default(),
             }),
-            period_ns: f64::from(queue.get_timestamp_period()),
+            period_ns,
+            encoder_compute_start: device
+                .features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
             frame: 0,
             latest: None,
             skipped: 0,
@@ -216,6 +240,7 @@ impl GpuTimer {
         Some(Recording {
             queries: &self.queries,
             resolve: &self.resolve,
+            encoder_compute_start: self.encoder_compute_start,
             slot,
         })
     }
@@ -225,6 +250,7 @@ pub(crate) struct Recording<'a> {
     queries: &'a wgpu::QuerySet,
     resolve: &'a wgpu::Buffer,
     slot: &'a mut Readback,
+    encoder_compute_start: bool,
 }
 
 impl<'a> Recording<'a> {
@@ -237,20 +263,41 @@ impl<'a> Recording<'a> {
         }
     }
 
-    pub fn pre_skin(&mut self) -> wgpu::ComputePassTimestampWrites<'a> {
-        self.compute(PRE_SKIN)
+    pub fn pre_skin(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> wgpu::ComputePassTimestampWrites<'a> {
+        self.compute(encoder, PRE_SKIN)
     }
 
     #[cfg(any(target_os = "android", test))]
-    pub fn visibility(&mut self) -> wgpu::ComputePassTimestampWrites<'a> {
-        self.compute(VISIBILITY)
+    pub fn visibility(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> wgpu::ComputePassTimestampWrites<'a> {
+        self.compute(encoder, VISIBILITY)
     }
 
-    fn compute(&mut self, stage: usize) -> wgpu::ComputePassTimestampWrites<'a> {
+    fn compute(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        stage: usize,
+    ) -> wgpu::ComputePassTimestampWrites<'a> {
         let index = self.slot.layout.allocate(stage);
+        // Android GFXStream can collapse both compute pass timestamps onto
+        // the end tick, hiding the dispatch in the gap after the prior pass.
+        // Moving only the start write out of the pass retains the query pair
+        // without an extra pass, queue submission or synchronization point.
+        let beginning_of_pass_write_index =
+            if cfg!(any(target_os = "android", test)) && self.encoder_compute_start {
+                encoder.write_timestamp(self.queries, index);
+                None
+            } else {
+                Some(index)
+            };
         wgpu::ComputePassTimestampWrites {
             query_set: self.queries,
-            beginning_of_pass_write_index: Some(index),
+            beginning_of_pass_write_index,
             end_of_pass_write_index: Some(index + 1),
         }
     }
@@ -289,6 +336,17 @@ impl<'a> Recording<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_start_requires_both_features_on_android_vulkan() {
+        let base = wgpu::Features::TIMESTAMP_QUERY;
+        let encoder = wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        assert_eq!(GpuTimer::features(base | encoder, true), base | encoder);
+        assert_eq!(GpuTimer::features(base | encoder, false), base);
+        assert_eq!(GpuTimer::features(base, true), base);
+        assert!(GpuTimer::features(encoder, true).is_empty());
+        assert!(GpuTimer::features(wgpu::Features::empty(), false).is_empty());
+    }
 
     #[test]
     fn optional_passes_and_period_conversion() {
@@ -331,6 +389,19 @@ mod tests {
     }
 
     #[test]
+    fn retained_frame_has_only_compositor_time() {
+        let mut layout = Layout::default();
+        layout.allocate(RenderStage::Post as usize);
+        let bytes = [3_u64, 5].map(u64::to_le_bytes);
+        let sample = layout.decode(4, bytes.as_flattened(), 1e6).unwrap();
+        assert_eq!(sample.times.scene_ms, 0.);
+        assert_eq!(sample.main_ms, 0.);
+        assert_eq!(sample.times.post_ms, 2.);
+        assert_eq!(sample.bloom_ms, None);
+        assert_eq!(sample.times.shadow_ms, 0.);
+    }
+
+    #[test]
     fn bloom_without_shadows_uses_a_contiguous_query_range() {
         let mut layout = Layout::default();
         for (stage, index) in [
@@ -358,7 +429,10 @@ mod tests {
             eprintln!("GPU timing integration skipped: no adapter");
             return;
         };
-        let available = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+        let available = GpuTimer::features(
+            adapter.features(),
+            adapter.get_info().backend == wgpu::Backend::Vulkan,
+        );
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 required_features: available,
@@ -403,9 +477,10 @@ mod tests {
             let mut encoder = device.create_command_encoder(&Default::default());
             let mut timing = timer.begin().unwrap();
             if frame == 2 {
+                let stamps = timing.pre_skin(&mut encoder);
                 let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: None,
-                    timestamp_writes: Some(timing.pre_skin()),
+                    timestamp_writes: Some(stamps),
                 });
             }
             for stage in [
@@ -418,9 +493,10 @@ mod tests {
                     continue;
                 }
                 if matches!(stage, RenderStage::Scene) && frame == 2 {
+                    let stamps = timing.visibility(&mut encoder);
                     let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: None,
-                        timestamp_writes: Some(timing.visibility()),
+                        timestamp_writes: Some(stamps),
                     });
                 }
                 if frame > 3 && matches!(stage, RenderStage::Shadow) {

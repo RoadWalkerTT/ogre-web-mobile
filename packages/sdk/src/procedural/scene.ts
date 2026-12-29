@@ -5,6 +5,12 @@ import { Color, type ColorValue, Material, SpriteMaterial } from "./surface.js";
 const MAX_SCENE_NODES = 65_536;
 const MAX_SCENE_DEPTH = 16_384;
 
+// The common path only needs two depth stacks. A visitor can start another
+// traversal, so nested walks use their own state without touching outer marks.
+let walking = false;
+const ancestors: Spatial[] = [];
+const indices: number[] = [];
+
 /** A pose in a parent-relative coordinate system. Hidden joints still contribute to skins. */
 export class Spatial {
   name = "";
@@ -23,6 +29,7 @@ export class Spatial {
   renderOrder = 0;
   userData: Record<string, unknown> = {};
   worldVersion = 0;
+  #walkMark?: object;
   private dirty = true;
   private parentVersion = -1;
   private sx = NaN;
@@ -67,26 +74,45 @@ export class Spatial {
   removeFromParent(): this { this.parent?.remove(this); return this; }
 
   private walk(visit: (node: Spatial) => void, visibleOnly = false): void {
-    // Iterator frames keep memory proportional to depth, not sibling count.
-    const seen = new Set<Spatial>();
-    const stack: { node: Spatial; next: number }[] = [{ node: this, next: -1 }];
-    while (stack.length) {
-      const frame = stack[stack.length - 1]!, node = frame.node;
-      if (frame.next === -1) {
-        if (seen.has(node)) throw new Error("Cyclic or shared scene hierarchy");
-        if (seen.size >= MAX_SCENE_NODES || stack.length > MAX_SCENE_DEPTH)
+    const nested = walking;
+    const parents = nested ? [] : ancestors;
+    const next = nested ? [] : indices;
+    const seen = nested ? new Set<Spatial>() : null;
+    const token = {};
+    let count = 0;
+    let depth = 0;
+    let node: Spatial = this;
+    walking = true;
+    try {
+      for (;;) {
+        if (seen ? seen.has(node) : node.#walkMark === token)
+          throw new Error("Cyclic or shared scene hierarchy");
+        if (++count > MAX_SCENE_NODES || depth >= MAX_SCENE_DEPTH)
           throw new RangeError("Scene hierarchy limit");
-        seen.add(node);
-        if (visibleOnly && !node.visible) { stack.pop(); continue; }
-        visit(node);
-        frame.next = 0;
+        if (seen) seen.add(node);
+        else node.#walkMark = token;
+        if (!visibleOnly || node.visible) {
+          visit(node);
+          if (node.children.length) {
+            parents[depth] = node;
+            next[depth++] = 0;
+          }
+        }
+        // A visitor may shorten an ancestor's child list. Inspect live
+        // lengths on ascent, just as on descent.
+        while (depth && next[depth - 1]! >= parents[depth - 1]!.children.length) depth--;
+        if (!depth) return;
+        const parent = parents[depth - 1]!;
+        const i = next[depth - 1]!;
+        next[depth - 1] = i + 1;
+        node = parent.children[i]!;
+        if (node.parent !== parent) throw new Error("Invalid scene parent");
       }
-      if (frame.next === node.children.length) { stack.pop(); continue; }
-      // A visitor may remove children; do not access beyond the current length.
-      if (frame.next > node.children.length) { stack.pop(); continue; }
-      const child = node.children[frame.next++]!;
-      if (child.parent !== node) throw new Error("Invalid scene parent");
-      stack.push({ node: child, next: -1 });
+    } finally {
+      walking = nested;
+      // Do not retain user scenes between frames, including on a thrown visit.
+      parents.length = 0;
+      next.length = 0;
     }
   }
 

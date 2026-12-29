@@ -21,7 +21,19 @@ fn vs_animated(@builtin(vertex_index) encoded: u32, @builtin(instance_index) ins
     // are capped at 2^20 vertices. Ordinary indices have zero high bits.
     let vertex = encoded & 0xfffffu;
     let id = instance + (encoded >> 20u);
-    let base = actors[id].offsets;
+    return project_actor(vertex, id, actors[id].offsets);
+}
+
+// The fixed-function fetch uses the same actor buffer as the paint shader.
+// Ordinary indices never need an actor mask or a storage read for offsets.
+@vertex
+fn vs_animated_instances(@builtin(vertex_index) vertex: u32,
+                         @builtin(instance_index) id: u32,
+                         @location(0) base: vec4<u32>) -> ActorVarying {
+    return project_actor(vertex, id, base);
+}
+
+fn project_actor(vertex: u32, id: u32, base: vec4<u32>) -> ActorVarying {
     let p = poses[base.x + vertex];
     let n = poses[base.y + vertex];
     let a = poses[base.z + vertex];

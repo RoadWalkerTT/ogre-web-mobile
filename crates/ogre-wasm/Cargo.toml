@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = []
 webgl = ["ogre-render/webgl"]
+native-shadow-batch = ["ogre-render/native-shadow-batch"]
 
 [dependencies]
 ogre-assets = { version = "1.3.0", path = "../ogre-assets" }
@@ -22,6 +23,11 @@ wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = ["HtmlCanvasElement", "OffscreenCanvas"] }
 
+# The web SDK uses the narrower upload path. Native replay builds keep
+# independent control so benchmarks can isolate this feature.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ogre-render = { version = "1.3.0", path = "../ogre-render", features = ["compact-indices"] }
+
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = [
     "-Oz",
@@ -29,3 +35,6 @@ wasm-opt = [
     "--enable-bulk-memory-opt",
     "--enable-nontrapping-float-to-int",
 ]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest.workspace = true

@@ -1,4 +1,6 @@
+mod managed_mesh;
 mod mesh_renderer;
+mod screen;
 pub use mesh_renderer::MeshRenderer;
 
 use ogre_assets::{
@@ -33,6 +35,25 @@ const BUILTIN_MATERIAL_COUNT: usize = 1;
 /// Number of permanent built-in textures (`[0] = Checker`, `[1] = Normal`).
 const BUILTIN_TEXTURE_COUNT: usize = 2;
 
+// Both WASM clients expose the same extended record. Keep the existing
+// five-value exports intact. Missing passes use -1, distinct from a
+// recorded duration below timestamp resolution.
+fn profile_values(sample: ogre_render::GpuProfile) -> Vec<f64> {
+    let t = sample.times;
+    vec![
+        t.frame as f64,
+        t.pre_skin_ms,
+        t.shadow_ms,
+        t.scene_ms,
+        t.post_ms,
+        sample.main_ms,
+        sample.visibility_ms.unwrap_or(-1.),
+        sample.bloom_ms.unwrap_or(-1.),
+        u8::from(sample.pre_skin_recorded) as f64,
+        sample.skipped_frames as f64,
+    ]
+}
+
 struct GltfImportRecord {
     nodes: Vec<NodeHandle>,
     meshes: Vec<(u32, usize)>,
@@ -49,6 +70,7 @@ pub struct WasmOgreEngine {
     scene: SceneManager,
     meshes: Vec<MeshData>,
     mesh_alive: Vec<bool>,
+    managed_meshes: HashSet<u32>,
     materials: Vec<PbrMaterial>,
     material_alive: Vec<bool>,
     textures: Vec<TextureData>,
@@ -67,6 +89,8 @@ pub struct WasmOgreEngine {
     particles: Vec<(ParticleSystem, u32)>,
     physics: SimplePhysicsWorld,
     render_queue: RenderQueue,
+    pick_frame: Option<screen::Frame>,
+    changed_rows: Vec<(usize, ogre_core::Mat4)>,
     renderer: Option<PbrRenderer>,
     compositor: CompositorConfig,
     last_stats: FrameRenderStats,
@@ -217,6 +241,7 @@ impl WasmOgreEngine {
         Self {
             scene,
             mesh_alive: vec![true; meshes.len()],
+            managed_meshes: HashSet::new(),
             meshes,
             material_alive: vec![true; materials.len()],
             materials,
@@ -236,6 +261,8 @@ impl WasmOgreEngine {
             particles: Vec::new(),
             physics: SimplePhysicsWorld::default(),
             render_queue: RenderQueue::new(),
+            pick_frame: None,
+            changed_rows: Vec::new(),
             renderer,
             compositor: CompositorConfig::default(),
             last_stats: FrameRenderStats::default(),
@@ -396,6 +423,74 @@ impl WasmOgreEngine {
             .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
+    /// Sparse property columns keyed by generational entity handles. An
+    /// empty column leaves the corresponding property unchanged.
+    pub fn update_instances(
+        &mut self,
+        handles: &[u64],
+        transforms: &[f32],
+        euler: bool,
+        materials: &[u32],
+        visibility: &[u8],
+    ) -> Result<u32, JsValue> {
+        if materials
+            .iter()
+            .any(|&id| self.material_alive.get(id as usize) != Some(&true))
+        {
+            return Err(JsValue::from_str("invalid or released instance material"));
+        }
+        self.scene
+            .update_instances(handles, transforms, euler, materials, visibility)
+            .map(|count| count as u32)
+            .map_err(JsValue::from_str)
+    }
+
+    /// Changed draw rows, actual instance buffer bytes and GPU write calls.
+    pub fn instance_upload_stats(&self) -> Vec<u32> {
+        self.renderer
+            .as_ref()
+            .and_then(PbrRenderer::instance_upload_stats)
+            .unwrap_or_default()
+            .to_vec()
+    }
+
+    /// Enable bounded on-device relocation of byte-identical instance rows.
+    pub fn set_instance_relocation(&mut self, enabled: bool) -> bool {
+        self.renderer
+            .as_mut()
+            .is_some_and(|renderer| renderer.set_instance_relocation(enabled))
+    }
+
+    /// Rows relocated, bytes copied on-device and copy command count.
+    pub fn instance_copy_stats(&self) -> Vec<u32> {
+        self.renderer
+            .as_ref()
+            .map(PbrRenderer::instance_copy_stats)
+            .unwrap_or_default()
+            .to_vec()
+    }
+
+    /// Scalar status for hot single-component edits. Avoid a short-lived
+    /// multi-value JS result for every successful transform assignment.
+    pub fn try_set_node_component(
+        &mut self,
+        node_raw: u64,
+        column: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+    ) -> bool {
+        let node = NodeHandle::from_u64(node_raw);
+        let nodes = self.scene.nodes_mut();
+        match column {
+            0 => nodes.set_position(node, Vec3::new(x, y, z)),
+            1 => nodes.set_rotation(node, Quat::from_euler(EulerRot::YXZ, y, x, z)),
+            2 => nodes.set_scale(node, Vec3::new(x, y, z)),
+            _ => return false,
+        }
+        .is_ok()
+    }
+
     pub fn set_node_position(
         &mut self,
         node_raw: u64,
@@ -474,7 +569,19 @@ impl WasmOgreEngine {
         shift_x: f32,
         shift_y: f32,
     ) -> bool {
+        let aspect = self.width as f32 / self.height as f32;
         self.scene.active_camera_mut().is_some_and(|camera| {
+            if matches!(
+                camera.projection,
+                ogre_core::ProjectionType::Orthographic { .. }
+            ) {
+                let mut lens = ogre_core::Camera::new_perspective("", aspect);
+                if !lens.set_perspective(fov_y_radians, z_near, z_far, [shift_x, shift_y]) {
+                    return false;
+                }
+                camera.projection = lens.projection;
+                return true;
+            }
             camera.set_perspective(fov_y_radians, z_near, z_far, [shift_x, shift_y])
         })
     }
@@ -551,6 +658,43 @@ impl WasmOgreEngine {
         }
     }
 
+    pub fn set_shadow_receiver_culling(&mut self, enabled: bool) -> bool {
+        let Some(r) = &mut self.renderer else {
+            return false;
+        };
+        r.set_shadow_receiver_culling(enabled);
+        true
+    }
+
+    pub fn set_scene_reuse(&mut self, enabled: bool) -> bool {
+        let Some(r) = &mut self.renderer else {
+            return false;
+        };
+        r.set_scene_reuse(enabled);
+        true
+    }
+
+    pub fn last_scene_reused(&self) -> bool {
+        self.renderer
+            .as_ref()
+            .is_some_and(PbrRenderer::last_scene_reused)
+    }
+
+    /// 0 adaptive, 1 direct, 2 shadow cascades only, 3 main and shadow.
+    pub fn set_bundle_policy(&mut self, mode: u32) -> bool {
+        use ogre_render::pipeline::BundlePolicy;
+        let policy = match mode {
+            0 => BundlePolicy::Adaptive,
+            1 => BundlePolicy::Direct,
+            2 => BundlePolicy::Shadows,
+            3 => BundlePolicy::Full,
+            _ => return false,
+        };
+        self.renderer
+            .as_mut()
+            .is_some_and(|r| r.set_bundle_policy(policy))
+    }
+
     /// Enables or disables non-blocking GPU `TIMESTAMP_QUERY` pass profiling when supported.
     pub fn set_gpu_profiling_enabled(&mut self, enabled: bool) -> bool {
         self.renderer
@@ -573,6 +717,15 @@ impl WasmOgreEngine {
                     t.post_ms,
                 ]
             })
+    }
+
+    /// Latest GPU sample plus main, visibility, bloom, pre-skin recorded
+    /// and skipped-frame count. An empty vector indicates no sample.
+    pub fn gpu_profile(&mut self) -> Vec<f64> {
+        self.renderer
+            .as_mut()
+            .and_then(PbrRenderer::gpu_profile)
+            .map_or_else(Vec::new, profile_values)
     }
 
     /// Returns the active MSAA sample count (`1` or `4`) currently bound by the GPU renderer.
@@ -712,6 +865,11 @@ impl WasmOgreEngine {
         node_raw: u64,
     ) -> Result<u64, JsValue> {
         let node = NodeHandle::from_u64(node_raw);
+        if !self.scene.nodes().is_valid(node)
+            || self.mesh_alive.get(mesh_id as usize) != Some(&true)
+        {
+            return Err(JsValue::from_str("invalid or expired scene node or mesh"));
+        }
         let entity = self
             .scene
             .create_entity(name, MeshId(mesh_id), MaterialId(material_id));
@@ -1755,6 +1913,20 @@ impl WasmOgreEngine {
         self.height = height.max(1);
         let aspect = (self.width as f32) / (self.height as f32);
         self.scene.update_active_camera_aspect(aspect);
+        if let Some(ogre_core::ProjectionType::Orthographic {
+            left,
+            right,
+            top,
+            bottom,
+            ..
+        }) = self
+            .scene
+            .active_camera_mut()
+            .map(|cam| &mut cam.projection)
+        {
+            *right = (*top - *bottom) * 0.5 * aspect;
+            *left = -*right;
+        }
         if let Some(renderer) = &mut self.renderer {
             renderer.resize(self.width, self.height);
         }
@@ -1763,9 +1935,26 @@ impl WasmOgreEngine {
     /// Runs DOD scene graph propagation, frustum culling, instance batching, and GPU submission.
     /// Returns the number of instanced GPU draw calls submitted for this frame.
     pub fn step_frame(&mut self) -> Result<u32, JsValue> {
-        self.scene.update_scene_graph();
-        self.render_queue
-            .extract_visible_from_scene(&mut self.scene);
+        // The last presented snapshot is immutable while acquiring and
+        // submitting. Only stage edits into the queue until presentation.
+        let mut rebuilt = if let Some(frame) = self
+            .pick_frame
+            .as_ref()
+            .filter(|_| self.particles.is_empty())
+        {
+            self.scene
+                .refresh_or_collect_visible_frame(&frame.rows, &mut self.changed_rows)
+        } else {
+            self.scene.update_scene_graph();
+            Some(self.scene.collect_visible_renderables())
+        };
+        if let Some(visible) = &mut rebuilt {
+            self.render_queue.build_batches(visible);
+        } else {
+            for &(row, world) in &self.changed_rows {
+                self.render_queue.update_instance_world(row, world);
+            }
+        }
 
         // Append active DOD OGRE particle systems as single instanced GPU batches.
         for (ps, mat_id) in &self.particles {
@@ -1784,9 +1973,11 @@ impl WasmOgreEngine {
                     &self.materials,
                     &self.textures,
                 )
-                .map_err(|err| JsValue::from_str(&err.to_string()))?;
+                .map_err(|err| {
+                    self.scene.invalidate_visible_frame();
+                    JsValue::from_str(&err.to_string())
+                })?;
             self.last_stats = stats;
-            Ok(stats.draw_calls)
         } else {
             self.last_stats = FrameRenderStats {
                 draw_calls: self.render_queue.batches().len() as u32,
@@ -1794,8 +1985,23 @@ impl WasmOgreEngine {
                 culled_entities: self.scene.last_culling_stats().culled_entities as u32,
                 debug_line_count: 0,
             };
-            Ok(self.last_stats.draw_calls)
         }
+        if !self.last_frame_presented() {
+            self.scene.invalidate_visible_frame();
+        } else if let Some(visible) = rebuilt {
+            self.pick_frame = self
+                .scene
+                .active_camera()
+                .map(|camera| screen::Frame::new(camera, self.width, self.height, visible));
+            if self.particles.is_empty() {
+                self.scene.retain_visible_frame();
+            } else {
+                self.scene.invalidate_visible_frame();
+            }
+        } else if let Some(frame) = &mut self.pick_frame {
+            frame.commit_transforms(self.width, self.height, &self.changed_rows);
+        }
+        Ok(self.last_stats.draw_calls)
     }
 
     pub fn active_node_count(&self) -> u32 {
@@ -1806,6 +2012,14 @@ impl WasmOgreEngine {
         self.scene
             .nodes()
             .format_tree_summary(max_lines.clamp(1, 200) as usize)
+    }
+
+    /// False when the surface was reconfigured and no image was submitted.
+    /// A headless step is complete once the CPU scene has been evaluated.
+    pub fn last_frame_presented(&self) -> bool {
+        self.renderer
+            .as_ref()
+            .is_none_or(PbrRenderer::last_frame_presented)
     }
 
     pub fn last_draw_calls(&self) -> u32 {
@@ -1896,9 +2110,103 @@ fn escape_json_str(input: &str) -> String {
     out
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod properties;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detailed_gpu_profile_keeps_skipped_passes_distinct_from_zero_ticks() {
+        let mut engine = WasmOgreEngine::new("profile".into(), 8, 8);
+        assert!(engine.gpu_profile().is_empty());
+        let mut sample = ogre_render::GpuProfile {
+            times: ogre_render::GpuTimings {
+                frame: 7,
+                pre_skin_ms: 0.,
+                shadow_ms: 1.,
+                scene_ms: 4.,
+                post_ms: 2.,
+            },
+            main_ms: 3.,
+            visibility_ms: None,
+            bloom_ms: Some(0.),
+            pre_skin_recorded: true,
+            skipped_frames: 8,
+        };
+        assert_eq!(
+            profile_values(sample),
+            [7., 0., 1., 4., 2., 3., -1., 0., 1., 8.]
+        );
+        sample.visibility_ms = Some(1.);
+        sample.bloom_ms = None;
+        sample.pre_skin_recorded = false;
+        assert_eq!(
+            profile_values(sample),
+            [7., 0., 1., 4., 2., 3., 1., -1., 0., 8.]
+        );
+    }
+
+    #[test]
+    fn retained_rows_survive_id_gaps_skipped_submissions_and_particle_batches() {
+        let mut engine = WasmOgreEngine::new("park".into(), 640, 480);
+        let root = engine.scene.root_scene_node();
+        let mut nodes = vec![];
+        for i in 0..5 {
+            let node = engine.scene.create_scene_node(root, "part").unwrap();
+            let e = engine
+                .scene
+                .create_entity("cube", MeshId(0), MaterialId(5 - i));
+            engine.scene.attach_entity_to_node(e, node).unwrap();
+            nodes.push(node);
+        }
+        engine.scene.destroy_node_subtree(nodes[1]).unwrap();
+        engine.step_frame().unwrap();
+        let batches = engine.render_queue.batches().to_vec();
+        engine
+            .scene
+            .nodes_mut()
+            .set_position(nodes[3], Vec3::X)
+            .unwrap();
+        engine.step_frame().unwrap();
+        assert_eq!(engine.changed_rows.len(), 1);
+        assert_eq!(engine.changed_rows[0].0, 1);
+        assert_eq!(engine.render_queue.batches(), batches);
+        for (i, item) in engine.render_queue.instances().iter().enumerate() {
+            assert_eq!(item.model_col3[0], if i == 1 { 1. } else { 0. });
+        }
+        engine
+            .scene
+            .nodes_mut()
+            .set_position(nodes[3], -Vec3::X)
+            .unwrap();
+        let old = engine.pick_frame.as_ref().unwrap();
+        assert!(engine
+            .scene
+            .refresh_visible_frame(&old.rows, &mut engine.changed_rows));
+        for &(row, world) in &engine.changed_rows {
+            engine.render_queue.update_instance_world(row, world);
+        }
+        engine.scene.invalidate_visible_frame(); // acquisition skipped
+        assert_eq!(old.rows[1].world_matrix.w_axis.x, 1.);
+        engine.step_frame().unwrap();
+        assert_eq!(
+            engine.pick_frame.as_ref().unwrap().rows[1]
+                .world_matrix
+                .w_axis
+                .x,
+            -1.
+        );
+        engine.load_ogre_particle_script("particle_system Spark { quota 32 emitter Point { emission_rate 40 time_to_live 1.0 } }".into(),0.,0.,0.,0).unwrap();
+        let count = engine.step_particles(0.1);
+        assert!(count > 0);
+        for _ in 0..3 {
+            engine.step_frame().unwrap();
+            assert_eq!(engine.render_queue.instances().len(), 4 + count as usize);
+            assert_eq!(engine.pick_frame.as_ref().unwrap().rows.len(), 4);
+        }
+    }
 
     #[test]
     fn gltf_culling_and_picking_follow_vertices_away_from_the_origin() {

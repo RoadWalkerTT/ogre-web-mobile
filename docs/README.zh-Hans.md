@@ -25,4 +25,5 @@
 
 - [架构](ARCHITECTURE.zh-Hans.md) · [性能基准](BENCHMARKS.zh-Hans.md) · [发展计划](ROADMAP.zh-Hans.md) · [变更记录](../CHANGELOG.zh-Hans.md)
 - [为何采用 Rust 与 wgpu](adr/0001-rust-wgpu-core.zh-Hans.md) · [场景图与渲染管线的关系](adr/0002-hybrid-ogre-api.zh-Hans.md)
+- [动画实例的 GPU 数据布局](adr/0003-animated-instances.zh-Hans.md) · [实例更新与共享网格的生命周期](adr/0004-instance-updates.zh-Hans.md)
 - [贡献指南](../CONTRIBUTING.zh-Hans.md) · [安全策略](../SECURITY.zh-Hans.md) · [MIT 授权条款](../LICENSE)

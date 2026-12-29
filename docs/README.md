@@ -25,4 +25,5 @@
 
 - [架構](ARCHITECTURE.md) · [效能基準](BENCHMARKS.md) · [發展計畫](ROADMAP.md) · [變更紀錄](../CHANGELOG.md)
 - [為何採用 Rust 與 wgpu](adr/0001-rust-wgpu-core.md) · [場景圖與渲染管線的關係](adr/0002-hybrid-ogre-api.md)
+- [動畫實例的 GPU 資料配置](adr/0003-animated-instances.md) · [實例更新與共用網格的生命週期](adr/0004-instance-updates.md)
 - [貢獻指南](../CONTRIBUTING.md) · [安全性政策](../SECURITY.zh-Hant.md) · [MIT 授權條款](../LICENSE)

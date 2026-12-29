@@ -156,7 +156,7 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
   private readonly nodes = new Map<bigint, FallbackNode>();
   private readonly entities = new Map<
     bigint,
-    { name: string; meshId: number; materialId: number; nodeRaw: bigint }
+    { name: string; meshId: number; materialId: number; nodeRaw: bigint; visible: boolean }
   >();
   private nextNodeId = 1n;
   private nextEntityId = 1n;
@@ -226,6 +226,65 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
       node.rotationQuat = [row[3]! / norm, row[4]! / norm, row[5]! / norm, row[6]! / norm];
       node.scale = [row[7]!, row[8]!, row[9]!];
     }
+  }
+
+  update_instances(
+    handles: BigUint64Array,
+    transforms: Float32Array,
+    euler: boolean,
+    materials: Uint32Array,
+    visibility: Uint8Array
+  ): number {
+    const width = euler ? 9 : 10;
+    if ((transforms.length && transforms.length !== handles.length * width) ||
+        (materials.length && materials.length !== handles.length) ||
+        (visibility.length && visibility.length !== handles.length) ||
+        materials.some((id) => id >= this.materialCount) ||
+        visibility.some((v) => v > 1)) {
+      throw new Error("Invalid instance column or material");
+    }
+
+    // Prepare every row first so a bad final row cannot partially edit the scene.
+    const seen = new Set<bigint>();
+    const edits = Array.from(handles, (id, i) => {
+      const entity = this.entities.get(id);
+      if (!entity) throw new Error("Invalid or expired instance handle");
+      const key = transforms.length ? entity.nodeRaw : id;
+      if (seen.has(key)) throw new Error("Duplicate instance or node");
+      seen.add(key);
+      const material = materials[i] ?? entity.materialId;
+      const visible = visibility[i] === undefined ? entity.visible : visibility[i] === 1;
+      const node = this.requireNode(entity.nodeRaw);
+      const pose = transforms.subarray(i * width, (i + 1) * width);
+      if (!pose.every(Number.isFinite)) throw new Error("Invalid instance transform");
+      const rotation = Array.from(pose.subarray(3, width - 3));
+      if (pose.length && !euler) {
+        const norm = Math.hypot(...rotation);
+        const norm2 = Math.fround(norm * norm);
+        if (!Number.isFinite(norm2) || norm2 < 2 ** -126) throw new Error("Invalid instance rotation");
+        for (let k = 0; k < rotation.length; k++) rotation[k] = rotation[k]! / norm;
+      }
+      const oldRotation = node.rotationQuat ?? (euler ? node.rotationEuler : [0, 0, 0, 1]);
+      const moved = pose.length > 0 && (
+        node.position.some((n, k) => n !== pose[k]) ||
+        node.scale.some((n, k) => n !== pose[width - 3 + k]) ||
+        oldRotation.length !== rotation.length || oldRotation.some((n, k) => n !== rotation[k]) ||
+        (!euler && !node.rotationQuat && node.rotationEuler.some((n) => n !== 0))
+      );
+      return () => {
+        const dirty = moved || visible !== entity.visible || material !== entity.materialId;
+        entity.visible = visible;
+        entity.materialId = material;
+        if (moved) {
+          node.position = [pose[0]!, pose[1]!, pose[2]!];
+          node.scale = [pose[width - 3]!, pose[width - 2]!, pose[width - 1]!];
+          if (euler) this.set_node_rotation_euler(entity.nodeRaw, pose[3]!, pose[4]!, pose[5]!);
+          else node.rotationQuat = [rotation[0]!, rotation[1]!, rotation[2]!, rotation[3]!];
+        }
+        return Number(dirty);
+      };
+    });
+    return edits.reduce((count, apply) => count + apply(), 0);
   }
 
   set_node_position(nodeRaw: bigint, x: number, y: number, z: number): void {
@@ -358,7 +417,7 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
   ): bigint {
     this.requireNode(nodeRaw);
     const id = this.nextEntityId++;
-    this.entities.set(id, { name, meshId, materialId, nodeRaw });
+    this.entities.set(id, { name, meshId, materialId, nodeRaw, visible: true });
     return id;
   }
 
@@ -523,7 +582,7 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
   }
 
   pick_entity_at_screen(_normX: number, _normY: number): string {
-    const first = this.entities.entries().next().value;
+    const first = Array.from(this.entities).find(([, entity]) => entity.visible);
     if (!first) return "";
     return JSON.stringify({
       name: first[1].name,
@@ -667,11 +726,13 @@ export class InMemoryEngineBridge implements WasmEngineBridge {
 
   step_frame(): number {
     const batches = new Set<string>();
+    this.lastInstanceCount = 0;
     for (const ent of this.entities.values()) {
+      if (!ent.visible) continue;
+      this.lastInstanceCount++;
       batches.add(`${ent.meshId}:${ent.materialId}`);
     }
     this.lastDrawCalls = batches.size;
-    this.lastInstanceCount = this.entities.size;
     return this.lastDrawCalls;
   }
 

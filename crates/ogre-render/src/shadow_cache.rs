@@ -1,7 +1,7 @@
 //! Transform large single-pose shadow casters once per frame. Per-batch output
 //! ranges are disjoint even when the input vertex buffer is shared across skins.
-use crate::pipeline::{GpuMesh, StreamInstance, StreamVertex};
-use crate::{InstancedBatch, SkinUniform, PBR_WGSL_SOURCE};
+use crate::pipeline::{StreamInstance, StreamVertex};
+use crate::{BackendKind, InstancedBatch, SkinUniform, PBR_WGSL_SOURCE};
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::num::NonZeroU64;
@@ -77,8 +77,12 @@ struct Job {
     count: u32,
 }
 
-pub(crate) fn palette_usage() -> wgpu::BufferUsages {
-    if cfg!(target_os = "android") && option_env!("OGRE_ANDROID_VULKAN_ANIMATION") == Some("1") {
+pub(crate) fn palette_usage(backend: BackendKind) -> wgpu::BufferUsages {
+    if matches!(backend, BackendKind::WebGpu | BackendKind::Metal)
+        || (cfg!(target_os = "android")
+            && backend == BackendKind::Vulkan
+            && option_env!("OGRE_ANDROID_VULKAN_ANIMATION") == Some("1"))
+    {
         wgpu::BufferUsages::STORAGE
     } else {
         wgpu::BufferUsages::empty()
@@ -87,7 +91,34 @@ pub(crate) fn palette_usage() -> wgpu::BufferUsages {
 
 const JOB_BYTES: u64 = STRIDE * MAX_JOBS as u64;
 
+// In the tiled variant consecutive workgroups cover a small span of the
+// source mesh across every actor, keeping the 120-byte vertex reads local.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrowdLayout {
+    Rows,
+    Tiled64,
+    Tiled32,
+    Shared64,
+}
+
+impl CrowdLayout {
+    fn select(backend: BackendKind, limits: &wgpu::Limits) -> Self {
+        match backend {
+            BackendKind::WebGpu => Self::Shared64,
+            BackendKind::Metal
+                if cfg!(feature = "metal-crowd-32")
+                    && limits.max_compute_workgroups_per_dimension >= MAX_VERTICES as u32 / 32 =>
+            {
+                Self::Tiled32
+            }
+            BackendKind::Metal => Self::Tiled64,
+            _ => Self::Rows,
+        }
+    }
+}
+
 struct Crowd {
+    layout: CrowdLayout,
     pipeline: wgpu::ComputePipeline,
     // One bind group for the current source. Output and palette resizing
     // already invalidate all pose bindings.
@@ -102,12 +133,21 @@ impl Crowd {
             && limits.max_bindings_per_bind_group >= 13
     }
 
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, layout: CrowdLayout) -> Self {
         // Share the PBR morph, normal and joint math with regular vertex
         // skinning. Index the palette and job uniforms directly. Passing
         // ShadowWork by value introduced one-code-value rounding differences
         // in Android pose captures, even in the single-actor fallback.
         let skinning = PBR_WGSL_SOURCE.replace("u_skin.joints[", "actor_skins[actor_skin].joints[");
+        let skinning = if layout == CrowdLayout::Shared64 {
+            skinning.replacen(
+                "const SKIP_EMPTY_NORMAL: bool = false;",
+                "const SKIP_EMPTY_NORMAL: bool = true;",
+                1,
+            )
+        } else {
+            skinning
+        };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("OgreWM crowd animation"),
             source: wgpu::ShaderSource::Wgsl(
@@ -124,13 +164,28 @@ impl Crowd {
             label: Some("OgreWM crowd animation"),
             layout: None,
             module: &module,
-            entry_point: Some("prepare_crowd"),
+            entry_point: Some(match layout {
+                CrowdLayout::Shared64 => "prepare_shared_crowd",
+                CrowdLayout::Tiled32 => "prepare_tiled_crowd_32",
+                CrowdLayout::Tiled64 => "prepare_tiled_crowd",
+                CrowdLayout::Rows => "prepare_crowd",
+            }),
             compilation_options: Default::default(),
             cache: None,
         });
         Self {
+            layout,
             pipeline,
             binding: None,
+        }
+    }
+
+    fn dispatch(&self, pass: &mut wgpu::ComputePass<'_>, vertices: u32, actors: u32) {
+        match self.layout {
+            CrowdLayout::Shared64 => pass.dispatch_workgroups(1, vertices.div_ceil(64), 1),
+            CrowdLayout::Tiled32 => pass.dispatch_workgroups(actors, vertices.div_ceil(32), 1),
+            CrowdLayout::Tiled64 => pass.dispatch_workgroups(actors, vertices.div_ceil(64), 1),
+            CrowdLayout::Rows => pass.dispatch_workgroups(vertices.div_ceil(64), actors, 1),
         }
     }
 
@@ -175,6 +230,19 @@ fn stage_job(row: &mut [u8], values: &Params, skin: u32) -> bool {
     }
     params.copy_from_slice(bytes);
     slot.copy_from_slice(index);
+    true
+}
+
+// Store the live length alongside the first palette. Comparing this word
+// separately makes a shrinking list dirty even when its prefix is unchanged.
+fn stage_length(rows: &mut [u8], count: u32) -> bool {
+    let offset = size_of::<Params>() + size_of::<u32>();
+    let active = &mut rows[offset..offset + size_of::<u32>()];
+    let bytes = count.to_ne_bytes();
+    if active == bytes {
+        return false;
+    }
+    active.copy_from_slice(&bytes);
     true
 }
 
@@ -284,19 +352,19 @@ pub(crate) struct DepthInstances<'a> {
 }
 
 impl<'a> DepthInstances<'a> {
-    pub fn push(&mut self, mesh: &'a GpuMesh, base: u32) {
+    pub fn push(&mut self, buffer: &'a wgpu::Buffer, index_count: u32, base: u32) {
         // Membership is determined by the existing cascade/spot checks.
         // Adjacent compatible index ranges share one instanced depth draw.
         self.rows[self.end] = base;
         self.end += 1;
         if self.count != 0 {
             let (indices, count, instances) = self.runs[self.count - 1].as_mut().unwrap();
-            if **indices == mesh.index_buffer && *count == mesh.index_count {
+            if *indices == buffer && *count == index_count {
                 *instances += 1;
                 return;
             }
         }
-        self.runs[self.count] = Some((&mesh.index_buffer, mesh.index_count, 1));
+        self.runs[self.count] = Some((buffer, index_count, 1));
         self.count += 1;
     }
 
@@ -353,16 +421,25 @@ pub(crate) struct ShadowCache {
 }
 
 impl ShadowCache {
+    pub(crate) fn accepts_mesh(&self, mesh: &crate::pipeline::GpuMesh) -> bool {
+        let src = &mesh.vertex_buffer;
+        src.usage().contains(wgpu::BufferUsages::STORAGE)
+            && src.size() <= self.input_limit
+            && u64::from(mesh.index_count) >= src.size() / size_of::<StreamVertex>() as u64
+    }
+
     pub fn new(
         device: &wgpu::Device,
+        backend: BackendKind,
         desc: &wgpu::RenderPipelineDescriptor<'_>,
         frame: &wgpu::BindGroupLayout,
         vertex_storage: bool,
     ) -> Self {
         let pipeline = device.create_render_pipeline(desc);
-        let depth =
-            (!palette_usage().is_empty() && vertex_storage && device.limits().max_bind_groups >= 2)
-                .then(|| InstancedDepth::new(device, frame, desc));
+        let depth = (!palette_usage(backend).is_empty()
+            && vertex_storage
+            && device.limits().max_bind_groups >= 2)
+            .then(|| InstancedDepth::new(device, frame, desc));
         let entry = |binding, ty, size| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -420,8 +497,8 @@ impl ShadowCache {
             depth,
             compute: compute("prepare_shadows"),
             compute_shared: compute("prepare_shared"),
-            crowd: (!palette_usage().is_empty() && Crowd::supported(&device.limits()))
-                .then(|| Crowd::new(device)),
+            crowd: (!palette_usage(backend).is_empty() && Crowd::supported(&device.limits()))
+                .then(|| Crowd::new(device, CrowdLayout::select(backend, &device.limits()))),
             #[cfg(target_os = "android")]
             dispatches: 0,
             reuse: true,
@@ -504,7 +581,7 @@ impl ShadowCache {
         belt: Option<&mut wgpu::util::StagingBelt>,
         encoder: &mut wgpu::CommandEncoder,
         batches: &[InstancedBatch],
-        meshes: &HashMap<u32, GpuMesh>,
+        meshes: &HashMap<u32, crate::pipeline::ResidentMesh>,
         instances: &[StreamInstance],
         skin: &wgpu::Buffer,
         skin_stride: u64,
@@ -539,10 +616,8 @@ impl ShadowCache {
             };
             let src = &mesh.vertex_buffer;
             let n = src.size() / size_of::<StreamVertex>() as u64;
-            if !src.usage().contains(wgpu::BufferUsages::STORAGE)
-                || src.size() > self.input_limit
+            if !self.accepts_mesh(mesh)
                 || count + n > budget
-                || (mesh.index_count as u64) < n
                 || u64::from(batch.skin_index) >= skin.size() / skin_stride
             {
                 continue;
@@ -652,6 +727,13 @@ impl ShadowCache {
         if let Some(depth) = self.depth.as_mut().filter(|d| d.group.is_none()) {
             depth.bind(device, output);
         }
+        if self
+            .crowd
+            .as_ref()
+            .is_some_and(|crowd| crowd.layout == CrowdLayout::Shared64)
+        {
+            params_changed |= stage_length(&mut self.bytes, self.jobs.len() as u32);
+        }
         // Params keep their offsets when the job list shrinks. The compute
         // pass still runs every frame because joint data may have changed.
         if params_changed {
@@ -669,9 +751,10 @@ impl ShadowCache {
                 queue.write_buffer(&self.params, 0, bytes);
             }
         }
+        let stamps = timing.map(|t| t.pre_skin(encoder));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("OgreWM shared shadow poses"),
-            timestamp_writes: timing.map(|t| t.pre_skin()),
+            timestamp_writes: stamps,
         });
         if let Some(crowd) = &mut self.crowd {
             let first = &self.jobs[0];
@@ -695,7 +778,7 @@ impl ShadowCache {
                     crowd.bind(device, source, output, &self.params, skin),
                     &[],
                 );
-                pass.dispatch_workgroups(first.count.div_ceil(64), self.jobs.len() as u32, 1);
+                crowd.dispatch(&mut pass, first.count, self.jobs.len() as u32);
                 #[cfg(target_os = "android")]
                 {
                     self.dispatches = 1;
@@ -1053,7 +1136,7 @@ mod tests {
             .into_iter()
             .flat_map(|z| [[-1., -1., z, 1.], [1., -1., z, 1.], [0., 1., z, 1.]])
             .collect();
-        let mesh = GpuMesh {
+        let mesh = crate::pipeline::GpuMesh {
             index_buffer: init(bytemuck::cast_slice(&[0u32, 1, 2]), Usage::INDEX),
             index_count: 3,
             vertex_buffer: init(bytemuck::cast_slice(&positions), Usage::STORAGE),
@@ -1099,12 +1182,12 @@ mod tests {
                 ..Default::default()
             });
             pass.set_viewport(0., 0., 1., 1., 0., 1.);
-            draws.push(&mesh, 3);
-            draws.push(&mesh, 0);
+            draws.push(&mesh.index_buffer, mesh.index_count, 3);
+            draws.push(&mesh.index_buffer, mesh.index_count, 0);
             assert_eq!(draws.draw_tile(&mut pass, &group, 0), 1);
             assert!(!draws.has_draws());
             pass.set_viewport(1., 0., 1., 1., 0., 1.);
-            draws.push(&mesh, 0);
+            draws.push(&mesh.index_buffer, mesh.index_count, 0);
             assert_eq!(draws.draw_tile(&mut pass, &group, 0), 0);
         }
         ctx.queue
@@ -1149,10 +1232,60 @@ mod tests {
         assert!(stage_job(&mut row, &values, 7));
         assert_eq!(&row[128..132], &7u32.to_ne_bytes());
         assert!(row[132..].iter().all(|&b| b == 0));
+        assert!(stage_length(&mut row, 14));
+        assert!(!stage_length(&mut row, 14));
+        assert!(!stage_job(&mut row, &values, 7));
+        assert!(stage_length(&mut row, 13));
+        assert_eq!(&row[132..136], &13u32.to_ne_bytes());
     }
 
     #[test]
     fn crowd_preserves_independent_palettes_models_and_morphs() {
+        check_crowd::<14>(CrowdLayout::Rows);
+    }
+
+    #[test]
+    fn tiled_crowd_preserves_partial_groups_and_distinct_animation() {
+        assert_eq!(
+            palette_usage(BackendKind::WebGpu),
+            wgpu::BufferUsages::STORAGE
+        );
+        assert!(palette_usage(BackendKind::WebGl2).is_empty());
+        assert_eq!(
+            palette_usage(BackendKind::Metal),
+            wgpu::BufferUsages::STORAGE
+        );
+        let mut limits = wgpu::Limits::default();
+        assert_eq!(
+            CrowdLayout::select(BackendKind::WebGpu, &limits),
+            CrowdLayout::Shared64
+        );
+        assert_eq!(
+            CrowdLayout::select(BackendKind::Metal, &limits),
+            if cfg!(feature = "metal-crowd-32") {
+                CrowdLayout::Tiled32
+            } else {
+                CrowdLayout::Tiled64
+            }
+        );
+        limits.max_compute_workgroups_per_dimension = MAX_VERTICES as u32 / 32 - 1;
+        assert_eq!(
+            CrowdLayout::select(BackendKind::Metal, &limits),
+            CrowdLayout::Tiled64
+        );
+        assert_eq!(
+            CrowdLayout::select(BackendKind::WebGpu, &limits),
+            CrowdLayout::Shared64
+        );
+        check_crowd::<14>(CrowdLayout::Tiled64);
+        check_crowd::<14>(CrowdLayout::Tiled32);
+        check_crowd::<2>(CrowdLayout::Shared64);
+        check_crowd::<13>(CrowdLayout::Shared64);
+        check_crowd::<14>(CrowdLayout::Shared64);
+        check_crowd::<32>(CrowdLayout::Shared64);
+    }
+
+    fn check_crowd<const ACTORS: u32>(layout: CrowdLayout) {
         use crate::{InstanceData, RenderConfig, WgpuContext};
         use ogre_core::{Mat4, Vec3};
         use wgpu::{util::DeviceExt, BufferUsages as Usage};
@@ -1164,6 +1297,7 @@ mod tests {
         };
         let device = &ctx.device;
         if !supported(device) || !Crowd::supported(&device.limits()) {
+            assert!(std::env::var_os("OGRE_REQUIRE_GPU_TESTS").is_none());
             return;
         }
         let init = |contents: &[u8], usage| {
@@ -1173,8 +1307,7 @@ mod tests {
                 usage,
             })
         };
-        const ACTORS: u32 = 14;
-        const VERTICES: u32 = 65; // non-multiple of the 64-lane workgroup
+        const VERTICES: u32 = 8 * 64 + 1; // last workgroup has a single live lane
         let mut vertex = StreamVertex::from(ogre_assets::Vertex::new(
             [1., 2., 3.],
             [0., 1., 0.],
@@ -1218,6 +1351,15 @@ mod tests {
                 ACTORS - actor,
             );
         }
+        if layout == CrowdLayout::Shared64 {
+            stage_length(&mut rows, ACTORS);
+            if (ACTORS as usize) < MAX_JOBS {
+                // A stale adjacent job must never run and overwrite actor 0.
+                let start = ACTORS as usize * STRIDE as usize;
+                rows.copy_within(0..STRIDE as usize, start);
+                rows[start + 128..start + 132].copy_from_slice(&0u32.to_ne_bytes());
+            }
+        }
         let params = init(&rows, Usage::UNIFORM);
         let size = u64::from((ACTORS * 2 + 1) * VERTICES) * POSITION_SIZE;
         let output = init(&vec![0; size as usize], Usage::STORAGE | Usage::COPY_SRC);
@@ -1227,7 +1369,7 @@ mod tests {
             usage: Usage::MAP_READ | Usage::COPY_DST,
             mapped_at_creation: false,
         });
-        let mut crowd = Crowd::new(device);
+        let mut crowd = Crowd::new(device, layout);
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -1237,7 +1379,7 @@ mod tests {
                 crowd.bind(device, &vertices, &output, &params, &skin),
                 &[],
             );
-            pass.dispatch_workgroups(VERTICES.div_ceil(64), ACTORS, 1);
+            crowd.dispatch(&mut pass, VERTICES, ACTORS);
         }
         encoder.copy_buffer_to_buffer(&output, 0, &read, 0, size);
         ctx.queue.submit([encoder.finish()]);

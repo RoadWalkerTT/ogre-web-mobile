@@ -1,3 +1,6 @@
+export { FramePacer, type SubmissionQueue } from "./procedural/frame-pacer.js";
+export { FrameProfiler, type FrameSample, type HostStage } from "./frame-profiler.js";
+export { FrameBudget } from "./frame-budget.js";
 export {
   OgreOffscreenWorkerClient,
   supportsOffscreenCanvas,
@@ -17,9 +20,15 @@ export type { WebXrSessionMode } from "./xr/webxr-session.js";
 export { mountOgreForReact } from "./adapters/react.js";
 export type { MountedOgreSession, OgreMountOptions } from "./adapters/react.js";
 export { createOgreVueDirective, mountOgreForVue } from "./adapters/vue.js";
+export { SurfaceUnavailableError } from "./lifecycle.js";
+export { FrameProjection } from "./frame-projection.js";
+export type {
+  EntityQuery, FrameViewport, ProjectedPoint, ScreenPickHit, ScreenPickOptions, ScreenRay,
+} from "./frame-projection.js";
 export { OgreRoot } from "./engine.js";
 export { OrbitCameraController } from "./orbit-camera.js";
 export type { OrbitCameraOptions } from "./orbit-camera.js";
+export type { BoxInstance, BoxInstanceGroup } from "./scene-manager.js";
 export { SceneManager } from "./scene-manager.js";
 export { Entity, SceneNode } from "./scene-node.js";
 export {
@@ -36,11 +45,19 @@ export type {
   CompositorOptions,
   EngineResourceStats,
   GpuPassTimings,
+  GpuProfile,
+  GpuProfileDetails,
   SceneLight,
   EngineOptions,
+  RendererLoss,
+  RendererReady,
   EnvironmentPresetName,
   FrameStats,
+  MeshHandle,
   GltfTextureLoadOptions,
+  InstancePatch,
+  InstanceUploadStats,
+  InstanceCopyStats,
   GltfTextureLoadResult,
   GraphicsBackend,
   RayPickHit,

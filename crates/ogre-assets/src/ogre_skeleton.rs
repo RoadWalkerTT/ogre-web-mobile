@@ -285,41 +285,40 @@ fn compute_inverse_bind_matrices(joints: &mut [Joint]) {
     let mut globals = vec![Mat4::IDENTITY; count];
     // 0 = unvisited, 1 = visiting (active cycle guard), 2 = resolved
     let mut visit_state = vec![0u8; count];
+    // The importer runs before palette limits can be applied. A reverse-ordered
+    // hierarchy can require the whole chain at once, even when there are no cycles.
+    let mut chain = Vec::new();
     for i in 0..count {
-        resolve_rest_global(i, joints, &mut globals, &mut visit_state);
+        let mut cursor = Some(i);
+        while let Some(j) = cursor.filter(|&j| j < count && visit_state[j] == 0) {
+            visit_state[j] = 1;
+            chain.push(j);
+            cursor = joints[j].parent;
+        }
+        // An edge back into the current chain is ignored just like a missing parent.
+        let mut parent = cursor
+            .filter(|&j| j < count && visit_state[j] == 2)
+            .map_or(Mat4::IDENTITY, |j| globals[j]);
+        while let Some(j) = chain.pop() {
+            let joint = &joints[j];
+            let rot = if joint.rest_rotation.length_squared() > 1e-8 {
+                joint.rest_rotation.normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            let local = Mat4::from_scale_rotation_translation(
+                joint.rest_scale,
+                rot,
+                joint.rest_translation,
+            );
+            globals[j] = parent * local;
+            visit_state[j] = 2;
+            parent = globals[j];
+        }
     }
     for (j, g) in joints.iter_mut().zip(globals) {
         j.inverse_bind_matrix = g.inverse();
     }
-}
-
-fn resolve_rest_global(idx: usize, joints: &[Joint], globals: &mut [Mat4], visit_state: &mut [u8]) {
-    if visit_state[idx] != 0 {
-        return;
-    }
-    visit_state[idx] = 1;
-    let parent_m = if let Some(p) = joints[idx].parent {
-        if p < joints.len() && p != idx && visit_state[p] != 1 {
-            resolve_rest_global(p, joints, globals, visit_state);
-            globals[p]
-        } else {
-            Mat4::IDENTITY
-        }
-    } else {
-        Mat4::IDENTITY
-    };
-    let rot = if joints[idx].rest_rotation.length_squared() > 1e-8 {
-        joints[idx].rest_rotation.normalize()
-    } else {
-        Quat::IDENTITY
-    };
-    let local = Mat4::from_scale_rotation_translation(
-        joints[idx].rest_scale,
-        rot,
-        joints[idx].rest_translation,
-    );
-    globals[idx] = parent_m * local;
-    visit_state[idx] = 2;
 }
 
 fn attr_str<'a>(tag: &'a str, key: &str) -> Option<&'a str> {

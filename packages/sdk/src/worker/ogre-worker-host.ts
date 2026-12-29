@@ -53,11 +53,10 @@ export function attachOgreWorkerHost(
   let initGeneration = 0;
   let engine: WasmEngineBridge | null = null;
   let running = false;
-  let rafId = 0;
+  let rafId: number | null = null;
   let usingRaf = false;
-  let yaw = 0.55;
-  let pitch = 0.42;
-  let distance = 6.0;
+  const initialOrbit = { yaw: 0.55, pitch: 0.42, distance: 6.0 };
+  let { yaw, pitch, distance } = initialOrbit;
   let lastTime = 0;
   let smoothedFps = 60;
   let frameCounter = 0;
@@ -68,13 +67,13 @@ export function attachOgreWorkerHost(
 
   const cancelLoop = () => {
     running = false;
-    if (rafId) {
+    if (rafId !== null) {
       if (usingRaf && typeof scope.cancelAnimationFrame === "function") {
         scope.cancelAnimationFrame(rafId);
       } else if (!usingRaf) {
         clearTimeout(rafId);
       }
-      rafId = 0;
+      rafId = null;
     }
   };
 
@@ -319,6 +318,9 @@ export function attachOgreWorkerHost(
           pendingResize = null;
           pendingCompositor = null;
           pendingDebug = null;
+          // Orbit deltas accumulate during initialization just like buffered
+          // settings. Only a canvas fallback continues the same attempt.
+          ({ yaw, pitch, distance } = initialOrbit);
           if ((state as WorkerHostState) !== "disposed" && myGen === initGeneration) {
             state = "idle";
             scope.postMessage({

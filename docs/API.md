@@ -14,7 +14,9 @@
 * `setCameraPosition(x, y, z)` / `setCameraTarget(x, y, z)`：控制主相機位置與注視目標。
 * `setClearColor(r, g, b, a)`：設定背景清除色。
 * `setCompositor(options: CompositorOptions)`：即時切換 3 級聯 CSM 與聚光燈透視陰影、ACES Tone Mapping、Exposure、多級 Dual Kawase Bloom、FXAA、IBL 強度、HDRI Skybox 背景（`skyboxEnabled` / `skyboxRoughness`）、可選 MSAA 4x（`msaaSamples: 1 | 4`，WebGL 2 自動降級 1x）與 HDRI 環境預設（`"studio" | "sunset" | "night"`）。
+* `setShadowReceiverCulling(enabled: boolean): boolean` 在所有不透明剛性物件都超出最近一級陰影的取樣範圍時，省略該級的繪製。預設開啟，傳入 false 可擷取完整三級陰影。渲染器無法使用或不支援時回傳 false。
 * `setGpuProfilingEnabled(enabled: boolean): boolean` / `getGpuTimings(): GpuPassTimings | null` / `getResourceStats(): EngineResourceStats`：開關 WebGPU `TIMESTAMP_QUERY` 分段耗時剖析（Pre-Skinning / Shadow / Scene / PostProcess），並查詢常駐資源數量、位元組與生效 MSAA 倍率。
+* `getGpuProfile(): GpuProfile | null` 會從同一個非同步樣本讀出原有四項耗時、`mainMs`、`visibilityMs`、`bloomMs`、`preSkinRecorded` 和累計的 `skippedFrames`。舊版橋接或尚未收到樣本時回傳 `null`。程序式渲染器的 `profiler.latest?.gpu` 也會在支援時提供這些額外欄位。場景計時包含可見性運算。泛光計時從預濾開始，至加法上採樣結束。最後合成另記為 `postMs`。跳過可見性運算或泛光時，該欄位為 `null`，有執行但低於時鐘解析度時可為零。各項耗時可能重疊，不能直接相加推算 FPS。
 * `loadHdrEnvironment(bytes: Uint8Array)`：即時上傳自訂 Radiance `.hdr` 環境貼圖並於 GPU 重建 5 層預濾波 Mipmap。
 * `setDebugDraw({ wireframeAabb, lightGizmos })`：開關世界空間實體 AABB 線框與光源方向除錯 Gizmo。
 * `resize(width, height)`：同步更新 Surface 與相機長寬比。
@@ -38,6 +40,14 @@
 * `uploadTextureRgba(...)` / `uploadImageBitmap(...)` / `loadTextureFromUrl(url, srgb?)` / `loadKtx2Texture(name, bytes)` / `bindMaterialTextures(...)`：紋理載入與 PBR 貼圖插槽綁定。
 * `spawnInstancedGrid(side, spacing, materialId, parent?)`：批次產生實例化立方體陣列（單一 GPU Draw Call）。
 * `gcUnusedGpuResources(): number`：主動釋放未被引用的 GPU 網格與紋理 VRAM 資源。
+
+只改材質時，向 `updateInstances` 傳入受影響物件的控制代碼和材質編號即可，保留未更改的變換。排序後，可見實例的位置仍可能改變。可用以下方法量度資料傳輸。
+
+* `setInstanceRelocation(true)` 讓 WebGPU 和 WebGL 2 在裝置上複製上幀連續移位的實例，保留繪製順序。預設關閉，未支援時回傳 false。傳入 false 可釋放暫存緩衝區。
+* `getInstanceUploadStats()` 的 `changedInstances`、`uploadedBytes`、`writes` 分別表示上一個渲染幀改變的可見實例數、主機上傳位元組和寫入次數。
+* `getInstanceCopyStats()` 回傳 `relocatedInstances`、`copiedBytes` 和 `copies`，表示重用的實例數、裝置複製位元組和複製次數，包含進出暫存緩衝區的兩段複製。舊版橋接層回傳零。啟用前請一併比較主機流量和末幀等候時間。
+
+單面、不透明的剛性場景使用正交陰影時，WebGL 2 可用三組屬性傳送仿射變換。聚光燈透視陰影或非仿射變換會選用完整格式。大型網格的形變完全由 GPU 運算時，WebGPU 和 WebGL 2 可加用共用的深度索引，彩色繪圖保留原始索引。CPU 修改頂點後，所有共用該緩衝區的網格都會停止共用接縫上的深度頂點。
 
 ### 3. 相機、框架封裝、Web Worker 與 WebXR
 * `OrbitCameraController`：滑鼠拖曳、滾輪縮放與雙指捏合軌道相機。

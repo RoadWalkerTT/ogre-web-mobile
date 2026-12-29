@@ -1560,6 +1560,12 @@ pub unsafe extern "C" fn ogre_mobile_destroy(engine: *mut MobileEngineHandle) {
     }
 }
 
+#[cfg(all(
+    test,
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+))]
+mod properties;
+
 #[cfg(test)]
 mod tests {
     use super::*;

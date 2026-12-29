@@ -1,10 +1,28 @@
 mod animated;
+mod bundles;
+pub use bundles::BundlePolicy;
+mod depth_order;
 mod graph;
+mod indices;
+mod indirect;
+mod lighting;
+pub(crate) use indices::ResidentMesh;
+mod paint;
 use graph::{Pass, Resource};
+mod capture;
 #[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
 mod pacing;
+mod receivers;
+mod relocate;
+mod retained;
+mod rigid;
 #[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
 mod scheduler;
+#[cfg(all(feature = "native-shadow-batch", not(target_arch = "wasm32")))]
+mod shadow_batch;
+#[cfg(all(feature = "native-shadow-batch", not(target_arch = "wasm32")))]
+pub use shadow_batch::ImmutableUploads;
+mod skin_batch;
 mod vulkan;
 use crate::backend::{BackendKind, RenderConfig};
 #[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
@@ -80,6 +98,9 @@ struct MaterialFrame {
     opaque: Vec<usize>,
     double_sided: Vec<usize>,
     transparent: Vec<(usize, f32)>,
+    // Opaque, double-sided and transparent draws bind separate pipelines.
+    coated: [bool; 3],
+    normal_only: bool,
 }
 
 impl MaterialFrame {
@@ -99,6 +120,8 @@ impl MaterialFrame {
         self.opaque.clear();
         self.double_sided.clear();
         self.transparent.clear();
+        self.coated = [false; 3];
+        self.normal_only = !batches.is_empty();
 
         let mut first = usize::MAX;
         let mut end = 0;
@@ -118,6 +141,8 @@ impl MaterialFrame {
                 let mut data = MaterialUniform::from_pbr(mat);
                 // Only bits 0..5 describe textures. Keep the region flag in bit 6.
                 data.clearcoat_params[3] += material_fallback_mask(mat);
+                // Check each distinct slot, even when no uniform bytes are dirty.
+                self.normal_only &= data.clearcoat_params[3] == rigid::NORMAL_ONLY as f32;
                 let bytes = bytemuck::bytes_of(&data);
                 let start = slot * stride;
                 let stop = start + bytes.len();
@@ -131,7 +156,11 @@ impl MaterialFrame {
                 }
             }
 
+            // A zero material term already takes the no-coat path in WGSL.
+            // Keep all other values, including unusual floats, on the full path.
+            let coat = mat.clearcoat != 0.0;
             if matches!(mat.alpha_mode, AlphaMode::Blend) {
+                self.coated[2] |= coat;
                 let pos = instances
                     .get(batch.first_instance as usize)
                     .map_or(ogre_core::Vec3::ZERO, |inst| {
@@ -139,8 +168,10 @@ impl MaterialFrame {
                     });
                 self.transparent.push((index, camera.distance_squared(pos)));
             } else if mat.double_sided {
+                self.coated[1] |= coat;
                 self.double_sided.push(index);
             } else {
+                self.coated[0] |= coat;
                 self.opaque.push(index);
             }
         }
@@ -216,6 +247,143 @@ pub(crate) struct StreamInstance {
     pub blend: [f32; 12],
 }
 
+// Diff the final visible stream after sorting and applying morphs. A material
+// or visibility edit may move many draw rows independently of stable scene IDs.
+#[derive(Default)]
+struct InstanceUploads {
+    previous: Vec<u8>,
+    stats: [u32; 3],
+}
+
+impl InstanceUploads {
+    const STRIDE: usize = size_of::<StreamInstance>();
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_WRITES: usize = 16;
+
+    // With size-optimized WASM, comparing arbitrary slices can fall back to a
+    // byte loop. Read the complete 112-byte row as unaligned words instead.
+    // Translation is commonly the only change. Check it first, while preserving
+    // every bit of the transform, paint and morph weights, including signed zero.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn words_match(a: &[u8], b: &[u8]) -> bool {
+        const _: () = assert!(size_of::<StreamInstance>() == 14 * 8);
+
+        #[inline(always)]
+        fn word(row: &[u8; InstanceUploads::STRIDE], i: usize) -> u64 {
+            u64::from_ne_bytes(row[i * 8..i * 8 + 8].try_into().unwrap())
+        }
+
+        let a = a.try_into().unwrap();
+        let b = b.try_into().unwrap();
+        macro_rules! compare {
+            ($($index:expr),*) => { $(word(a, $index) == word(b, $index))&&* };
+        }
+        compare!(6, 7, 0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13)
+    }
+
+    fn same_row(a: &[u8], b: &[u8]) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::words_match(a, b)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            a == b
+        }
+    }
+
+    fn same_stream(a: &[u8], b: &[u8]) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if a.len() == b.len() && a.len().is_multiple_of(Self::STRIDE) {
+            return a
+                .chunks_exact(Self::STRIDE)
+                .zip(b.chunks_exact(Self::STRIDE))
+                .all(|(x, y)| Self::words_match(x, y));
+        }
+        a == b
+    }
+
+    fn write(
+        &mut self,
+        bytes: &[u8],
+        mut upload: impl FnMut(usize, &[u8], Option<&[u8]>) -> (u32, u32),
+    ) {
+        self.stats = [0; 3];
+        if !cfg!(target_arch = "wasm32") && bytes == self.previous {
+            return;
+        }
+        // Bound retained memory. Larger streams keep the original full write.
+        if bytes.len() > Self::MAX_BYTES {
+            self.previous.clear();
+            upload(0, bytes, None);
+            self.stats = [(bytes.len() / Self::STRIDE) as u32, bytes.len() as u32, 1];
+            return;
+        }
+
+        // New rows need a write even when all zero. Shrinking a visible
+        // list does not require clearing the unused tail of the GPU buffer.
+        let common = bytes.len().min(self.previous.len());
+        let mut runs = [(0, 0); Self::MAX_WRITES];
+        let mut used = 0;
+        let mut dirty = bytes.len() - common;
+        let mut start = None;
+        for i in (0..common).step_by(Self::STRIDE) {
+            let end = i + Self::STRIDE;
+            if !Self::same_row(&self.previous[i..end], &bytes[i..end]) {
+                start.get_or_insert(i);
+                dirty += Self::STRIDE;
+            } else if let Some(first) = start.take() {
+                Self::push_run(&mut runs, &mut used, first, i);
+            }
+        }
+        let first = start.unwrap_or(common);
+        if first < bytes.len() {
+            Self::push_run(&mut runs, &mut used, first, bytes.len());
+        }
+        self.stats[0] = (dirty / Self::STRIDE) as u32;
+        self.previous.resize(bytes.len(), 0);
+        for &(a, b) in &runs[..used] {
+            // A relocation can replace one direct write with two. Only offer
+            // fully resident spans when the frame still has a spare write.
+            let previous = (b <= common && used < Self::MAX_WRITES).then(|| &self.previous[a..b]);
+            let (sent, writes) = upload(a, &bytes[a..b], previous);
+            self.previous[a..b].copy_from_slice(&bytes[a..b]);
+            self.stats[1] += sent;
+            self.stats[2] += writes;
+        }
+    }
+
+    // For more than 16 disjoint runs, bridge the shortest gaps first.
+    fn push_run(
+        runs: &mut [(usize, usize); Self::MAX_WRITES],
+        used: &mut usize,
+        start: usize,
+        end: usize,
+    ) {
+        if *used == runs.len() {
+            let last = runs.len() - 1;
+            let mut best = last;
+            let mut gap = start - runs[last].1;
+            for i in 0..last {
+                let next = runs[i + 1].0 - runs[i].1;
+                if next < gap {
+                    best = i;
+                    gap = next;
+                }
+            }
+            if best == last {
+                runs[last].1 = end;
+                return;
+            }
+            runs[best].1 = runs[best + 1].1;
+            runs.copy_within(best + 2.., best + 1);
+            *used -= 1;
+        }
+        runs[*used] = (start, end);
+        *used += 1;
+    }
+}
+
 pub(crate) fn stream_layouts() -> (
     wgpu::VertexBufferLayout<'static>,
     wgpu::VertexBufferLayout<'static>,
@@ -250,8 +418,16 @@ pub struct GpuMesh {
 
 impl GpuMesh {
     pub fn from_mesh_data(device: &wgpu::Device, mesh: &MeshData) -> Self {
-        let vertices: Vec<_> = mesh
-            .vertices
+        Self::from_stream(
+            device,
+            &Self::vertices(mesh),
+            bytemuck::cast_slice(&mesh.indices),
+            mesh.indices.len() as u32,
+            false,
+        )
+    }
+    fn vertices(mesh: &MeshData) -> Vec<StreamVertex> {
+        mesh.vertices
             .iter()
             .enumerate()
             .map(|(i, &v)| {
@@ -261,14 +437,14 @@ impl GpuMesh {
                 }
                 sv
             })
-            .collect();
-        Self::from_stream(device, &vertices, &mesh.indices, false)
+            .collect()
     }
 
     fn from_stream(
         device: &wgpu::Device,
         vertices: &[StreamVertex],
-        indices: &[u32],
+        indices: &[u8],
+        index_count: u32,
         cache: bool,
     ) -> Self {
         let mut usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
@@ -283,7 +459,7 @@ impl GpuMesh {
 
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("OgreWM IndexBuffer"),
-            contents: bytemuck::cast_slice(indices),
+            contents: indices,
             usage: wgpu::BufferUsages::INDEX
                 | wgpu::BufferUsages::COPY_DST
                 | if vulkan::coverage_enabled() {
@@ -296,7 +472,7 @@ impl GpuMesh {
         Self {
             vertex_buffer,
             index_buffer,
-            index_count: indices.len() as u32,
+            index_count,
         }
     }
 }
@@ -604,6 +780,17 @@ impl GpuTexture {
 /// - Compositor Post-Process pass (Bloom + FXAA + ACES Filmic Tone Mapping)
 pub struct PbrRenderer {
     graph: Option<graph::Plan>,
+    retained: retained::Retained,
+    frame_presented: bool,
+    shadow_draws: u32,
+    receiver_culling: bool,
+    #[cfg(all(feature = "native-shadow-batch", not(target_arch = "wasm32")))]
+    shadow_groups: shadow_batch::Groups,
+    paint: paint::Paint,
+    rigid_pipelines: [Option<Box<rigid::Pipelines>>; 4],
+    rigid_affine: bool,
+    bundles: bundles::Cache,
+    visibility: indirect::Visibility,
     #[cfg(target_os = "android")]
     acquisition: Option<pacing::Acquisition<wgpu::SurfaceTexture>>,
     #[cfg(target_os = "android")]
@@ -622,6 +809,7 @@ pub struct PbrRenderer {
     #[cfg(target_os = "android")]
     subpixel_bits: u32,
     vulkan: Option<Box<vulkan::VulkanFrame>>,
+    capture: Option<capture::Capture>,
     clear_color: wgpu::Color,
     compositor: CompositorConfig,
 
@@ -643,11 +831,12 @@ pub struct PbrRenderer {
     shadow_cache: Option<ShadowCache>,
     animated: Option<animated::Animated>,
     shadow_extent: Option<[f32; 2]>,
-    pbr_pipeline: wgpu::RenderPipeline,
+    pbr_pipeline: lighting::Variant,
+    paint_pipeline: Option<wgpu::RenderPipeline>,
     masked_pipelines: [wgpu::RenderPipeline; 2],
     pose_pipelines: Option<[wgpu::RenderPipeline; 2]>,
-    pbr_double_sided_pipeline: wgpu::RenderPipeline,
-    pbr_transparent_pipeline: wgpu::RenderPipeline,
+    pbr_double_sided_pipeline: lighting::Variant,
+    pbr_transparent_pipeline: lighting::Variant,
     skybox_pipeline: wgpu::RenderPipeline,
     debug_pipeline: wgpu::RenderPipeline,
     bloom: KawaseBloom,
@@ -696,6 +885,8 @@ pub struct PbrRenderer {
     // Instanced vertex buffer
     instance_buffer: wgpu::Buffer,
     stream_instances: Vec<StreamInstance>,
+    instance_uploads: InstanceUploads,
+    relocation: relocate::Relocation,
     blend_weights: HashMap<u32, [f32; 12]>,
     instance_capacity: usize,
 
@@ -706,7 +897,7 @@ pub struct PbrRenderer {
     post_bind_group: wgpu::BindGroup,
 
     // Uploaded GPU meshes
-    gpu_meshes: HashMap<u32, GpuMesh>,
+    gpu_meshes: HashMap<u32, ResidentMesh>,
 }
 
 impl PbrRenderer {
@@ -852,18 +1043,30 @@ impl PbrRenderer {
             .required_limits(backend)
             .using_resolution(adapter.limits());
 
-        // Only enable portable pass timestamps when advertised. No query
-        // resources are allocated until the application opts in.
-        let timing = if backend == BackendKind::WebGpu || vulkan::enabled(backend) {
-            wgpu::Features::TIMESTAMP_QUERY
-        } else {
-            wgpu::Features::empty()
-        };
+        // Request only advertised timestamp capabilities. Query resources
+        // are allocated only when the application enables profiling.
+        let android_vulkan = vulkan::enabled(backend);
+        let timing =
+            if matches!(backend, BackendKind::WebGpu | BackendKind::Metal) || android_vulkan {
+                GpuTimer::features(adapter.features(), android_vulkan)
+            } else {
+                wgpu::Features::empty()
+            };
         let optional_features = (timing
             | wgpu::Features::TEXTURE_COMPRESSION_BC
             | wgpu::Features::TEXTURE_COMPRESSION_ETC2
             | wgpu::Features::TEXTURE_COMPRESSION_ASTC)
             & adapter.features();
+
+        let mut mismatch = None;
+        limits.check_limits_with_fail_fn(&adapter.limits(), true, |name, required, available| {
+            mismatch = Some(format!(
+                "{backend:?} limit {name}: required {required}, available {available}"
+            ));
+        });
+        if let Some(reason) = mismatch {
+            return Err(RenderError::DeviceRequestFailed(reason));
+        }
 
         let (device, queue) = adapter
             .request_device(
@@ -1064,11 +1267,7 @@ impl PbrRenderer {
             contents: &skin_staging,
             usage: wgpu::BufferUsages::UNIFORM
                 | wgpu::BufferUsages::COPY_DST
-                | if vulkan::enabled(backend) {
-                    shadow_cache::palette_usage()
-                } else {
-                    wgpu::BufferUsages::empty()
-                },
+                | shadow_cache::palette_usage(backend),
         });
 
         let shadow_cascade_stride = align_up(size_of::<ShadowCascadeUniform>() as u64, alignment);
@@ -1276,7 +1475,7 @@ impl PbrRenderer {
         let material_stride = align_up(size_of::<MaterialUniform>() as u64, alignment);
         let material_buffer =
             create_material_buffer(&device, material_stride, INITIAL_BATCH_CAPACITY);
-        let instance_buffer = create_instance_buffer(&device, INITIAL_INSTANCE_CAPACITY);
+        let instance_buffer = create_instance_buffer(&device, INITIAL_INSTANCE_CAPACITY, backend);
 
         // Shared vertex (with skinning attributes and RGB) + instance buffer layouts
         let (vertex_layout, instance_layout) = stream_layouts();
@@ -1330,7 +1529,8 @@ impl PbrRenderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &position,
         }];
-        let shadow_cache = if (backend == BackendKind::WebGpu || vulkan::enabled(backend))
+        let shadow_cache = if (matches!(backend, BackendKind::WebGpu | BackendKind::Metal)
+            || vulkan::enabled(backend))
             && shadow_cache::supported(&device)
         {
             shadow_desc.label = Some("OgreWM projected shadow pipeline");
@@ -1338,6 +1538,7 @@ impl PbrRenderer {
             shadow_desc.vertex.buffers = &cached_layout;
             Some(ShadowCache::new(
                 &device,
+                backend,
                 &shadow_desc,
                 &shadow_bind_group_layout,
                 adapter
@@ -1357,6 +1558,7 @@ impl PbrRenderer {
             scene_color_format,
             active_msaa_samples,
             shadow_cache.is_some(),
+            backend,
         );
         let debug_vertex_capacity = 512usize;
         let debug_vertex_buffer = create_debug_vertex_buffer(&device, debug_vertex_capacity);
@@ -1476,6 +1678,17 @@ impl PbrRenderer {
 
         Ok(Self {
             graph: None,
+            retained: retained::Retained::default(),
+            frame_presented: false,
+            shadow_draws: 0,
+            receiver_culling: true,
+            #[cfg(all(feature = "native-shadow-batch", not(target_arch = "wasm32")))]
+            shadow_groups: shadow_batch::Groups::default(),
+            paint: paint::Paint::default(),
+            rigid_pipelines: [None, None, None, None],
+            rigid_affine: false,
+            bundles: bundles::Cache::default(),
+            visibility: indirect::Visibility::default(),
             #[cfg(target_os = "android")]
             acquisition: None,
             #[cfg(target_os = "android")]
@@ -1498,6 +1711,7 @@ impl PbrRenderer {
                 0
             },
             vulkan: vulkan::enabled(backend).then(|| Box::new(vulkan::VulkanFrame::new())),
+            capture: None,
             clear_color,
             compositor: default_compositor,
             scene_color_format,
@@ -1516,6 +1730,7 @@ impl PbrRenderer {
             animated: scene_pipelines.animated,
             shadow_extent: None,
             pbr_pipeline: scene_pipelines.pbr_pipeline,
+            paint_pipeline: scene_pipelines.paint_pipeline,
             masked_pipelines: scene_pipelines.masked_pipelines,
             pose_pipelines: scene_pipelines.pose_pipelines,
             pbr_double_sided_pipeline: scene_pipelines.pbr_double_sided_pipeline,
@@ -1560,6 +1775,8 @@ impl PbrRenderer {
             material_bind_group_cache: HashMap::new(),
             instance_buffer,
             stream_instances: vec![],
+            instance_uploads: InstanceUploads::default(),
+            relocation: relocate::Relocation::default(),
             blend_weights: HashMap::new(),
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
             post_bind_group_layout,
@@ -1575,6 +1792,7 @@ impl PbrRenderer {
     /// deformation, the shadow projected onto every receiver and the PCF border.
     /// Clear this hint on camera, light or layout changes that invalidate it.
     pub fn set_shadow_extent(&mut self, towards: f32, away: f32) {
+        self.retained.valid = false;
         self.shadow_extent =
             (towards.is_finite() && away.is_finite() && towards > 0.0 && away > 0.0)
                 .then_some([towards, away]);
@@ -1601,27 +1819,42 @@ impl PbrRenderer {
             .map_or(0, |buffer| buffer.size() as u32)
     }
 
-    /// Redirect Android Vulkan frames to a full-resolution texture, including
-    /// all postprocessing. Returns false on other backends. Disable to resume
-    /// presentation and release both textures. This does not wait for the GPU.
-    #[cfg(target_os = "android")]
+    /// Redirect Metal or Android Vulkan frames to a full-resolution texture,
+    /// including the compositor. Disable to resume presentation and release
+    /// both capture textures. This does not wait for GPU completion.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_offscreen_capture(&mut self, enabled: bool) -> bool {
-        let Some(frame) = self.vulkan.as_deref_mut() else {
+        self.configure_capture(enabled.then_some(false))
+    }
+
+    /// Render straight into the sampled target on Metal and Android Vulkan.
+    /// Preserves compositor and readback, saving one texture allocation and
+    /// one copy per frame. Disable to resume presentation. Offscreen frames never
+    /// count as presented frames.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_offscreen_target(&mut self, enabled: bool) -> bool {
+        self.configure_capture(enabled.then_some(true))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn configure_capture(&mut self, direct: Option<bool>) -> bool {
+        if self.backend != BackendKind::Metal && self.vulkan.is_none() {
             return false;
-        };
-        if frame.capture.is_some() != enabled {
+        }
+        if self.capture.as_ref().map(capture::Capture::direct) != direct {
+            #[cfg(target_os = "android")]
             self.schedule.reset();
-            frame.capture =
-                enabled.then(|| vulkan::Capture::new(&self.device, &self.surface_config));
+            self.capture = direct
+                .map(|direct| capture::Capture::new(&self.device, &self.surface_config, direct));
         }
         true
     }
 
     /// Latest queued offscreen copy. Read only after rendering a frame at
     /// the current size. The next captured frame overwrites the same texture.
-    #[cfg(target_os = "android")]
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn captured_frame(&self) -> Option<&wgpu::Texture> {
-        Some(&self.vulkan.as_ref()?.capture.as_ref()?.snapshot)
+        Some(&self.capture.as_ref()?.snapshot)
     }
 
     /// Select "auto", "single" or "split" on a Vulkan renderer built with
@@ -1725,6 +1958,9 @@ impl PbrRenderer {
     }
 
     pub fn set_compositor(&mut self, config: CompositorConfig) {
+        if config != self.compositor {
+            self.retained.valid = false;
+        }
         if config.environment != self.compositor.environment {
             self.ibl.upload_preset(&self.queue, config.environment);
         }
@@ -1734,6 +1970,7 @@ impl PbrRenderer {
             1
         };
         if next_msaa != self.active_msaa_samples {
+            self.bundles.invalidate();
             self.active_msaa_samples = next_msaa;
             let w = self.surface_config.width.max(1);
             let h = self.surface_config.height.max(1);
@@ -1761,9 +1998,11 @@ impl PbrRenderer {
                 self.scene_color_format,
                 next_msaa,
                 self.shadow_cache.is_some(),
+                self.backend,
             );
             self.animated = rebuilt.animated;
             self.pbr_pipeline = rebuilt.pbr_pipeline;
+            self.paint_pipeline = rebuilt.paint_pipeline;
             self.masked_pipelines = rebuilt.masked_pipelines;
             self.pose_pipelines = rebuilt.pose_pipelines;
             self.pbr_double_sided_pipeline = rebuilt.pbr_double_sided_pipeline;
@@ -1776,6 +2015,7 @@ impl PbrRenderer {
 
     /// Uploads a custom Radiance `.hdr` Equirectangular image into the Split-Sum IBL mip chain.
     pub fn load_hdr_environment(&mut self, hdr_bytes: &[u8]) -> Result<(), RenderError> {
+        self.retained.valid = false;
         let hdr = parse_radiance_hdr(hdr_bytes)?;
         self.ibl.upload_hdr_image(&self.queue, &hdr);
         Ok(())
@@ -1790,6 +2030,9 @@ impl PbrRenderer {
     /// Uploads an independent skeleton's joint matrix palette (`<= 64` joints) into dynamic `slot`.
     /// Slot `0` is reserved for identity (unskinned meshes); animated characters use `1..N`.
     pub fn update_skin_palette(&mut self, slot: u32, matrices: &[Mat4]) {
+        if slot == 0 {
+            self.retained.valid = false;
+        }
         let slot_idx = slot as usize;
         self.ensure_skin_capacity(slot_idx + 1);
         let uniform = SkinUniform::from_matrices(matrices);
@@ -1830,11 +2073,7 @@ impl PbrRenderer {
                 contents: &self.skin_staging,
                 usage: wgpu::BufferUsages::UNIFORM
                     | wgpu::BufferUsages::COPY_DST
-                    | if self.vulkan.is_some() {
-                        shadow_cache::palette_usage()
-                    } else {
-                        wgpu::BufferUsages::empty()
-                    },
+                    | shadow_cache::palette_usage(self.backend),
             });
         self.skin_capacity = next_cap;
         if let Some(frame) = &mut self.vulkan {
@@ -1843,6 +2082,7 @@ impl PbrRenderer {
         if let Some(cache) = &mut self.shadow_cache {
             cache.invalidate()
         }
+        self.bundles.invalidate();
         self.shadow_bind_group = create_shadow_bind_group(
             &self.device,
             &self.shadow_bind_group_layout,
@@ -1862,7 +2102,11 @@ impl PbrRenderer {
     }
 
     pub fn set_clear_color(&mut self, r: f64, g: f64, b: f64, a: f64) {
-        self.clear_color = wgpu::Color { r, g, b, a };
+        let color = wgpu::Color { r, g, b, a };
+        if self.clear_color != color {
+            self.retained.valid = false;
+        }
+        self.clear_color = color;
     }
 
     pub fn set_debug_flags(&mut self, flags: DebugDrawFlags) {
@@ -1879,13 +2123,18 @@ impl PbrRenderer {
         if self.surface_config.width == w && self.surface_config.height == h {
             return;
         }
+        self.retained.valid = false;
         #[cfg(target_os = "android")]
         self.schedule.reset();
         self.surface_config.width = w;
         self.surface_config.height = h;
         self.surface.configure(&self.device, &self.surface_config);
-        if let Some(frame) = self.vulkan.as_deref_mut().filter(|f| f.capture.is_some()) {
-            frame.capture = Some(vulkan::Capture::new(&self.device, &self.surface_config));
+        if let Some(previous) = &self.capture {
+            self.capture = Some(capture::Capture::new(
+                &self.device,
+                &self.surface_config,
+                previous.direct(),
+            ));
         }
 
         let (scene_tex, scene_view) =
@@ -1933,64 +2182,102 @@ impl PbrRenderer {
     }
 
     pub fn upload_mesh(&mut self, mesh_id: u32, mesh: &MeshData) {
+        self.retained.valid = false;
         if let Some(cache) = &mut self.shadow_cache {
             cache.invalidate()
         }
-        let gpu_mesh = GpuMesh::from_mesh_data(&self.device, mesh);
+        let vertices = GpuMesh::vertices(mesh);
+        let mut gpu_mesh = ResidentMesh::upload(&self.device, &vertices, &mesh.indices, false);
+        if self.paint_pipeline.is_some() {
+            if let Some(extent) = receivers::rigid_extent(mesh) {
+                gpu_mesh.prepare_small_caster(&self.device, &vertices, &mesh.indices);
+                self.paint.rigid.insert(mesh_id, extent);
+            } else {
+                self.paint.rigid.remove(&mesh_id);
+            }
+        }
+        self.bundles.invalidate();
+        if self.backend == BackendKind::WebGpu {
+            self.visibility.set_bounds(mesh_id, mesh);
+        }
         self.gpu_meshes.insert(mesh_id, gpu_mesh);
     }
 
     /// Upload a mesh with optional per-vertex linear tint, sharing no mutable state.
     pub fn upload_stream(&mut self, id: u32, vertices: &[StreamVertex], indices: &[u32]) {
+        self.retained.valid = false;
         if let Some(cache) = &mut self.shadow_cache {
             cache.invalidate()
         }
+        self.paint.rigid.remove(&id);
+        self.bundles.invalidate();
         self.gpu_meshes.insert(
             id,
-            GpuMesh::from_stream(&self.device, vertices, indices, self.shadow_cache.is_some()),
+            ResidentMesh::upload(&self.device, vertices, indices, self.shadow_cache.is_some()),
         );
     }
 
     /// Share both handles for immutable bind poses. The caller owns the
     /// invariant that no CPU vertex or topology writes follow this operation.
     pub fn share_stream(&mut self, id: u32, base: u32) -> bool {
+        self.retained.valid = false;
         let Some(source) = self.gpu_meshes.get(&base) else {
             return false;
         };
-        let view = GpuMesh {
-            vertex_buffer: source.vertex_buffer.clone(),
-            index_buffer: source.index_buffer.clone(),
-            index_count: source.index_count,
+        let view = ResidentMesh {
+            format: source.format,
+            depth: source.depth.clone(),
+            depth_welded: source.depth_welded,
+            mesh: GpuMesh {
+                vertex_buffer: source.vertex_buffer.clone(),
+                index_buffer: source.index_buffer.clone(),
+                index_count: source.index_count,
+            },
         };
         if let Some(cache) = &mut self.shadow_cache {
             cache.invalidate()
         }
+        self.paint.rigid.remove(&id);
+        self.bundles.invalidate();
         self.gpu_meshes.insert(id, view);
         true
     }
 
     /// Allocate only a vertex stream. A cloned wgpu handle references the original index buffer.
     pub fn instance_stream(&mut self, id: u32, base: u32, vertices: &[StreamVertex]) -> bool {
+        self.retained.valid = false;
         let Some(source) = self.gpu_meshes.get(&base) else {
             return false;
         };
         if std::mem::size_of_val(vertices) as u64 != source.vertex_buffer.size() {
             return false;
         }
-        let mesh = GpuMesh {
-            vertex_buffer: self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("OgreWM Instance VertexBuffer"),
-                    contents: bytemuck::cast_slice(vertices),
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                }),
-            index_buffer: source.index_buffer.clone(),
-            index_count: source.index_count,
+        let mesh = ResidentMesh {
+            format: source.format,
+            // Private vertex streams can disagree at a previously welded seam.
+            depth: if source.depth_welded {
+                None
+            } else {
+                source.depth.clone()
+            },
+            depth_welded: false,
+            mesh: GpuMesh {
+                vertex_buffer: self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("OgreWM Instance VertexBuffer"),
+                        contents: bytemuck::cast_slice(vertices),
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    }),
+                index_buffer: source.index_buffer.clone(),
+                index_count: source.index_count,
+            },
         };
         if let Some(cache) = &mut self.shadow_cache {
             cache.invalidate()
         }
+        self.paint.rigid.remove(&id);
+        self.bundles.invalidate();
         self.gpu_meshes.insert(id, mesh);
         true
     }
@@ -1998,19 +2285,85 @@ impl PbrRenderer {
     /// Reorder a resident stream at bind time, before sharing its index buffer.
     /// Neither handle is replaced. Callers must supply a permutation of the original vertices.
     pub fn reorder_stream(&mut self, id: u32, vertices: &[StreamVertex], indices: &[u32]) -> bool {
+        self.reorder_for_depth(id, vertices, indices, false)
+    }
+
+    /// As reorder_stream for GPU-only deformation. Depth indices can share
+    /// seams until a CPU edit, while the colour topology remains independent.
+    pub fn reorder_immutable_stream(
+        &mut self,
+        id: u32,
+        vertices: &[StreamVertex],
+        indices: &[u32],
+    ) -> bool {
+        self.reorder_for_depth(id, vertices, indices, true)
+    }
+
+    fn reorder_for_depth(
+        &mut self,
+        id: u32,
+        vertices: &[StreamVertex],
+        indices: &[u32],
+        immutable: bool,
+    ) -> bool {
+        self.retained.valid = false;
         let Some(mesh) = self.gpu_meshes.get(&id) else {
             return false;
         };
         if size_of_val(vertices) as u64 != mesh.vertex_buffer.size()
-            || size_of_val(indices) as u64 != mesh.index_buffer.size()
+            || indices.len() != mesh.index_count as usize
             || indices.iter().any(|&i| i as usize >= vertices.len())
+            // Remapping a shared topology would corrupt instances that kept
+            // their own vertex order. Reject before touching either buffer.
+            || self.gpu_meshes.values().any(|m| m.index_buffer == mesh.index_buffer
+                && m.vertex_buffer != mesh.vertex_buffer)
         {
             return false;
         }
+        rigid::invalidate_aliases(&mut self.paint.rigid, &mesh.vertex_buffer, |key| {
+            self.gpu_meshes.get(&key).map(|m| &m.vertex_buffer)
+        });
         self.queue
             .write_buffer(&mesh.vertex_buffer, 0, bytemuck::cast_slice(vertices));
-        self.queue
-            .write_buffer(&mesh.index_buffer, 0, bytemuck::cast_slice(indices));
+        mesh.write_indices(&self.queue, indices);
+        // The colour, coverage and CPU streams keep their exact primitive order.
+        // Prepare this only once topology has been finalized, before instancing.
+        // WebGL 2 deforms every caster inside each shadow draw. Restrict
+        // its extra buffer to large, shared GPU-only morph streams.
+        let gl_depth = self.backend == BackendKind::WebGl2 && immutable;
+        let prepared_depth = (self.backend == BackendKind::WebGpu
+            || cfg!(feature = "depth-locality"))
+            && self
+                .shadow_cache
+                .as_ref()
+                .is_some_and(|c| c.accepts_mesh(mesh));
+        let enabled = (gl_depth || prepared_depth)
+            && mesh.format == wgpu::IndexFormat::Uint32
+            && shadow_cache::eligible(vertices);
+        let order = enabled
+            .then(|| depth_order::prepare(vertices.len(), indices, immutable.then_some(vertices)))
+            .flatten();
+        let welded = order.as_ref().is_some_and(|(_, welded)| *welded);
+        let depth = order.map(|(ordered, _)| {
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("OgreWM depth indices"),
+                    contents: bytemuck::cast_slice(&ordered),
+                    usage: wgpu::BufferUsages::INDEX,
+                })
+        });
+        // Revalidate every alias, even if a replacement no longer qualifies.
+        // Recorded shadow draws retain the previous depth buffer handle.
+        self.bundles.invalidate();
+        let index = mesh.index_buffer.clone();
+        for view in self
+            .gpu_meshes
+            .values_mut()
+            .filter(|m| m.index_buffer == index)
+        {
+            view.depth = depth.clone();
+            view.depth_welded = welded;
+        }
         true
     }
 
@@ -2021,6 +2374,7 @@ impl PbrRenderer {
 
     /// Write a checked vertex range while preserving topology and both buffer handles.
     pub fn update_vertex_range(&mut self, id: u32, first: u32, vertices: &[StreamVertex]) -> bool {
+        self.retained.valid = false;
         let Some(mesh) = self.gpu_meshes.get(&id) else {
             return false;
         };
@@ -2030,7 +2384,23 @@ impl PbrRenderer {
             return false;
         }
         if !bytes.is_empty() {
+            // A shared buffer may have aliases under different mesh IDs.
+            rigid::invalidate_aliases(&mut self.paint.rigid, &mesh.vertex_buffer, |key| {
+                self.gpu_meshes.get(&key).map(|m| &m.vertex_buffer)
+            });
             self.queue.write_buffer(&mesh.vertex_buffer, offset, bytes);
+            if mesh.depth_welded {
+                self.bundles.invalidate();
+                let written = mesh.vertex_buffer.clone();
+                for view in self
+                    .gpu_meshes
+                    .values_mut()
+                    .filter(|m| m.vertex_buffer == written)
+                {
+                    view.depth = None;
+                    view.depth_welded = false;
+                }
+            }
         }
         true
     }
@@ -2055,24 +2425,32 @@ impl PbrRenderer {
     }
 
     pub fn upload_texture(&mut self, texture_id: u32, texture: &TextureData) {
+        self.retained.valid = false;
         let gpu_tex = GpuTexture::from_texture_data(&self.device, &self.queue, texture);
         self.gpu_textures.insert(texture_id, gpu_tex);
+        self.bundles.invalidate();
         self.material_bind_group_cache.clear();
     }
 
     /// Releases a GPU mesh buffer from VRAM. Returns `true` if the mesh was resident.
     pub fn unload_mesh(&mut self, mesh_id: u32) -> bool {
+        self.retained.valid = false;
         if let Some(cache) = &mut self.shadow_cache {
             cache.invalidate()
         }
+        self.paint.rigid.remove(&mesh_id);
+        self.visibility.unit.remove(&mesh_id);
         self.blend_weights.remove(&mesh_id);
+        self.bundles.invalidate();
         self.gpu_meshes.remove(&mesh_id).is_some()
     }
 
     /// Releases a GPU texture from VRAM and invalidates cached material bind groups.
     pub fn unload_texture(&mut self, texture_id: u32) -> bool {
+        self.retained.valid = false;
         let removed = self.gpu_textures.remove(&texture_id).is_some();
         if removed {
+            self.bundles.invalidate();
             self.material_bind_group_cache.clear();
         }
         removed
@@ -2085,21 +2463,44 @@ impl PbrRenderer {
         active_meshes: &HashSet<u32>,
         active_textures: &HashSet<u32>,
     ) -> (usize, usize) {
+        self.retained.valid = false;
         if let Some(cache) = &mut self.shadow_cache {
             cache.invalidate()
         }
         let before_m = self.gpu_meshes.len();
         self.gpu_meshes.retain(|id, _| active_meshes.contains(id));
         let freed_m = before_m - self.gpu_meshes.len();
+        if freed_m != 0 {
+            self.visibility.unit.retain(|id| active_meshes.contains(id));
+            self.bundles.invalidate();
+        }
+        self.paint.rigid.retain(|id, _| active_meshes.contains(id));
 
         let before_t = self.gpu_textures.len();
         self.gpu_textures
             .retain(|id, _| active_textures.contains(id));
         let freed_t = before_t - self.gpu_textures.len();
         if freed_t > 0 {
+            self.bundles.invalidate();
             self.material_bind_group_cache.clear();
         }
         (freed_m, freed_t)
+    }
+
+    /// Allocated bytes of resident mesh buffers. Excludes transient driver resources.
+    pub fn gpu_mesh_bytes(&self) -> u64 {
+        let mut buffers: Vec<_> = self
+            .gpu_meshes
+            .values()
+            .flat_map(|m| {
+                [&m.vertex_buffer, &m.index_buffer]
+                    .into_iter()
+                    .chain(m.depth.as_ref())
+            })
+            .collect();
+        buffers.sort_unstable();
+        buffers.dedup();
+        buffers.into_iter().map(wgpu::Buffer::size).sum()
     }
 
     pub fn resource_stats(&self) -> GpuResourceStats {
@@ -2159,6 +2560,7 @@ impl PbrRenderer {
         self.material_capacity = next_cap;
         // All slots must be populated on the replacement buffer.
         self.material_frame.uniforms.clear();
+        self.bundles.invalidate();
         self.material_bind_group_cache.clear();
     }
 
@@ -2167,7 +2569,10 @@ impl PbrRenderer {
             return;
         }
         let next_cap = required.next_power_of_two().max(INITIAL_INSTANCE_CAPACITY);
-        self.instance_buffer = create_instance_buffer(&self.device, next_cap);
+        self.bundles.invalidate();
+        self.visibility.filter = None;
+        self.instance_buffer = create_instance_buffer(&self.device, next_cap, self.backend);
+        self.instance_uploads.previous.clear();
         if let Some(frame) = &mut self.vulkan {
             frame.instances.clear();
         }
@@ -2239,6 +2644,23 @@ impl PbrRenderer {
         self.material_bind_group_cache.insert(key, bg);
     }
 
+    /// A surface image was acquired and sent to present on the last render call.
+    /// This reports a handoff to the compositor, not physical scan-out.
+    pub fn last_frame_presented(&self) -> bool {
+        self.frame_presented
+    }
+
+    /// Dirty draw rows, uploaded instance bytes (including coalesced gaps)
+    /// and queue writes in the last frame. Android's staging belt returns None.
+    pub fn instance_upload_stats(&self) -> Option<[u32; 3]> {
+        self.vulkan.is_none().then_some(self.instance_uploads.stats)
+    }
+
+    /// Actual depth-only calls for all shadow tiles after instancing.
+    pub fn last_shadow_draw_calls(&self) -> u32 {
+        self.shadow_draws
+    }
+
     /// Executes Shadow Map -> Instanced PBR Scene -> Compositor Post-Process passes.
     pub fn render_instanced(
         &mut self,
@@ -2249,6 +2671,10 @@ impl PbrRenderer {
         materials: &[PbrMaterial],
         textures: &[TextureData],
     ) -> Result<FrameRenderStats, RenderError> {
+        self.instance_uploads.stats = [0; 3];
+        self.relocation.stats = [0; 3];
+        self.frame_presented = false;
+        self.shadow_draws = 0;
         if !meshes.is_empty() {
             self.ensure_active_meshes_uploaded(batches, meshes);
         }
@@ -2256,8 +2682,10 @@ impl PbrRenderer {
             self.ensure_active_textures_uploaded(batches, materials, textures);
         }
         self.ensure_material_capacity(batches.len().min(materials.len().saturating_add(1)));
+        #[cfg(any(not(feature = "native-shadow-batch"), target_arch = "wasm32"))]
         self.ensure_instance_capacity(instances.len().max(1));
 
+        let mut clean = self.retained.begin();
         let fallback_cam;
         let active_camera = if let Some(camera) = scene.active_camera() {
             camera
@@ -2284,6 +2712,7 @@ impl PbrRenderer {
             &self.compositor,
         );
         let light_uniform = LightArrayUniform::from_scene_manager(scene, &self.compositor);
+        let three_directional = lighting::three_directional(self.backend, &light_uniform);
         let post_uniform = CompositorUniform::from_config(
             &self.compositor,
             self.surface_config.width,
@@ -2299,10 +2728,7 @@ impl PbrRenderer {
                 coverage: self.animated.is_some() && vulkan::coverage_enabled(),
                 msaa: self.scene_msaa_view.is_some(),
                 bloom: self.compositor.bloom_intensity > 0.001,
-                capture: self
-                    .vulkan
-                    .as_ref()
-                    .is_some_and(|frame| frame.capture.is_some()),
+                capture: self.capture.is_some(),
             },
         );
         let draw_shadows = plan.runs(Pass::Shadow);
@@ -2354,6 +2780,7 @@ impl PbrRenderer {
                 self.cascade_staging[off..off + b.len()].copy_from_slice(b);
             }
             if self.last_cascades != self.cascade_staging {
+                clean = false;
                 self.queue
                     .write_buffer(&self.shadow_cascade_buffer, 0, &self.cascade_staging);
                 self.last_cascades.clone_from(&self.cascade_staging);
@@ -2361,16 +2788,19 @@ impl PbrRenderer {
         }
         let camera = bytemuck::bytes_of(&cam_uniform);
         if self.last_camera.as_ref().map(bytemuck::bytes_of) != Some(camera) {
+            clean = false;
             self.queue.write_buffer(&self.camera_buffer, 0, camera);
             self.last_camera = Some(cam_uniform);
         }
         let lights = bytemuck::bytes_of(&light_uniform);
         if self.last_lights.as_ref().map(bytemuck::bytes_of) != Some(lights) {
+            clean = false;
             self.queue.write_buffer(&self.light_buffer, 0, lights);
             self.last_lights = Some(light_uniform);
         }
         let post_bytes = bytemuck::bytes_of(&post_uniform);
         if self.last_post.as_ref().map(bytemuck::bytes_of) != Some(post_bytes) {
+            clean = false;
             self.queue
                 .write_buffer(&self.post_uniform_buffer, 0, post_bytes);
             self.last_post = Some(post_uniform);
@@ -2405,6 +2835,68 @@ impl PbrRenderer {
             active_camera.position,
             self.material_stride as usize,
         );
+        if self.paint_pipeline.is_some() {
+            self.paint.prepare(
+                &self.material_frame,
+                self.material_stride as usize,
+                batches,
+                materials,
+                &mut self.stream_instances,
+                &self.blend_weights,
+            );
+        }
+        // Encoding changes must invalidate a retained frame even when the new
+        // raw bytes coincide with an earlier non-affine transform.
+        let previous_affine = self.rigid_affine;
+        let rigid_slot = self.prepare_rigid(batches, materials, &light_uniform, &cam_uniform);
+        clean &= previous_affine == self.rigid_affine;
+        let retain = !self.debug_flags.any_enabled()
+            && self
+                .retained
+                .eligible(batches, size_of_val(self.stream_instances.as_slice()));
+        // Only the web backends upload exactly this stream. Native shadow
+        // grouping can append depth rows, and Vulkan has a separate belt.
+        let uploaded =
+            cfg!(target_arch = "wasm32").then_some(self.instance_uploads.previous.as_slice());
+        let reuse = retain
+            && self.retained.check(
+                clean && dirty.is_empty(),
+                batches,
+                bytemuck::cast_slice(&self.stream_instances),
+                uploaded,
+                &self.material_frame,
+            );
+        let draw_shadows = draw_shadows && !reuse;
+        #[cfg(all(feature = "native-shadow-batch", not(target_arch = "wasm32")))]
+        {
+            // Keep independently optimized paint ranges and indirect draws
+            // intact. Only the native direct path needs extra depth rows.
+            if draw_shadows
+                && self.paint_pipeline.is_none()
+                && matches!(self.backend, BackendKind::Metal | BackendKind::Vulkan)
+            {
+                self.shadow_groups.prepare(
+                    batches,
+                    &mut self.stream_instances,
+                    shadow_batch::Tiles {
+                        count: active_shadow_tiles,
+                        extent: self.shadow_extent,
+                        eye: active_camera.position,
+                        forward: ogre_core::Vec3::from_slice(&cam_uniform.camera_forward),
+                        splits: cascade_splits,
+                    },
+                    |id| {
+                        self.gpu_meshes
+                            .get(&id)
+                            .filter(|m| m.index_count > 0)
+                            .map(|m| (&m.vertex_buffer, &m.index_buffer, m.index_count))
+                    },
+                );
+            } else {
+                self.shadow_groups.clear();
+            }
+            self.ensure_instance_capacity(self.stream_instances.len().max(1));
+        }
         for i in 0..self.material_frame.keys.len() {
             let (albedo, normal, orm, emissive) = self.material_frame.keys[i];
             self.get_or_create_material_bind_group(albedo, normal, orm, emissive);
@@ -2418,8 +2910,8 @@ impl PbrRenderer {
         }
 
         // Only Android Vulkan submits the offscreen passes independently.
-        // All other backends retain their original single submission.
-        let mut output = if self.vulkan.is_none() {
+        // Other backends use one submission after any simulator setup.
+        let mut output = if self.vulkan.is_none() && plan.runs(Pass::Present) {
             let Some(output) =
                 acquire_image(&self.surface, &self.device, &self.surface_config, false)?
             else {
@@ -2465,9 +2957,20 @@ impl PbrRenderer {
                 &self.instance_buffer,
                 instance_bytes,
             );
-        } else if !instance_bytes.is_empty() {
-            self.queue
-                .write_buffer(&self.instance_buffer, 0, instance_bytes);
+        } else if !cfg!(target_arch = "wasm32") || !reuse {
+            let mut target = relocate::Target {
+                device: &self.device,
+                queue: &self.queue,
+                encoder: &mut encoder,
+                instances: &self.instance_buffer,
+            };
+            self.instance_uploads
+                .write(instance_bytes, |offset, data, previous| {
+                    if let Some(filter) = &mut self.visibility.filter {
+                        filter.mark_write(offset, data.len());
+                    }
+                    self.relocation.upload(&mut target, offset, data, previous)
+                });
         }
 
         let debug_vertex_count = if self.debug_flags.any_enabled() {
@@ -2487,6 +2990,31 @@ impl PbrRenderer {
             0
         };
 
+        let indirect =
+            !reuse && self.prepare_indirect(batches, materials, &cam_uniform, &mut encoder);
+        if !indirect && !reuse {
+            if let Some(filter) = &mut self.visibility.filter {
+                filter.invalidate();
+            }
+        }
+        if indirect {
+            // Compaction changes the instance stream and draw arguments.
+            self.bundles.invalidate();
+        } else if !reuse {
+            self.prepare_bundles(
+                batches,
+                materials,
+                if draw_shadows { active_shadow_tiles } else { 0 },
+                three_directional,
+            );
+        }
+        let rigid_frame = if reuse {
+            None
+        } else {
+            rigid_slot.and_then(|slot| self.rigid_pipelines[slot].as_deref())
+        };
+        let recorded = self.bundles.ready.as_ref();
+        let scene_bundle = recorded.and_then(|b| b.scene.as_ref().map(|scene| (scene, b.draws)));
         let mut timing = self.timer.as_mut().and_then(GpuTimer::begin);
         // Pass 1: 3-Cascade Directional Shadow Map Atlas (1536x512, single render pass via viewports)
         if draw_shadows {
@@ -2519,8 +3047,11 @@ impl PbrRenderer {
                 occlusion_query_set: None,
             });
 
-            shadow_pass.set_pipeline(&self.shadow_pipeline);
-            shadow_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+            if recorded.is_none() {
+                shadow_pass
+                    .set_pipeline(rigid_frame.map_or(&self.shadow_pipeline, |rigid| &rigid.shadow));
+                shadow_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+            }
 
             let mut cached = false;
             let mut prepared_indices = None;
@@ -2528,7 +3059,20 @@ impl PbrRenderer {
                 .shadow_cache
                 .as_ref()
                 .and_then(ShadowCache::depth_instances);
-            for tile_idx in 0..active_shadow_tiles {
+            // Test original, unpacked transforms. The first cascade is never
+            // sampled if even the nearest possible receiver is beyond split 0.
+            let skip_near = self.receiver_culling
+                && self.active_msaa_samples == 1
+                && self.shadow_extent.is_none()
+                && receivers::beyond_near(
+                    &self.paint,
+                    batches,
+                    instances,
+                    materials,
+                    &self.blend_weights,
+                    &cam_uniform,
+                );
+            for tile_idx in usize::from(skip_near)..active_shadow_tiles {
                 let tile_x = (tile_idx as u32) * SHADOW_TILE_SIZE;
                 shadow_pass.set_viewport(
                     tile_x as f32,
@@ -2539,6 +3083,11 @@ impl PbrRenderer {
                     1.0,
                 );
                 shadow_pass.set_scissor_rect(tile_x, 0, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
+                if let Some(bundle) = recorded {
+                    shadow_pass.execute_bundles(std::iter::once(&bundle.shadows[tile_idx]));
+                    self.shadow_draws += bundle.casters;
+                    continue;
+                }
                 let dyn_off = (tile_idx as u32) * (self.shadow_cascade_stride as u32);
 
                 // The cascade/spot offset changes at every tile boundary.
@@ -2546,6 +3095,20 @@ impl PbrRenderer {
                 let mut bound_mesh = None;
                 for (index, batch) in batches.iter().enumerate() {
                     if !batch.cast_shadows || batch.instance_count == 0 {
+                        continue;
+                    }
+                    #[cfg(all(feature = "native-shadow-batch", not(target_arch = "wasm32")))]
+                    let Some(batch) = self.shadow_groups.replacement(index, tile_idx, batch) else {
+                        continue;
+                    };
+                    // Per-object shadow extents can exclude a different subset
+                    // for each cascade. Keep independent draws in that case.
+                    let merged = if self.shadow_extent.is_none() {
+                        self.paint.end(index)
+                    } else {
+                        None
+                    };
+                    if merged == Some(0) {
                         continue;
                     }
                     // A grouped draw can span multiple depths. Keep all tiles for it.
@@ -2569,6 +3132,7 @@ impl PbrRenderer {
                     if gpu_mesh.index_count == 0 {
                         continue;
                     }
+                    self.shadow_draws += 1;
                     let prepared = self.shadow_cache.as_ref().and_then(|cache| {
                         cache
                             .prepared(index)
@@ -2576,7 +3140,11 @@ impl PbrRenderer {
                     });
                     if let (Some(instances), Some((_, _, base))) = (&mut depth_instances, prepared)
                     {
-                        instances.push(gpu_mesh, base as u32);
+                        instances.push(
+                            gpu_mesh.shadow_indices(),
+                            gpu_mesh.index_count,
+                            base as u32,
+                        );
                         continue;
                     }
                     // vs_prepared reads world positions and the cascade only.
@@ -2600,12 +3168,10 @@ impl PbrRenderer {
                             shadow_pass.set_vertex_buffer(0, positions.slice(..));
                             cached = true;
                         }
-                        if prepared_indices != Some(&gpu_mesh.index_buffer) {
-                            shadow_pass.set_index_buffer(
-                                gpu_mesh.index_buffer.slice(..),
-                                wgpu::IndexFormat::Uint32,
-                            );
-                            prepared_indices = Some(&gpu_mesh.index_buffer);
+                        let indices = gpu_mesh.shadow_indices();
+                        if prepared_indices != Some(indices) {
+                            shadow_pass.set_index_buffer(indices.slice(..), gpu_mesh.format);
+                            prepared_indices = Some(indices);
                         }
                         shadow_pass.draw_indexed(0..gpu_mesh.index_count, base, 0..1);
                         bound_mesh = None;
@@ -2618,17 +3184,16 @@ impl PbrRenderer {
                     }
                     if bound_mesh != Some(batch.mesh_id) {
                         shadow_pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
-                        shadow_pass.set_index_buffer(
-                            gpu_mesh.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
+                        let indices = gpu_mesh.shadow_indices();
+                        shadow_pass.set_index_buffer(indices.slice(..), gpu_mesh.format);
                         bound_mesh = Some(batch.mesh_id);
                     }
-                    let end = batch.first_instance + batch.instance_count;
+                    let end = merged.unwrap_or(batch.first_instance + batch.instance_count);
                     shadow_pass.draw_indexed(0..gpu_mesh.index_count, 0, batch.first_instance..end);
                 }
                 if let Some(instances) = depth_instances.as_mut().filter(|i| i.has_draws()) {
-                    instances.draw_tile(&mut shadow_pass, &self.shadow_bind_group, dyn_off);
+                    self.shadow_draws -=
+                        instances.draw_tile(&mut shadow_pass, &self.shadow_bind_group, dyn_off);
                     shadow_pass.set_pipeline(&self.shadow_pipeline);
                 }
             }
@@ -2672,14 +3237,15 @@ impl PbrRenderer {
                     batches,
                     grid,
                 ) {
-                    filter.encode(&mut encoder, timing.as_mut().map(|t| t.visibility()));
+                    let stamps = timing.as_mut().map(|t| t.visibility(&mut encoder));
+                    filter.encode(&mut encoder, stamps);
                 }
             }
         }
 
         // Pass 2: Main Offscreen Instanced PBR + Optional HDRI Skybox Pass (MSAA 1x or 4x)
         let mut draw_calls = 0u32;
-        {
+        if !reuse {
             let (color_view, resolve_target, store_op) = match &self.scene_msaa_view {
                 Some(msaa_view) => (
                     msaa_view,
@@ -2688,6 +3254,58 @@ impl PbrRenderer {
                 ),
                 None => (&self.scene_color_view, None, plan.store(Resource::Color)),
             };
+            // On the iOS Metal simulator the first completed instanced
+            // actor pass can disagree with later UV gradients. Run the
+            // actual animated materials once per pipeline before presenting
+            // or capturing a frame. Neither attachment leaves this pass.
+            #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            if let Some(actors) = self
+                .animated
+                .as_mut()
+                .filter(|a| a.needs_metal_setup && a.stats()[0] != 0)
+            {
+                let mut setup = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Metal simulator animated material setup"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(self.clear_color),
+                            store: wgpu::StoreOp::Discard,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                actors.draw(
+                    &self.device,
+                    three_directional,
+                    &mut setup,
+                    &self.material_frame,
+                    &self.gpu_meshes,
+                    &self.material_bind_group_cache,
+                    &self.frame_bind_group,
+                    self.material_stride,
+                    batches,
+                );
+                drop(setup);
+                // A second pass in the same submission still shows the
+                // discrepancy. Wait only for this specific startup work.
+                let submitted = self.queue.submit([encoder.finish()]);
+                self.device
+                    .poll(wgpu::Maintain::WaitForSubmissionIndex(submitted));
+                actors.needs_metal_setup = false;
+                encoder = self.device.create_command_encoder(&Default::default());
+            }
+
             let mut scene_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("OgreWM Scene PBR RenderPass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2713,6 +3331,8 @@ impl PbrRenderer {
 
             if let Some(actors) = &self.animated {
                 actors.draw(
+                    &self.device,
+                    three_directional,
                     &mut scene_pass,
                     &self.material_frame,
                     &self.gpu_meshes,
@@ -2723,7 +3343,10 @@ impl PbrRenderer {
                 );
                 draw_calls += actors.stats()[0];
             }
-            if !instances.is_empty() {
+            if let Some((scene, draws)) = scene_bundle {
+                scene_pass.execute_bundles(std::iter::once(scene));
+                draw_calls += draws;
+            } else if !instances.is_empty() {
                 scene_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
             }
             let frame = &self.material_frame;
@@ -2748,7 +3371,9 @@ impl PbrRenderer {
                         bound_pipeline: &mut Option<(usize, bool, bool)>,
                         draw_calls: &mut u32| {
                 let batch = &batches[index];
-                if self.animated.as_ref().is_some_and(|a| a.contains(index))
+                let merged = self.paint.end(index);
+                if merged == Some(0)
+                    || self.animated.as_ref().is_some_and(|a| a.contains(index))
                     || batch.instance_count == 0
                 {
                     return;
@@ -2783,14 +3408,39 @@ impl PbrRenderer {
                     None
                 };
                 let bound_pipeline_is_prepared = matches!(*bound_pipeline, Some((_, true, _)));
-                let pipeline = (mode, pose.is_some(), masked);
+                let pipeline = (
+                    if merged.is_some() { 3 } else { mode },
+                    pose.is_some(),
+                    masked,
+                );
                 if *bound_pipeline != Some(pipeline) {
                     let pbr = match pipeline {
+                        (3, _, _) => rigid_frame.map_or_else(
+                            || self.paint_pipeline.as_ref().unwrap(),
+                            |rigid| &rigid.painted,
+                        ),
                         (side, _, true) => &self.masked_pipelines[side],
                         (side, true, _) => &self.pose_pipelines.as_ref().unwrap()[side],
-                        (0, false, _) => &self.pbr_pipeline,
-                        (1, false, _) => &self.pbr_double_sided_pipeline,
-                        _ => &self.pbr_transparent_pipeline,
+                        (0, false, _) => rigid_frame.map_or_else(
+                            || {
+                                self.pbr_pipeline.surface(
+                                    &self.device,
+                                    three_directional,
+                                    frame.coated[mode],
+                                )
+                            },
+                            |rigid| &rigid.opaque,
+                        ),
+                        (1, false, _) => self.pbr_double_sided_pipeline.surface(
+                            &self.device,
+                            three_directional,
+                            frame.coated[mode],
+                        ),
+                        _ => self.pbr_transparent_pipeline.surface(
+                            &self.device,
+                            three_directional,
+                            frame.coated[mode],
+                        ),
                     };
                     pass.set_pipeline(pbr);
                     *bound_pipeline = Some(pipeline);
@@ -2802,24 +3452,34 @@ impl PbrRenderer {
                     pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 }
                 if *bound_mesh != Some(batch.mesh_id) {
-                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.format);
                     *bound_mesh = Some(batch.mesh_id);
                 }
-                let end = batch.first_instance + batch.instance_count;
-                pass.draw_indexed(0..mesh.index_count, 0, batch.first_instance..end);
+                let end = merged.unwrap_or(batch.first_instance + batch.instance_count);
+                if indirect {
+                    self.visibility
+                        .filter
+                        .as_ref()
+                        .unwrap()
+                        .draw(pass, batch.first_instance);
+                } else {
+                    pass.draw_indexed(0..mesh.index_count, 0, batch.first_instance..end);
+                }
                 *draw_calls += 1;
             };
-            for &index in &frame.opaque {
-                draw(
-                    &mut scene_pass,
-                    index,
-                    0,
-                    &mut bound_skin,
-                    &mut bound_material,
-                    &mut bound_mesh,
-                    &mut bound_pipeline,
-                    &mut draw_calls,
-                );
+            if scene_bundle.is_none() {
+                for &index in &frame.opaque {
+                    draw(
+                        &mut scene_pass,
+                        index,
+                        0,
+                        &mut bound_skin,
+                        &mut bound_material,
+                        &mut bound_mesh,
+                        &mut bound_pipeline,
+                        &mut draw_calls,
+                    );
+                }
             }
             for &index in &frame.double_sided {
                 draw(
@@ -2868,7 +3528,7 @@ impl PbrRenderer {
         }
 
         // Pass 2.5: Multi-Stage Dual Kawase Bloom Pyramid (half-res + quarter-res HDR)
-        if plan.runs(Pass::Bloom) {
+        if !reuse && plan.runs(Pass::Bloom) {
             self.bloom.encode_timed(
                 &mut encoder,
                 timing.as_mut().map(|t| t.render(RenderStage::Bloom)),
@@ -2937,7 +3597,7 @@ impl PbrRenderer {
                 }
             }
         }
-        let capture = self.vulkan.as_ref().and_then(|f| f.capture.as_ref());
+        let capture = self.capture.as_ref();
         let display_view;
         let swapchain_view = if let Some(copy) = capture {
             &copy.view
@@ -2975,9 +3635,16 @@ impl PbrRenderer {
             timing.resolve(&mut encoder);
         }
         if let Some(copy) = capture {
-            copy.copy(&mut encoder);
+            copy.finish(&mut encoder);
         }
+        #[cfg(target_arch = "wasm32")]
         self.queue.submit([encoder.finish()]);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(capture) = self.capture.as_mut() {
+            capture.submit(&self.device, &self.queue, encoder.finish());
+        } else {
+            self.queue.submit([encoder.finish()]);
+        }
         if let Some(frame) = self.vulkan.as_deref_mut().filter(|_| combined) {
             frame.belt.recall();
         }
@@ -2989,6 +3656,9 @@ impl PbrRenderer {
                 });
             });
         }
+        self.retained.valid = retain;
+        self.retained.reused = reuse;
+        self.frame_presented = output.is_some();
         if let Some(timing) = timing {
             timing.submitted();
         }
@@ -3037,11 +3707,12 @@ fn resolve_image(
 
 struct ScenePipelines {
     animated: Option<animated::Animated>,
-    pbr_pipeline: wgpu::RenderPipeline,
+    pbr_pipeline: lighting::Variant,
+    paint_pipeline: Option<wgpu::RenderPipeline>,
     masked_pipelines: [wgpu::RenderPipeline; 2],
     pose_pipelines: Option<[wgpu::RenderPipeline; 2]>,
-    pbr_double_sided_pipeline: wgpu::RenderPipeline,
-    pbr_transparent_pipeline: wgpu::RenderPipeline,
+    pbr_double_sided_pipeline: lighting::Variant,
+    pbr_transparent_pipeline: lighting::Variant,
     skybox_pipeline: wgpu::RenderPipeline,
     debug_pipeline: wgpu::RenderPipeline,
 }
@@ -3123,7 +3794,9 @@ fn create_scene_pipelines(
     scene_color_format: wgpu::TextureFormat,
     sample_count: u32,
     has_shadow_cache: bool,
+    backend: BackendKind,
 ) -> ScenePipelines {
+    let paint_enabled = paint::enabled(backend);
     let (vertex_layout, instance_layout) = stream_layouts();
     let animated = has_shadow_cache.then(|| {
         animated::Animated::new(
@@ -3132,84 +3805,131 @@ fn create_scene_pipelines(
             material_bind_group_layout,
             scene_color_format,
             sample_count,
+            backend,
         )
     });
     let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("OgreWM PBR Shader"),
-        source: wgpu::ShaderSource::Wgsl(PBR_WGSL_SOURCE.into()),
+        source: wgpu::ShaderSource::Wgsl(if paint_enabled {
+            format!(
+                "{}\n{}",
+                lighting::shader(backend),
+                include_str!("shaders/paint.wgsl")
+            )
+            .into()
+        } else {
+            lighting::shader(backend)
+        }),
     });
     let pbr_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("OgreWM PBR PipelineLayout"),
         bind_group_layouts: &[frame_bind_group_layout, material_bind_group_layout],
         push_constant_ranges: &[],
     });
-    let pose_attributes = wgpu::vertex_attr_array![
+    const POSE_ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
         0=>Float32x4, 1=>Float32x3, 2=>Float32x2, 9=>Float32x3
     ];
     let pose_layout = wgpu::VertexBufferLayout {
         array_stride: shadow_cache::POSE_STRIDE,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &pose_attributes,
+        attributes: &POSE_ATTRIBUTES,
     };
     let multisample = wgpu::MultisampleState {
         count: sample_count,
         ..Default::default()
     };
-    let make_pbr = |label, prepared: bool, cull_mode, transparent: bool, masked: bool| {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(&pbr_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &pbr_shader,
-                entry_point: Some(if prepared {
-                    "vs_prepared_pose"
-                } else {
-                    "vs_main"
-                }),
-                buffers: &[
-                    if prepared {
-                        pose_layout.clone()
+    let make_pbr = |label: &'static str,
+                    prepared: bool,
+                    cull_mode,
+                    transparent: bool,
+                    masked: bool,
+                    painted: bool| {
+        let pbr_shader = pbr_shader.clone();
+        let pbr_pipeline_layout = pbr_pipeline_layout.clone();
+        let (vertex_layout, instance_layout, pose_layout) = (
+            vertex_layout.clone(),
+            instance_layout.clone(),
+            pose_layout.clone(),
+        );
+        lighting::Variant::new(device, backend, move |device, options, variant| {
+            let pbr_shader = variant.unwrap_or(&pbr_shader);
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pbr_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: pbr_shader,
+                    entry_point: Some(if painted {
+                        "vs_painted"
+                    } else if prepared {
+                        "vs_prepared_pose"
                     } else {
-                        vertex_layout.clone()
-                    },
-                    instance_layout.clone(),
-                ],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &pbr_shader,
-                entry_point: Some(if masked { "fs_main" } else { "fs_unmasked" }),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: scene_color_format,
-                    blend: Some(if transparent {
-                        wgpu::BlendState::ALPHA_BLENDING
-                    } else {
-                        wgpu::BlendState::REPLACE
+                        "vs_main"
                     }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: !transparent,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample,
-            multiview: None,
-            cache: None,
+                    buffers: &[
+                        if prepared {
+                            pose_layout.clone()
+                        } else {
+                            vertex_layout.clone()
+                        },
+                        instance_layout.clone(),
+                    ],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: pbr_shader,
+                    entry_point: Some(if painted {
+                        "fs_painted"
+                    } else if masked {
+                        "fs_main"
+                    } else {
+                        "fs_unmasked"
+                    }),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: scene_color_format,
+                        blend: Some(if transparent {
+                            wgpu::BlendState::ALPHA_BLENDING
+                        } else {
+                            wgpu::BlendState::REPLACE
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: options,
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: !transparent,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample,
+                multiview: None,
+                cache: None,
+            })
         })
     };
 
     let back = Some(wgpu::Face::Back);
+    let paint_pipeline = paint_enabled.then(|| {
+        make_pbr(
+            "OgreWM PBR Instanced Color",
+            false,
+            back,
+            false,
+            false,
+            true,
+        )
+        .generic
+    });
+    let make_pbr = |label, prepared, cull, transparent, masked| {
+        make_pbr(label, prepared, cull, transparent, masked, false)
+    };
     let pbr_pipeline = make_pbr("OgreWM PBR Opaque Pipeline", false, back, false, false);
     let pbr_double_sided_pipeline = make_pbr(
         "OgreWM PBR Double-Sided Pipeline",
@@ -3222,19 +3942,20 @@ fn create_scene_pipelines(
         make_pbr("OgreWM PBR Transparent Pipeline", false, None, true, false);
     let pose_pipelines = has_shadow_cache.then(|| {
         [
-            make_pbr("OgreWM PBR Reused Pose", true, back, false, false),
+            make_pbr("OgreWM PBR Reused Pose", true, back, false, false).generic,
             make_pbr(
                 "OgreWM PBR Reused Double-Sided Pose",
                 true,
                 None,
                 false,
                 false,
-            ),
+            )
+            .generic,
         ]
     });
     let masked_pipelines = [
-        make_pbr("OgreWM PBR Mask", false, back, false, true),
-        make_pbr("OgreWM PBR Double-Sided Mask", false, None, false, true),
+        make_pbr("OgreWM PBR Mask", false, back, false, true).generic,
+        make_pbr("OgreWM PBR Double-Sided Mask", false, None, false, true).generic,
     ];
 
     let skybox_pipeline = create_skybox_pipeline(
@@ -3307,6 +4028,7 @@ fn create_scene_pipelines(
     ScenePipelines {
         animated,
         pbr_pipeline,
+        paint_pipeline,
         masked_pipelines,
         pose_pipelines,
         pbr_double_sided_pipeline,
@@ -3824,11 +4546,22 @@ fn create_material_buffer(device: &wgpu::Device, stride: u64, capacity: usize) -
     })
 }
 
-fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+fn create_instance_buffer(
+    device: &wgpu::Device,
+    capacity: usize,
+    backend: BackendKind,
+) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("OgreWM Instance Transform Buffer"),
         size: (size_of::<StreamInstance>() * capacity) as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        usage: wgpu::BufferUsages::VERTEX
+            | wgpu::BufferUsages::COPY_DST
+            | if matches!(backend, BackendKind::WebGpu | BackendKind::WebGl2) {
+                wgpu::BufferUsages::COPY_SRC
+            } else {
+                wgpu::BufferUsages::empty()
+            }
+            | indirect::storage(backend, capacity),
         mapped_at_creation: false,
     })
 }
@@ -3977,6 +4710,66 @@ mod tests {
     use crate::renderer::WgpuContext;
 
     #[test]
+    fn instance_words_cover_every_byte_without_alignment_requirements() {
+        let mut source = [0_u8; InstanceUploads::STRIDE + 1];
+        let mut target = [0_u8; InstanceUploads::STRIDE + 3];
+        for i in 0..InstanceUploads::STRIDE {
+            source[i + 1] = i as u8;
+            target[i + 3] = i as u8;
+        }
+        let (a, b) = (&source[1..], &mut target[3..]);
+        assert!(InstanceUploads::words_match(a, b));
+        for i in 0..b.len() {
+            b[i] ^= 0x80;
+            assert!(!InstanceUploads::words_match(a, b));
+            b[i] ^= 0x80;
+        }
+    }
+
+    #[test]
+    fn sparse_instance_uploads_preserve_the_complete_draw_stream() {
+        let mut uploads = InstanceUploads::default();
+        let stride = InstanceUploads::STRIDE;
+        let mut device = vec![0xff; stride * 300];
+        let mut rows = vec![0u8; stride * 256];
+        let mut submit = |state: &mut InstanceUploads, bytes: &[u8]| {
+            let mut writes = 0;
+            let mut uploaded = 0;
+            state.write(bytes, |offset, data, _| {
+                writes += 1;
+                uploaded += data.len();
+                device[offset..offset + data.len()].copy_from_slice(data);
+                (data.len() as u32, 1)
+            });
+            assert_eq!(&device[..bytes.len()], bytes);
+            assert_eq!(state.stats[1], uploaded as u32);
+            assert_eq!(state.stats[2], writes);
+            assert!(writes <= InstanceUploads::MAX_WRITES as u32);
+            state.stats
+        };
+        assert_eq!(submit(&mut uploads, &rows), [256, rows.len() as u32, 1]);
+        assert_eq!(submit(&mut uploads, &rows), [0; 3]);
+        rows[stride] = 5;
+        rows[2 * stride + 4] = 4;
+        rows[254 * stride + 3] = 3;
+        assert_eq!(submit(&mut uploads, &rows), [3, 3 * stride as u32, 2]);
+        assert_eq!(submit(&mut uploads, &rows[..stride]), [0; 3]);
+        rows.resize(300 * stride, 0);
+        assert_eq!(submit(&mut uploads, &rows), [299, 299 * stride as u32, 1]);
+        for i in (0..100).step_by(2) {
+            rows[i * stride] ^= 7;
+        }
+        rows[299 * stride] ^= 11;
+        let stats = submit(&mut uploads, &rows);
+        assert_eq!(stats[0], 51);
+        assert!(stats[1] < rows.len() as u32 / 2);
+        assert_eq!(submit(&mut uploads, &rows), [0; 3]);
+        uploads.previous.clear();
+        assert_eq!(submit(&mut uploads, &rows), [300, rows.len() as u32, 1]);
+        assert_eq!(submit(&mut uploads, &[]), [0; 3]);
+    }
+
+    #[test]
     fn shadow_bounds_include_blend_regions_and_keep_the_last_tile_open() {
         let tiles = |z| [0, 1, 2].map(|i| shadow_overlaps(z, [1.0, 2.0], i, &[8.0, 22.0, 55.0]));
         assert_eq!(tiles(4.0), [true, false, false]);
@@ -3996,6 +4789,34 @@ mod tests {
             first_instance: first,
             instance_count: 1,
         }
+    }
+
+    #[test]
+    fn only_skip_coating_on_a_wholly_uncoated_draw_list() {
+        let mut frame = MaterialFrame::default();
+        let mut mats = vec![PbrMaterial::default(); 4];
+        mats[2].double_sided = true;
+        mats[3].alpha_mode = AlphaMode::Blend;
+        let batches = [
+            batch(0, 0),
+            batch(1, 1),
+            batch(2, 2),
+            batch(3, 3),
+            batch(0, 4),
+        ];
+        let stride = align_up(size_of::<MaterialUniform>() as u64, 256) as usize;
+        for (slot, expected) in [
+            (1, [true, false, false]),
+            (2, [false, true, false]),
+            (3, [false, false, true]),
+        ] {
+            mats[slot].clearcoat = 0.5;
+            let _ = frame.prepare(&batches, &mats, &[], ogre_core::Vec3::ZERO, stride);
+            assert_eq!(frame.coated, expected);
+            mats[slot].clearcoat = 0.;
+        }
+        let _ = frame.prepare(&batches, &mats, &[], ogre_core::Vec3::ZERO, stride);
+        assert_eq!(frame.coated, [false; 3]);
     }
 
     #[test]

@@ -337,3 +337,84 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::properties::config())]
+
+        #[test]
+        fn fixed_policies_survive_arbitrary_losses_and_idle_gaps(
+            split in any::<bool>(),
+            steps in prop::collection::vec((0u64..=2*IDLE_US, any::<bool>(), 0u64..20_000), 1..100),
+        ) {
+            let mut scheduler = Scheduler::default();
+            let policy = if split { "split" } else { "single" };
+            prop_assert!(scheduler.select(policy));
+            let mut now = Instant::now();
+            let mut expected = [0u32; 3];
+            let mut waits = 0;
+            for (delta, presented, wait) in steps {
+                now += std::time::Duration::from_micros(delta);
+                prop_assert_eq!(scheduler.begin(now), !split);
+                if presented {
+                    scheduler.complete(20_000, wait);
+                    scheduler.submitted(|_| panic!("fixed policy registered a trial"));
+                    expected[usize::from(split)] += 1;
+                    waits += u64::from(wait >= WAIT_US);
+                }
+                prop_assert_eq!(scheduler.counts, expected);
+                prop_assert_eq!(scheduler.pressure, [waits, 0, 0]);
+            }
+        }
+
+        #[test]
+        fn automatic_probes_ignore_hidden_waits_and_unfinished_frames(
+            delta in 1u64..IDLE_US, wait in 0u64..WAIT_US, blocked in any::<bool>(),
+            frames in 32usize..200,
+        ) {
+            let mut scheduler = Scheduler::default();
+            let mut now = Instant::now();
+            let mut callbacks = 0;
+            for _ in 0..frames {
+                prop_assert!(scheduler.begin(now));
+                scheduler.complete(80_000, if blocked { WAIT_US + wait } else { wait });
+                scheduler.submitted(|flag| {
+                    callbacks += 1;
+                    flag.store(!blocked, Ordering::Relaxed);
+                });
+                now += std::time::Duration::from_micros(delta);
+            }
+            prop_assert_eq!(scheduler.counts, [frames as u32, 0, 0]);
+            prop_assert_eq!(scheduler.pressure[2], 0);
+            if blocked {
+                prop_assert_eq!(callbacks, 1);
+                prop_assert_eq!(scheduler.pressure[1], frames as u64 - 2);
+            } else {
+                prop_assert_eq!(scheduler.pressure, [0; 3]);
+            }
+        }
+
+        #[test]
+        fn adaptive_trial_obeys_gain_threshold_despite_one_long_interval(
+            baseline in 4_000u32..30_000, trial in 2_000u32..36_000, spike in 0usize..WINDOW
+        ) {
+            let mut scheduler = Scheduler { waits: WINDOW, ..Default::default() };
+            for i in 0..WINDOW {
+                scheduler.sample(if i == spike { IDLE_US as u32 - 1 } else { baseline });
+            }
+            prop_assert!(scheduler.split);
+            while scheduler.dwell > 0 {
+                scheduler.sample(1);
+            }
+            for i in 0..WINDOW {
+                scheduler.sample(if i == spike { IDLE_US as u32 - 1 } else { trial });
+            }
+            prop_assert_eq!(scheduler.split, trial * 100 < baseline * 92);
+            prop_assert_eq!(scheduler.pressure[2], 1);
+        }
+    }
+}

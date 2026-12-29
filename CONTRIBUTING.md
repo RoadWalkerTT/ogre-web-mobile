@@ -22,3 +22,31 @@
 ## 翻譯文件
 
 譯本與原文放在同一個目錄。未加語言後綴的頁面保留原有語言。SDK 指南與安全性政策以英文為原文，其餘頁面以繁體中文為原文。其他語言版本使用 `.en.md`、`.zh-Hant.md` 或 `.zh-Hans.md` 後綴。語言列應連到同一主題的譯本，並提供相同語言的文件目錄連結。更新範例時，請保持三個版本的指令、API 名稱、數值上限與發行版本一致。
+
+## 回歸性質測試
+
+請在儲存庫根目錄執行。需要 Rust 與 `wasm32-unknown-unknown` 目標、`wasm-pack`、可供 wgpu 無頭渲染的裝置、Node.js 24 和 Python 3。
+
+```sh
+npm ci
+npx playwright install chromium
+npm run test:properties
+```
+
+| 修正歷史 | 應保持的性質 | 測試位置 |
+|---|---|---|
+| 1.0.1–1.0.3 | 傳統網格、骨架、KTX2 和 HDR 讀取器檢查邊界、循環、截斷和解碼大小。 | `ogre-assets` + `ogre-render` → `src/properties.rs` |
+| 0.9–1.2 | glTF 保留父子關係、UV 集合、拓撲、骨架索引和色彩空間。載入失敗時只釋放該次匯入的預留資源。 | `ogre-{assets,wasm,mobile}` + `gltf.properties.test.ts` |
+| 0.7–1.0.6 | 切換渲染後端、重試 Worker 或中斷框架掛載後，只保留一個擁有者和一個渲染迴圈。 | `{lifecycle,worker,xr}.properties.test.ts` |
+| 1.0.3–1.1 | 批次失敗時不會局部寫入。兩個 WASM 版本都使用有效的控制代碼拾取物件，並保留 Unicode 名稱。 | `ogre-core` + `scene.properties.test.ts` |
+| 1.1 | 每次轉動都生效。變更父節點、外觀、裝備和 GPU 同步狀態後，角色身分與繪製順序保持正確。 | `procedural/{motion,state}.properties.test.ts` |
+| 1.1–1.3 | 快取畫面和直接渲染的像素相同。幾何、色調、燈光和姿勢改變時使舊資料失效。 | `procedural/renderer.test.ts` + `scripts/verify-packed-web.mjs` |
+| 1.3 | 射線檢測忽略未追蹤的地面。相對父節點更新時保留局部縮放。 | `ogre-physics-rapier/src/properties.rs` |
+| Vulkan | Vulkan 逾時最多重試一次。遺失影格時不採用自適應試驗結果。 | `pipeline/{scheduler,vulkan}.rs` + `timing.properties.test.ts` |
+| SDK / CI | 兩個 WASM 套件和所有公開匯出項目都必須存在。重複同步同一版本不會改變檔案。 | `scripts/test_{web_sdk_archive,privacy_gates}.py` |
+
+Rust 使用 `PROPTEST_RNG_SEED`。SDK 使用 `FC_SEED` 和 `FC_RUNS`。`OGRE_GPU_CASES` 指定每個 Chromium 後端的案例數。要在建置後重播縮減的失敗案例，請使用錯誤訊息中的 `FC_SEED` 和 `FC_PATH`，只執行該項性質測試。修正問題時保留最小的合成案例。模擬瀏覽器生命週期和排程事件無法量度實機耗時。
+
+```sh
+FC_SEED=42 FC_PATH=0 node --test --test-name-pattern='per-instance linear tints' packages/sdk/dist/procedural/renderer.test.js
+```

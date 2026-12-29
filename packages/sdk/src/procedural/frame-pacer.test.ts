@@ -47,3 +47,55 @@ it("supports unavailable surfaces, releases rejected fences and validates limits
   await pacer.drain();
   assert.equal(pacer.inFlight, 0);
 });
+
+it("groups completions without losing partial frames or crossing a tighter budget", async t => {
+  const completions: Array<() => void> = [];
+  const queue = { onSubmittedWorkDone: () => new Promise<void>(done => completions.push(done)) };
+  const frames: FrameRequestCallback[] = [];
+  const raf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = callback => frames.push(callback);
+  t.after(() => {
+    if (raf) globalThis.requestAnimationFrame = raf;
+    else Reflect.deleteProperty(globalThis, "requestAnimationFrame");
+  });
+  const tick = () => new Promise<void>(done => setImmediate(done));
+  for (const invalid of [0, 1.5, 6, NaN]) assert.throws(() => new FramePacer(queue, 5, invalid), RangeError);
+  const pacer = new FramePacer(queue, 5, 3);
+  for (let i = 0; i < 5; i++) pacer.submitted();
+  assert.equal(completions.length, 1);
+  assert.equal(pacer.inFlight, 5);
+  pacer.requestFrame(() => {}, 2);
+  assert.equal(frames.length, 0);
+  completions.shift()!();
+  await tick();
+  assert.equal(pacer.inFlight, 2);
+  assert.equal(completions.length, 1);
+  assert.equal(frames.length, 0);
+  completions.shift()!();
+  await tick();
+  assert.equal(pacer.inFlight, 0);
+  assert.equal(frames.length, 1);
+  pacer.submitted();
+  const drained = pacer.drain();
+  pacer.submitted(); // Drain waits only for earlier submissions.
+  assert.equal(completions.length, 1);
+  completions.shift()!();
+  await drained;
+  assert.equal(pacer.inFlight, 1);
+  const final = pacer.drain();
+  completions.shift()!();
+  await final;
+  assert.equal(pacer.inFlight, 0);
+});
+
+it("releases grouped frames after device loss and avoids redundant empty fences", async () => {
+  let calls = 0;
+  const queue = { onSubmittedWorkDone() { calls++; return Promise.reject(new Error("lost")); } };
+  const pacer = new FramePacer(queue, 12, 3);
+  for (let i = 0; i < 10; i++) pacer.submitted();
+  assert.equal(calls, 3);
+  await pacer.drain();
+  await pacer.drain();
+  assert.equal(calls, 4);
+  assert.equal(pacer.inFlight, 0);
+});

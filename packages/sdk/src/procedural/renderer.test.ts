@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
+import { fc, propertyOptions } from "../property.test.helpers.js";
 import { BufferGeometry, DynamicDrawUsage, Float32BufferAttribute, PlaneGeometry } from "./geometry.js";
 import { Matrix4 } from "./math.js";
 import { observeSurface, type RenderDevice } from "./render-device.js";
@@ -253,6 +254,69 @@ describe("ProceduralRenderer", () => {
     assert.deepEqual(api.rows.map(r => r[2]), [1, 2]);
   });
 
+  it("batches exact pose partitions once and reuses slots after hiding, resetting or a failed upload", () => {
+    class Atlas extends Device {
+      counts: number[] = [];
+      packed: number[] = [];
+      calls = 0;
+      fail = false;
+      skin_batch(counts: Uint8Array, data: Float32Array) {
+        if (this.fail) throw new Error("Rejected atlas");
+        this.calls++;
+        this.counts = [...counts];
+        this.packed = [...data];
+      }
+    }
+    const api = new Atlas(), renderer = new ProceduralRenderer(api);
+    const camera = new PerspectiveCamera(90, 1, 0.25, 100), scene = new Scene();
+    camera.position.z = 5;
+    const draw = () => renderer.render(scene, camera);
+    const g = new PlaneGeometry(), material = new Material(), n = g.attributes.position!.count;
+    g.setAttribute("skinIndex", new Float32BufferAttribute(new Float32Array(n * 4), 4));
+    g.setAttribute("skinWeight", new Float32BufferAttribute(Array(n).fill([1, 0, 0, 0]).flat(), 4));
+    const meshes: SkinnedMesh[] = [];
+    for (let i = 0; i < 14; i++) {
+      const bones = Array.from({ length: 26 }, () => new Bone());
+      bones[0]!.position.x = i + 1;
+      const rig = new Skeleton(bones, bones.map(() => new Matrix4()));
+      scene.add(...bones);
+      for (let part = 0; part < 2; part++) {
+        const mesh = new SkinnedMesh(g, material);
+        mesh.bind(rig, new Matrix4());
+        meshes.push(mesh);
+        scene.add(mesh);
+      }
+    }
+    draw();
+    assert.equal(api.calls, 1);
+    assert.equal(api.meshes.length, 1);
+    assert.equal(api.palettes.length, 0);
+    assert.deepEqual(api.counts, Array(14).fill(26));
+    assert.equal(api.packed.length, 14 * 26 * 16);
+    for (let i = 0; i < 14; i++) {
+      assert.equal(api.packed[26 * 16 * i + 12], i + 1);
+      assert.equal(api.rows[2 * i]![2], i + 1);
+      assert.equal(api.rows[2 * i + 1]![2], i + 1);
+    }
+    meshes[0]!.visible = false;
+    meshes[1]!.visible = false;
+    meshes[3]!.position.x = 1;
+    meshes[5]!.bindMatrix.makeTranslation(0.5, 0, 0);
+    api.fail = true;
+    assert.throws(draw, /Rejected atlas/);
+    api.fail = false;
+    draw();
+    assert.equal(api.calls, 2);
+    assert.equal(api.counts.length, 15);
+    assert.deepEqual(api.rows.slice(0, 4).map(r => r[2]), [1, 2, 3, 4]);
+    assert.deepEqual([0, 1, 2, 3].map(i => api.packed[26 * 16 * i + 12]), [2, 1, 3, 3.5]);
+    renderer.reset();
+    draw();
+    assert.equal(api.meshes.length, 2);
+    assert.equal(api.calls, 3);
+    assert.equal(api.counts.length, 15);
+  });
+
   it("matches dynamic instance culling across block boundaries, camera changes and edited transforms", () => {
     const { scene, api, camera, draw } = fixture();
     const batch = new InstancedMesh(new PlaneGeometry(), new Material(), 35);
@@ -298,6 +362,15 @@ describe("ProceduralRenderer", () => {
     assert.equal(api.textures.length, 2);
   });
 
+  it("reports physical index allocations and the equivalent 32-bit budget", () => {
+    const { api, renderer } = fixture();
+    Object.assign(api, { index_buffer_stats: () => new Float64Array([2, 1, 28, 36]) });
+    assert.deepEqual(renderer.resources(), {
+      meshes: 5, materials: 4, textures: 3, residentAssetBytes: 2048,
+      indexBuffers16: 2, indexBuffers32: 1, indexBytes: 28, equivalentIndexBytes32: 36,
+    });
+  });
+
   it("recreates cached resources after reset and releases a device exactly once", () => {
     const { scene, api, renderer, draw } = fixture();
     const batch = new InstancedMesh(new PlaneGeometry(), new Material({ map: texture() }), 1);
@@ -339,6 +412,29 @@ describe("ProceduralRenderer", () => {
     assert.equal(profiler.latest, null);
     assert.deepEqual(api.profiles, [true, false]);
     assert.equal(api.reads, 2);
+  });
+
+  it("reads an optional GPU breakdown without polling the previous timer API", () => {
+    const { renderer, api, draw } = fixture();
+    const { profiler } = renderer;
+    let reads = 0;
+    Object.assign(api, {
+      gpu_profile() {
+        return ++reads === 1 ? new Float64Array() : Float64Array.of(9, 0, 0, 4, 1, 3, 0, -1, 0, 2);
+      },
+    });
+    draw();
+    assert.equal(reads, 0);
+    profiler.enable();
+    draw();
+    assert.equal(profiler.latest?.gpu, null);
+    draw();
+    assert.deepEqual(profiler.latest?.gpu, {
+      sequence: 9, preSkinMs: 0, shadowsMs: 0, sceneMs: 4, postMs: 1,
+      mainMs: 3, visibilityMs: 0, bloomMs: null, preSkinRecorded: false, skippedFrames: 2,
+    });
+    assert.equal(api.reads, 0);
+    assert.equal(reads, 2);
   });
 
   it("does not leak skin slots or cache broken morph records when shape upload fails", () => {
@@ -459,4 +555,239 @@ describe("observeSurface", () => {
     await device.lost;
     assert.deepEqual(events, ["current", "renew"]);
   });
+});
+
+it("property: cached draw rows match a linear visibility oracle across block and camera changes", () => {
+  const edit = fc.record({
+    index: fc.nat(68), far: fc.boolean(), pan: fc.boolean(), trim: fc.nat(4),
+    parent: fc.integer({ min: -1, max: 1 }), shadow: fc.boolean(),
+  });
+  fc.assert(fc.property(fc.constantFrom(31, 32, 33, 63, 64, 65, 69),
+    fc.array(edit, { minLength: 4, maxLength: 24 }), (size, edits) => {
+      const { scene, api, camera, draw } = fixture();
+      const batch = new InstancedMesh(new PlaneGeometry(), new Material(), size);
+      const group = new Group().add(batch);
+      scene.add(group);
+      const xs = Array.from({ length: size }, (_, i) => i < 32 ? 100 : 0);
+      const place = (i: number) => batch.setMatrixAt(i, new Matrix4().makeTranslation(xs[i]!, i / 128, 0));
+      xs.forEach((_, i) => place(i));
+      for (const op of edits) {
+        const index = op.index % size;
+        xs[index] = op.far ? 100 : 0;
+        batch.count = size;
+        place(index);
+        batch.count -= op.trim;
+        group.position.x = op.parent;
+        camera.position.x = op.pan ? 100 : 0;
+        batch.castShadow = op.shadow;
+        draw();
+        const expected = xs.slice(0, batch.count).flatMap((x, i) =>
+          Math.abs(x + op.parent - camera.position.x) < 5 ? [[x + op.parent, i / 128, +op.shadow]] : []);
+        assert.deepEqual(api.rows.map(row => [row[16], row[17], row[3]]), expected);
+      }
+    }), propertyOptions);
+});
+
+it("property: edits invalidate bounds and topology while compatible dynamic vertices reuse storage", () => {
+  const change = fc.record({ far: fc.boolean(), replace: fc.boolean(), topology: fc.boolean() });
+  fc.assert(fc.property(fc.boolean(), fc.array(change, { minLength: 3, maxLength: 20 }), (dynamic, edits) => {
+    const { scene, api, draw } = fixture();
+    const g = new BufferGeometry();
+    function attribute(x: number) {
+      const a = new Float32BufferAttribute([x, 0, 0, x + 1, 0, 0, x, 1, 0], 3);
+      return dynamic ? a.setUsage(DynamicDrawUsage) : a;
+    }
+    g.setAttribute("position", attribute(0));
+    scene.add(new Mesh(g, new Material()));
+    draw();
+    let uploads = 1, updates = 0, topologyDirty = false;
+    for (const [i, op] of edits.entries()) {
+      const x = op.far ? 100 : i / 32;
+      const next = attribute(x);
+      if (op.replace) g.setAttribute("position", next);
+      else {
+        const a = g.getAttribute("position");
+        a.array.set(next.array);
+        a.needsUpdate = true;
+      }
+      if (op.topology) {
+        g.setIndex(i % 2 ? [2, 1, 0] : [0, 1, 2]);
+        topologyDirty = true;
+      }
+      assert.equal(draw(), op.far ? 0 : 1);
+      if (!op.far) {
+        if (dynamic && !topologyDirty) {
+          updates++;
+          assert.equal(api.updates.at(-1)?.[2], x);
+        } else {
+          uploads++;
+          assert.equal(api.meshes.at(-1)?.vertices[0], x);
+        }
+        topologyDirty = false;
+      }
+      draw();
+      assert.deepEqual([api.meshes.length, api.updates.length], [uploads, updates]);
+    }
+  }), propertyOptions);
+});
+
+it("property: body and gear share only their own palette after arbitrary failures and visibility edits", () => {
+  const actor = fc.record({
+    joints: fc.oneof(fc.constantFrom(1, 26, 64), fc.integer({ min: 1, max: 64 })),
+    hidden: fc.boolean(), gear: fc.boolean(),
+  });
+  fc.assert(fc.property(fc.array(actor, { minLength: 2, maxLength: 14 }), fc.nat(3), (actors, failed) => {
+    const { scene, api, draw, renderer } = fixture();
+    const g = new PlaneGeometry(), n = g.getAttribute("position").count;
+    g.setAttribute("skinIndex", new Float32BufferAttribute(new Float32Array(n * 4), 4));
+    g.setAttribute("skinWeight", new Float32BufferAttribute(Array(n).fill([1, 0, 0, 0]).flat(), 4));
+    g.morphAttributes.position = Array.from({ length: 4 }, () => g.getAttribute("position").clone());
+    const parts = actors.map(({ joints }, i) => {
+      const bones = Array.from({ length: joints }, (_, j) => {
+        const bone = new Bone();
+        bone.position.x = i * 100 + j + 1;
+        scene.add(bone);
+        return bone;
+      });
+      const rig = new Skeleton(bones, bones.map(() => new Matrix4()));
+      return [0, 1].map(() => {
+        const mesh = new SkinnedMesh(g, new Material());
+        mesh.bind(rig, new Matrix4());
+        scene.add(mesh);
+        return mesh;
+      });
+    });
+    const shape = api.shape.bind(api);
+    let index = 0;
+    api.shape = id => {
+      if (index++ === failed) throw new Error("upload interrupted");
+      shape(id);
+    };
+    assert.throws(draw, /upload interrupted/);
+    assert.equal(api.weights.length, 0);
+    assert.equal(api.palettes.length, 0);
+    api.shapes.length = 0;
+    const batches: { counts: number[], data: Float32Array }[] = [];
+    Object.assign(api, {
+      skin_batch(counts: Uint8Array, data: Float32Array) {
+        batches.push({ counts: [...counts], data: data.slice() });
+      },
+    });
+    for (const all of [true, false, true]) {
+      const slots: number[] = [], counts: number[] = [], translations: number[] = [];
+      parts.forEach(([body, gear], i) => {
+        const actor = actors[i]!;
+        body!.visible = all || !actor.hidden;
+        gear!.visible = all || actor.gear;
+        if (!body!.visible && !gear!.visible) return;
+        counts.push(actor.joints);
+        for (let j = 0; j < actor.joints; j++) translations.push(i * 100 + j + 1);
+        if (body!.visible) slots.push(counts.length);
+        if (gear!.visible) slots.push(counts.length);
+      });
+      draw();
+      assert.deepEqual(api.rows.map(row => row[2]), slots);
+      if (counts.length) {
+        const batch = batches.shift()!;
+        assert.deepEqual(batch.counts, counts);
+        assert.equal(batch.data.length, translations.length * 16);
+        translations.forEach((x, i) => assert.equal(batch.data[i * 16 + 12], x));
+      }
+      assert.equal(batches.length, 0);
+      assert.equal(api.shapes.length, 4);
+    }
+    renderer.dispose();
+  }), propertyOptions);
+});
+
+it("property: conflicting texture coordinates never commit a partially valid mesh", () => {
+  fc.assert(fc.property(fc.constantFrom("normalMap", "ormMap", "emissiveMap", "roughnessMap"),
+    fc.integer({ min: 1, max: 255 }), (channel, offset) => {
+      const { scene, api, draw } = fixture();
+      const base = texture(), other = texture();
+      const material = new Material({ map: base });
+      material[channel] = other;
+      scene.add(new Mesh(new PlaneGeometry(), material));
+      other.offset.x = offset / 256;
+      other.needsUpdate = true;
+      assert.throws(draw, /UV transform/);
+      assert.equal(api.meshes.length, 0);
+      base.offset.x = other.offset.x;
+      base.needsUpdate = true;
+      assert.equal(draw(), 1);
+      other.flipY = !base.flipY;
+      other.needsUpdate = true;
+      assert.throws(draw, /UV transform/);
+      assert.equal(api.meshes.length, 1);
+    }), propertyOptions);
+});
+
+it("property: per-instance linear tints and texture revisions match independent material uploads", () => {
+  const linear = fc.integer({ min: 128, max: 16256 });
+  fc.assert(fc.property(linear, fc.integer({ min: 1, max: 4 }), fc.nat(255), (start, shift, red) => {
+    const { scene, api, draw } = fixture();
+    const map = texture(), material = new Material({ map });
+    const batch = new InstancedMesh(new PlaneGeometry(), material, 3);
+    scene.add(batch);
+    for (let i = 0; i < 3; i++) batch.setMatrixAt(i, new Matrix4());
+    const check = (values: number[], byte: number) => {
+      values.forEach((value, i) => batch.setColorAt(i, new Color(value, 1, 1)));
+      draw();
+      const surfaces = api.rows.map(row => api.materials[row[1]! - 1]!);
+      assert.deepEqual(surfaces.map(row => row[0]), values.map(v => Math.fround(v * material.color.r)));
+      assert.ok(surfaces.every(row => api.textures[row[9]! - 1]!.bytes[0] === byte));
+      assert.equal(api.rows[0]![1], api.rows[2]![1]);
+    };
+    const a = start / 16384, b = (start + shift) / 16384;
+    check([a, b, a], 10);
+    material.color.setRGB(0.5, 1, 1);
+    map.image.data[0] = red;
+    map.needsUpdate = true;
+    check([b, a, b], red);
+  }), propertyOptions);
+});
+
+it("property: animated linear tints reuse bounded slots without recoloring a cached neighbour", () => {
+  class MutableDevice extends Device {
+    update_material(id: number, params: Float32Array) { this.materials[id - 1] = [...params]; }
+  }
+  fc.assert(fc.property(fc.integer({ min: 1, max: 16 }), fc.boolean(), (step, dynamic) => {
+    const api = new MutableDevice(), renderer = new ProceduralRenderer(api);
+    const scene = new Scene(), camera = new PerspectiveCamera(90, 1, 0.25, 100);
+    camera.position.z = 5;
+    const material = new Material(), geometry = new PlaneGeometry();
+    const fixed = new InstancedMesh(geometry, material, 1);
+    const moving = new InstancedMesh(geometry, material, 3);
+    scene.add(fixed, moving);
+    fixed.setMatrixAt(0, new Matrix4());
+    fixed.setColorAt(0, new Color(0.5, 1, 1));
+    for (let i = 0; i < 3; i++) moving.setMatrixAt(i, new Matrix4());
+    moving.setMatrixAt(0, new Matrix4().makeTranslation(-2, 0, 0));
+    if (dynamic) moving.instanceMatrix.setUsage(DynamicDrawUsage);
+    const read = () => api.rows.map(row => api.materials[row[1]! - 1]![0]);
+    try {
+      for (let frame = 0; frame < 32; frame++) {
+        const r = 0.5 + frame * step / 1048576, s = r + 1 / 1048576;
+        [r, s, r].forEach((value, i) => moving.setColorAt(i, new Color(value, 1, 1)));
+        renderer.render(scene, camera);
+        assert.deepEqual(read(), [0.5, r, s, r]);
+        assert.equal(api.rows[1]![1], api.rows[3]![1]);
+        assert.ok(api.materials.length <= 3);
+      }
+      // Clipping the first tint changes the order of visible slots. Switching
+      // back to cached rows must recover the original order.
+      moving.instanceMatrix.setUsage(DynamicDrawUsage);
+      camera.position.x = 5;
+      renderer.render(scene, camera);
+      assert.equal(api.rows.length, 3);
+      camera.position.x = 0;
+      moving.instanceMatrix.setUsage(0);
+      renderer.render(scene, camera);
+      const r = 0.5 + 31 * step / 1048576;
+      assert.deepEqual(read(), [0.5, r, r + 1 / 1048576, r]);
+      assert.ok(api.materials.length <= 3);
+    } finally {
+      renderer.dispose();
+    }
+  }), propertyOptions);
 });

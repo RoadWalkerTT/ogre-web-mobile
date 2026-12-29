@@ -9,6 +9,7 @@ export const drawStride = 20;
 // draw order intact and let one sphere test reject an entire block.
 function bake(obj: InstancedMesh, id: number, materials: MaterialResolver) {
   const { count, worldVersion, material, instanceMatrix, instanceColor, castShadow, geometry } = obj;
+  if (instanceColor && materials.forInstances) materials = materials.forInstances(obj);
   const rows = new Float32Array(count * drawStride);
   const spheres = new Float64Array(count * 4);
   const blocks = new Float64Array(Math.ceil(count / blockSize) * 4);
@@ -78,6 +79,10 @@ function bake(obj: InstancedMesh, id: number, materials: MaterialResolver) {
 export class InstanceCache {
   private batches = new WeakMap<InstancedMesh, ReturnType<typeof bake>>();
 
+  invalidate(obj: InstancedMesh) {
+    this.batches.delete(obj);
+  }
+
   append(
     obj: InstancedMesh,
     id: number,
@@ -103,6 +108,7 @@ export class InstanceCache {
       batch.materialVersion !== material.version ||
       !batch.current()
     ) {
+      if (batch) this.invalidate(obj);
       batch = bake(obj, id, materials);
       this.batches.set(obj, batch);
     }
